@@ -1,0 +1,60 @@
+openapi: 3.0.3
+info:
+  title: orders
+  version: 0.0.1
+paths:
+  /orders:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sku, quantity]
+              properties:
+                sku: { type: string }
+                quantity: { type: integer }
+      responses:
+        "200":
+          description: Created order
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+              example: { id: 1, sku: "SKU-1", quantity: 2, amount: 39.80, paymentId: "pay-1", status: "CONFIRMED" }
+        "409":
+          description: Not enough stock
+    get:
+      responses:
+        "200":
+          description: All orders
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Order" }
+              example: [{ id: 1, sku: "SKU-1", quantity: 2, amount: 39.80, paymentId: "pay-1", status: "CONFIRMED" }]
+  /orders/{id}:
+    get:
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: integer } }
+      responses:
+        "200":
+          description: One order
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+              example: { id: 1, sku: "SKU-1", quantity: 2, amount: 39.80, paymentId: "pay-1", status: "CONFIRMED" }
+        "404":
+          description: Unknown order
+components:
+  schemas:
+    Order:
+      type: object
+      properties:
+        id: { type: integer }
+        sku: { type: string }
+        quantity: { type: integer }
+        amount: { type: number }
+        paymentId: { type: string }
+        status: { type: string, enum: [CONFIRMED, REJECTED] }

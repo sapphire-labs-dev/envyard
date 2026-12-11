@@ -1,0 +1,21 @@
+apiVersion: envyard.io/v1alpha1
+kind: Service
+name: inventory
+
+image:
+  repository: ghcr.io/acme/inventory
+  build:
+    type: jib
+
+port: 8080
+health: /actuator/health
+resources:
+  memory: 384Mi
+
+env:
+  JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=75 -XX:+UseSerialGC -XX:TieredStopAtLevel=1"
+
+# No mock.wiremock: when inventory is on the boundary, Prism answers from the OpenAPI examples.
+provides:
+  http:
+    openapi: api/openapi.yaml

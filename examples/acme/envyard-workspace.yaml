@@ -1,0 +1,25 @@
+apiVersion: envyard.io/v1alpha1
+kind: Workspace
+name: acme
+
+cluster:
+  name: envyard
+  hostPort: 30080
+
+defaults:
+  imageTag: main
+
+# Simulates the company registry: Envyard runs a local registry (localhost:5001) and kind uses it
+# as a mirror of the image hosts (ghcr.io). Publish with `envyard publish`.
+# At a company: remove this block and kind pulls from the real registry.
+registry:
+  local: true
+
+# The company catalog. In real life each service is a repository; here they are folders.
+# Flows are not listed here: they come from the @flow('...') of the .flowyard files (see flows/).
+services:
+  gateway:       { path: services/gateway }
+  orders:        { path: services/orders }
+  payments:      { path: services/payments }
+  inventory:     { path: services/inventory }
+  notifications: { path: services/notifications }

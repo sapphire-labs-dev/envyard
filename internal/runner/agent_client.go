@@ -1,0 +1,176 @@
+package runner
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os/exec"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/sapphire-labs-dev/envyard/internal/k8s"
+	"github.com/sapphire-labs-dev/envyard/internal/model"
+	"github.com/sapphire-labs-dev/envyard/internal/runtime"
+)
+
+// AgentClient talks to the in-cluster agent.
+type AgentClient struct {
+	Base string
+	http *http.Client
+}
+
+// NewAgentClient points at base (e.g. http://127.0.0.1:54321).
+func NewAgentClient(base string) *AgentClient {
+	return &AgentClient{Base: strings.TrimRight(base, "/"), http: &http.Client{Timeout: 60 * time.Second}}
+}
+
+func (c *AgentClient) do(method, path string, in, out any) error {
+	var body io.Reader
+	if in != nil {
+		b, err := json.Marshal(in)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, c.Base+path, body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("agent: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		var e runtime.ErrorBody
+		_ = json.NewDecoder(resp.Body).Decode(&e)
+		if e.Error == "" {
+			e.Error = resp.Status + " (is the agent up to date? run without --skip-deploy)"
+		}
+		return fmt.Errorf("agent %s %s: %s", method, path, e.Error)
+	}
+	if out != nil {
+		return json.NewDecoder(resp.Body).Decode(out)
+	}
+	return nil
+}
+
+// HTTP makes the agent call a service inside the cluster.
+func (c *AgentClient) HTTP(a runtime.HTTPAction) (runtime.HTTPResult, error) {
+	var r runtime.HTTPResult
+	err := c.do(http.MethodPost, "/http", a, &r)
+	return r, err
+}
+
+// Produce publishes a message to a topic.
+func (c *AgentClient) Produce(topic string, value json.RawMessage) error {
+	return c.do(http.MethodPost, "/kafka/produce", runtime.ProduceAction{Topic: topic, Value: value}, nil)
+}
+
+// Mark snapshots the end of the topics: Messages only returns what is published afterwards.
+func (c *AgentClient) Mark(topics []string) error {
+	return c.do(http.MethodPost, "/kafka/mark", runtime.MarkRequest{Topics: topics}, nil)
+}
+
+// Messages returns the messages published to a topic since the last Mark.
+func (c *AgentClient) Messages(topic string) ([]runtime.Message, error) {
+	var m []runtime.Message
+	err := c.do(http.MethodGet, "/kafka/messages?topic="+url.QueryEscape(topic), nil, &m)
+	return m, err
+}
+
+// Records returns the requests the proxy of a service received.
+func (c *AgentClient) Records(service string) ([]runtime.Record, error) {
+	var r []runtime.Record
+	err := c.do(http.MethodGet, "/records?service="+url.QueryEscape(service), nil, &r)
+	return r, err
+}
+
+// Clear empties the recordings of the proxies of some services.
+func (c *AgentClient) Clear(services []string) error {
+	return c.do(http.MethodPost, "/records/clear", runtime.ClearRequest{Services: services}, nil)
+}
+
+var forwarding = regexp.MustCompile(`Forwarding from 127\.0\.0\.1:(\d+)`)
+
+// PortForward opens `kubectl port-forward` to the agent and returns its local URL and a stop function.
+func PortForward(kubeContext string) (string, func(), error) {
+	cmd := exec.Command("kubectl", "--context", kubeContext, "-n", k8s.Namespace,
+		"port-forward", "svc/"+runtime.AgentName, fmt.Sprintf(":%d", runtime.AgentPort))
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", nil, err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return "", nil, model.Errorf("cannot start kubectl port-forward: %v", err)
+	}
+	stop := func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }
+
+	port := make(chan string, 1)
+	go func() {
+		sc := bufio.NewScanner(stdout)
+		for sc.Scan() {
+			if m := forwarding.FindStringSubmatch(sc.Text()); m != nil {
+				port <- m[1]
+			}
+		}
+	}()
+	select {
+	case p := <-port:
+		base := "http://127.0.0.1:" + p
+		if err := waitHealthy(base, 15*time.Second); err != nil {
+			stop()
+			return "", nil, err
+		}
+		return base, stop, nil
+	case <-time.After(20 * time.Second):
+		stop()
+		return "", nil, model.Errorf("kubectl port-forward to the agent did not start: %s", strings.TrimSpace(stderr.String()))
+	}
+}
+
+func waitHealthy(base string, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	for {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+"/health", nil)
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return model.Errorf("agent at %s is not healthy", base)
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+}
+
+// Stubs replaces the Mock answers of the proxy of a service.
+func (c *AgentClient) Stubs(service string, stubs []runtime.Stub) error {
+	return c.do(http.MethodPost, "/stubs", runtime.StubsRequest{Service: service, Stubs: stubs}, nil)
+}
+
+// SQL runs a statement or a query on a database.
+func (c *AgentClient) SQL(req runtime.SQLRequest) (runtime.SQLResult, error) {
+	var r runtime.SQLResult
+	err := c.do(http.MethodPost, "/sql", req, &r)
+	return r, err
+}
+
+// Reset cleans databases, Redis and Kafka consumer lag.
+func (c *AgentClient) Reset(req runtime.ResetRequest) error {
+	return c.do(http.MethodPost, "/reset", req, nil)
+}

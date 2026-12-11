@@ -1,0 +1,4 @@
+server:
+  port: 8080
+orders:
+  base-url: ${ORDERS_BASE_URL:http://localhost:8081}

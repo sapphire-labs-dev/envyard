@@ -1,0 +1,19 @@
+server:
+  port: 8080
+spring:
+  datasource:
+    url: jdbc:postgresql://localhost:5432/orders
+    username: envyard
+    password: envyard
+  sql:
+    init:
+      mode: always
+  kafka:
+    bootstrap-servers: localhost:9092
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+payments:
+  base-url: ${PAYMENTS_BASE_URL:http://localhost:8082}
+inventory:
+  base-url: ${INVENTORY_BASE_URL:http://localhost:8083}

@@ -1,0 +1,37 @@
+apiVersion: envyard.io/v1alpha1
+kind: Service
+name: payments
+
+image:
+  repository: ghcr.io/acme/payments
+  build:
+    type: jib
+
+port: 8080
+health: /actuator/health
+resources:
+  memory: 512Mi
+
+env:
+  JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=75 -XX:+UseSerialGC -XX:TieredStopAtLevel=1"
+
+provides:
+  http:
+    openapi: api/openapi.yaml
+  events:
+    - topic: payment-processed
+      asyncapi: api/asyncapi.yaml
+
+requires:
+  infra:
+    redis:
+      env:
+        SPRING_DATA_REDIS_HOST: "{{host}}"
+        SPRING_DATA_REDIS_PORT: "{{port}}"
+    kafka:
+      env:
+        SPRING_KAFKA_BOOTSTRAP_SERVERS: "{{bootstrapServers}}"
+
+# When payments is on the boundary, these WireMock stubs are used (they win over the OpenAPI mock).
+mock:
+  wiremock: mocks/wiremock

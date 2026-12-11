@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Envyard — {{.Passed}}/{{.Total}} passed</title>
+<link rel="icon" type="image/png" href="data:image/png;base64,{{.Icon}}">
+<style>
+  :root {
+    --bg: #ffffff; --fg: #1f2328; --muted: #656d76; --line: #d0d7de; --panel: #f6f8fa;
+    --ok: #1a7f37; --ok-bg: #dafbe1; --bad: #cf222e; --bad-bg: #ffebe9;
+    --trigger: #0969da; --verified: #1a7f37; --forbidden: #cf222e; --unverified: #8c959f;
+    --lane: #ffffff; --by: #ddf4ff; --topic: #fff8c5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      /* Sapphire Garden */
+      --bg: #070B1D; --fg: #F4F7FF; --muted: #A5B1CC; --line: #1F2C57; --panel: #0B1230;
+      --ok: #36D98A; --ok-bg: #0e2b2a; --bad: #F06464; --bad-bg: #2e1424;
+      --trigger: #258BFF; --verified: #36D98A; --forbidden: #F06464; --unverified: #687795;
+      --lane: #111B3A; --by: #13306b; --topic: #0b3a3a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 1200px; margin: 0 auto; padding: 24px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  h1.brand { display: flex; align-items: center; gap: 10px; }
+  h1.brand img { border-radius: 7px; }
+  h2 { font-size: 16px; margin: 28px 0 8px; }
+  .muted { color: var(--muted); }
+  code, pre, .step { font: 12.5px/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; }
+  .summary { display: flex; gap: 12px; flex-wrap: wrap; margin: 16px 0; }
+  .tile { border: 1px solid var(--line); border-radius: 8px; padding: 10px 16px; min-width: 120px; }
+  .tile b { display: block; font-size: 22px; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); }
+  .chip { display: inline-block; font-size: 12px; font-weight: 600; border-radius: 10px; padding: 0 8px; }
+  .chip.ok { background: var(--ok-bg); } .chip.bad { background: var(--bad-bg); }
+  details.case { border: 1px solid var(--line); border-radius: 8px; margin: 10px 0; background: var(--bg); }
+  details.case > summary { cursor: pointer; padding: 10px 14px; display: flex; gap: 10px; align-items: center; list-style: none; }
+  details.case > summary::-webkit-details-marker { display: none; }
+  details.case > summary::before { content: "▸"; color: var(--muted); }
+  details.case[open] > summary::before { content: "▾"; }
+  details.case > summary .name { font-weight: 600; flex: 1; }
+  .body { padding: 0 14px 14px; }
+  .steps { background: var(--panel); border-radius: 6px; padding: 8px 0; margin: 4px 0 12px; overflow-x: auto; }
+  .step { display: grid; grid-template-columns: 22px 44px 1fr; padding: 1px 12px; white-space: pre-wrap; }
+  .step .ln { color: var(--muted); text-align: right; padding-right: 10px; }
+  .step .msg { grid-column: 3; color: var(--bad); }
+  .step.when .txt { color: var(--trigger); }
+  .diagram { overflow-x: auto; border: 1px solid var(--line); border-radius: 6px; padding: 6px; }
+  .legend { display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; color: var(--muted); margin: 6px 0 12px; }
+  .legend i { display: inline-block; width: 18px; height: 0; border-top: 2px solid; vertical-align: middle; margin-right: 4px; }
+  svg.seq text { fill: var(--fg); font: 12px system-ui, sans-serif; text-anchor: middle; }
+  svg.seq .lane rect { fill: var(--lane); stroke: var(--line); }
+  svg.seq .lane.by rect { fill: var(--by); }
+  svg.seq .lane.topic rect { fill: var(--topic); }
+  svg.seq .name { font-weight: 600; }
+  svg.seq .mode { fill: var(--muted); font-size: 10.5px; }
+  svg.seq .life { stroke: var(--line); stroke-dasharray: 3 4; }
+  svg.seq .arrow { stroke-width: 2; fill: none; }
+  svg.seq .label { font-size: 11.5px; }
+  svg.seq .label { fill: var(--fg); }
+  svg.seq .status { fill: var(--muted); }
+  svg.seq .status.err { fill: var(--bad); font-weight: 600; }
+  svg.seq a:hover .label { text-decoration: underline; }
+  .trigger { stroke: var(--trigger); fill: var(--trigger); color: var(--trigger); }
+  .verified { stroke: var(--verified); fill: var(--verified); color: var(--verified); }
+  .forbidden { stroke: var(--forbidden); fill: var(--forbidden); color: var(--forbidden); }
+  .unverified { stroke: var(--unverified); fill: var(--unverified); color: var(--unverified); }
+  svg.seq .head { stroke: none; }
+  details.ev { border-top: 1px solid var(--line); padding: 4px 2px; }
+  details.ev > summary { cursor: pointer; font: 12.5px ui-monospace, Consolas, monospace; }
+  details.ev:target { background: var(--panel); }
+  details.ev pre { background: var(--panel); border-radius: 6px; padding: 8px; margin: 6px 0; max-height: 320px; overflow: auto; }
+  .tag { font-size: 11px; border: 1px solid currentColor; border-radius: 8px; padding: 0 6px; margin-left: 6px; }
+  ul.fail { margin: 4px 0 12px; padding-left: 18px; color: var(--bad); white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<main>
+  <h1 class="brand"><img src="data:image/png;base64,{{.Icon}}" alt="" width="28" height="28"> Envyard test report</h1>
+  <div class="muted">workspace {{.Workspace}} · {{.Generated.Format "2006-01-02 15:04:05"}} · {{.Duration}}</div>
+
+  <div class="summary">
+    <div class="tile"><span class="muted">Scenarios</span><b>{{.Total}}</b></div>
+    <div class="tile"><span class="muted">Passed</span><b class="ok">{{.Passed}}</b></div>
+    <div class="tile"><span class="muted">Failed</span><b class="{{if .Failed}}bad{{else}}muted{{end}}">{{.Failed}}</b></div>
+  </div>
+
+  {{range .Flows}}
+  <h2>Flow {{.Name}} <span class="muted">· {{.Passed}} passed{{if .Failed}}, <span class="bad">{{.Failed}} failed</span>{{end}}</span></h2>
+  {{range .Cases}}
+  <details class="case" id="{{.ID}}" {{if not .OK}}open{{end}}>
+    <summary>
+      <span class="chip {{if .OK}}ok{{else}}bad{{end}}">{{if .OK}}PASS{{else}}FAIL{{end}}</span>
+      <span class="name">{{.Name}}</span>
+      <span class="muted">{{base .File}}:{{.Line}} · {{.Duration}}</span>
+    </summary>
+    <div class="body">
+      {{if and .Failures (not .Steps)}}<ul class="fail">{{range .Failures}}<li>{{.}}</li>{{end}}</ul>{{end}}
+      {{if .Steps}}
+      <div class="steps">
+        {{range .Steps}}
+        <div class="step {{.Role}}">
+          <span class="{{if .OK}}ok{{else}}bad{{end}}">{{if eq .Role "mock"}}·{{else if .OK}}✓{{else}}✗{{end}}</span>
+          <span class="ln">{{.Line}}</span>
+          <span class="txt">{{.Text}}</span>
+          {{if and (not .OK) .Msg}}<span class="msg">{{.Msg}}</span>{{end}}
+        </div>
+        {{end}}
+      </div>
+      {{end}}
+      <div class="legend">
+        <span><i class="trigger"></i>When</span>
+        <span><i class="verified"></i>checked by a Then</span>
+        <span><i class="forbidden"></i>forbidden by a Then not</span>
+        <span><i class="unverified"></i>happened, not checked</span>
+        <span>dashed = Kafka message · "mock" = answered by a Mock line</span>
+      </div>
+      <div class="diagram">{{.Diagram}}</div>
+      {{range .Events}}
+      <details class="ev" id="{{.ID}}">
+        <summary><span class="{{.Verdict}}">{{.N}}. {{.Title}}</span>{{if .Status}} → {{.Status}}{{end}}{{if .Stubbed}}<span class="tag">mock</span>{{end}}{{if .Lines}}<span class="muted"> · line {{.Lines}}</span>{{end}}</summary>
+        {{if .Error}}<pre class="bad">{{.Error}}</pre>{{end}}
+        {{if .Request}}<div class="muted">{{if .Status}}request{{else}}message{{end}}</div><pre>{{.Request}}</pre>{{end}}
+        {{if .Response}}<div class="muted">response</div><pre>{{.Response}}</pre>{{end}}
+      </details>
+      {{end}}
+    </div>
+  </details>
+  {{end}}
+  {{end}}
+</main>
+</body>
+</html>

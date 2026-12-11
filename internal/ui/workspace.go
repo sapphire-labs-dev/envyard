@@ -1,0 +1,159 @@
+package ui
+
+import (
+	"path/filepath"
+	"strings"
+
+	"github.com/sapphire-labs-dev/envyard/internal/flowyard"
+	"github.com/sapphire-labs-dev/envyard/internal/load"
+	"github.com/sapphire-labs-dev/envyard/internal/model"
+)
+
+// workspaceView is what the browser needs to draw the map and the run screen.
+type workspaceView struct {
+	Name        string        `json:"name"`
+	File        string        `json:"file"`
+	Cluster     string        `json:"cluster"`
+	HostPort    int           `json:"hostPort"`
+	Registry    bool          `json:"registry"`
+	ImageTag    string        `json:"imageTag"`
+	Services    []serviceView `json:"services"`
+	Flows       []flowView    `json:"flows"`
+	Diagnostics []diagView    `json:"diagnostics"`
+	Warnings    []string      `json:"warnings"`
+	Errors      []string      `json:"errors"` // workspace validation errors
+}
+
+type serviceView struct {
+	Name      string   `json:"name"`
+	Source    string   `json:"source"`
+	Git       bool     `json:"git"`
+	Image     string   `json:"image"`
+	Build     string   `json:"build"`
+	Port      int      `json:"port"`
+	OpenAPI   string   `json:"openapi"`
+	Publishes []string `json:"publishes"`
+	Calls     []string `json:"calls"`
+	Infra     []string `json:"infra"`
+	Mockable  bool     `json:"mockable"`
+}
+
+type flowView struct {
+	Name         string     `json:"name"`
+	Participants []string   `json:"participants"`
+	Topics       []string   `json:"topics"`
+	Entrypoint   string     `json:"entrypoint"`
+	Errors       int        `json:"errors"`
+	Files        []fileView `json:"files"`
+}
+
+type fileView struct {
+	Path      string         `json:"path"`
+	Scenarios []scenarioView `json:"scenarios"`
+}
+
+type scenarioView struct {
+	Name  string     `json:"name"`
+	Line  int        `json:"line"`
+	Steps []stepView `json:"steps"`
+}
+
+type stepView struct {
+	Line int    `json:"line"`
+	Role string `json:"role"` // mock, when, then
+	Text string `json:"text"`
+}
+
+type diagView struct {
+	File    string `json:"file"`
+	Line    int    `json:"line"`
+	Warning bool   `json:"warning"`
+	Msg     string `json:"msg"`
+}
+
+// loadAll loads the workspace and its .flowyard files. Validation problems are returned in the view (the
+// map is still useful with a broken scenario); only an unreadable workspace is an error.
+func (s *Server) loadAll(opt load.Options) (*model.LoadedWorkspace, *flowyard.Catalog, *workspaceView, error) {
+	lw, err := load.WorkspaceWith(s.cfg.WorkspaceFile, opt)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	v := &workspaceView{Services: []serviceView{}, Flows: []flowView{}, Diagnostics: []diagView{}, Name: lw.Workspace.Name, File: lw.File, Cluster: lw.Workspace.Cluster.Name,
+		HostPort: lw.Workspace.Cluster.HostPort, Registry: lw.Workspace.Registry.Local,
+		ImageTag: lw.Workspace.Defaults.ImageTag}
+	r := load.Validate(lw)
+	v.Warnings, v.Errors = nonNil(r.Warnings), nonNil(r.Errors)
+	for _, name := range lw.Names() {
+		v.Services = append(v.Services, viewOfService(lw.Services[name]))
+	}
+	if !r.OK() {
+		return lw, nil, v, nil
+	}
+	root := lw.Root()
+	relTo := func(p string) string {
+		if r, err := filepath.Rel(root, p); err == nil && !strings.HasPrefix(r, "..") {
+			return filepath.ToSlash(r)
+		}
+		return p
+	}
+	cat, err := flowyard.Load(lw, []string{root}, func(p string) string { return p })
+	if err != nil {
+		return lw, nil, v, err
+	}
+	for _, d := range cat.Diagnostics {
+		v.Diagnostics = append(v.Diagnostics, diagView{File: relTo(d.File), Line: d.Line, Warning: d.Warning, Msg: d.Msg})
+	}
+	for _, name := range cat.Names() {
+		fl := cat.Flows[name]
+		fv := flowView{Name: name, Participants: nonNil(fl.Participants()), Topics: nonNil(fl.Topics()),
+			Entrypoint: fl.Entrypoint(), Errors: len(cat.Errors(name))}
+		for _, f := range fl.Files {
+			fv.Files = append(fv.Files, viewOfFile(f, relTo(f.Path)))
+		}
+		v.Flows = append(v.Flows, fv)
+	}
+	return lw, cat, v, nil
+}
+
+func viewOfService(s *model.LoadedService) serviceView {
+	m := s.Manifest
+	v := serviceView{Name: s.Name, Source: s.Source, Git: !s.FromPath && strings.HasPrefix(s.Source, "git "),
+		Port: m.Port, OpenAPI: m.OpenAPIPath(), Mockable: m.Mockable(), Publishes: []string{},
+		Calls: model.SortedKeys(m.Requires.Services), Infra: model.SortedKeys(m.Requires.Infra)}
+	if m.Image != nil {
+		v.Image = m.Image.Repository
+		if m.Image.Build != nil {
+			v.Build = m.Image.Build.Type
+		}
+	}
+	for _, e := range m.Provides.Events {
+		v.Publishes = append(v.Publishes, e.Topic)
+	}
+	return v
+}
+
+func viewOfFile(f *flowyard.File, path string) fileView {
+	fv := fileView{Path: path, Scenarios: []scenarioView{}}
+	for _, s := range f.Scenarios {
+		sv := scenarioView{Name: s.Name, Line: s.Line, Steps: []stepView{}}
+		for _, m := range s.Mocks {
+			sv.Steps = append(sv.Steps, stepView{Line: m.Line, Role: "mock", Text: m.Text})
+		}
+		if s.When != nil {
+			sv.Steps = append(sv.Steps, stepView{Line: s.When.Line, Role: "when", Text: s.When.Text})
+		}
+		for _, t := range s.Thens {
+			sv.Steps = append(sv.Steps, stepView{Line: t.Line, Role: "then", Text: t.Text})
+		}
+		fv.Scenarios = append(fv.Scenarios, sv)
+	}
+	return fv
+}
+
+// nonNil keeps empty lists as [] in JSON (not null), so the browser can iterate them.
+func nonNil(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}

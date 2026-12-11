@@ -1,0 +1,44 @@
+openapi: 3.0.3
+info:
+  title: payments
+  version: 0.0.1
+paths:
+  /payments:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [orderRef, amount]
+              properties:
+                orderRef: { type: string }
+                amount: { type: number }
+      responses:
+        "201":
+          description: Payment processed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Payment" }
+              example: { id: "pay-123", status: "APPROVED" }
+  /payments/{id}:
+    get:
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Payment
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Payment" }
+              example: { id: "pay-123", status: "APPROVED" }
+        "404":
+          description: Unknown payment
+components:
+  schemas:
+    Payment:
+      type: object
+      properties:
+        id: { type: string }
+        status: { type: string, enum: [APPROVED, DECLINED] }

@@ -1,0 +1,30 @@
+# The orders team testing only its own service.
+# No scenario checks inventory or payments, so they do NOT run for real:
+# Envyard runs mocks generated from their contracts (Prism for inventory, WireMock for payments).
+# @reset cleans the database before every scenario (nothing is recreated).
+@flow('orders')
+@reset
+
+Scenario: a created order publishes order-created
+  When [HTTP] POST /orders inputs [orders] with { "sku": "SKU-1", "quantity": 1 }
+  Then [orders] [KAFKA_MESSAGE] outputs to (order-created) with { "sku": "SKU-1", "status": "CONFIRMED", "id": "*" }
+  Then [orders] [SQL] query "SELECT sku, quantity, amount, status FROM orders" with [
+    { "sku": "SKU-1", "quantity": 1, "amount": 10.00, "status": "CONFIRMED" }
+  ]
+  Then [orders] [HTTP] responds 200 with { "status": "CONFIRMED", "paymentId": "*" }
+
+# Per-scenario mock: only here payments declines the payment.
+Scenario: a declined payment rejects the order
+  Mock [payments] [HTTP] POST /payments responds 201 with { "id": "pay-999", "status": "DECLINED" }
+  When [HTTP] POST /orders inputs [orders] with { "sku": "SKU-1", "quantity": 2 }
+  Then [orders] [KAFKA_MESSAGE] outputs to (order-created) with { "status": "REJECTED" }
+  Then [orders] [SQL] query "SELECT status, payment_id FROM orders" with [ { "status": "REJECTED", "payment_id": "pay-999" } ]
+  Then [orders] [HTTP] responds 200 with { "status": "REJECTED", "paymentId": "pay-999" }
+
+# Negative check: out of stock, orders must not call payments.
+Scenario: out of stock does not call payments
+  Mock [inventory] [HTTP] GET /inventory/SKU-9 responds 200 with { "sku": "SKU-9", "available": 0, "unitPrice": 1.00 }
+  When [HTTP] POST /orders inputs [orders] with { "sku": "SKU-9", "quantity": 1 }
+  Then [orders] [HTTP] responds 409
+  Then not [orders] [HTTP] POST /payments inputs [payments]
+  Then [orders] [SQL] query "SELECT count(*) AS n FROM orders" with { "n": 0 }

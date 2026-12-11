@@ -1,0 +1,99 @@
+package ui
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func server(t *testing.T) http.Handler {
+	t.Helper()
+	s, err := New(Config{WorkspaceFile: filepath.Join("..", "..", "examples", "acme", "envyard-workspace.yaml")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.history = openHistory(t.TempDir())
+	return s.Handler()
+}
+
+func do(h http.Handler, method, url, body string, header map[string]string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, url, strings.NewReader(body))
+	r.Host = "localhost:7070"
+	for k, v := range header {
+		r.Header.Set(k, v)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+func TestGuardBlocksOtherSites(t *testing.T) {
+	h := server(t)
+	// DNS rebinding: a page on evil.example resolving to 127.0.0.1
+	r := httptest.NewRequest("GET", "/api/workspace", nil)
+	r.Host = "evil.example:7070"
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusForbidden {
+		t.Errorf("foreign host: %d", w.Code)
+	}
+	// CSRF: another site posting to the local server
+	w = do(h, "POST", "/api/runs", `{"kind":"down"}`, map[string]string{"Origin": "https://evil.example", "Content-Type": "application/json"})
+	if w.Code != http.StatusForbidden {
+		t.Errorf("foreign origin: %d", w.Code)
+	}
+	// a form post (no preflight) is refused
+	w = do(h, "POST", "/api/runs", `kind=down`, map[string]string{"Content-Type": "application/x-www-form-urlencoded"})
+	if w.Code != http.StatusUnsupportedMediaType {
+		t.Errorf("form post: %d", w.Code)
+	}
+}
+
+func TestWorkspaceAndPlan(t *testing.T) {
+	h := server(t)
+	w := do(h, "GET", "/api/workspace", "", nil)
+	if w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	var v workspaceView
+	if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil {
+		t.Fatal(err)
+	}
+	if len(v.Services) != 5 || len(v.Flows) != 2 {
+		t.Fatalf("services=%d flows=%d", len(v.Services), len(v.Flows))
+	}
+	var orders serviceView
+	for _, s := range v.Services {
+		if s.Name == "orders" {
+			orders = s
+		}
+	}
+	if strings.Join(orders.Calls, ",") != "inventory,payments" || orders.Publishes[0] != "order-created" {
+		t.Errorf("orders = %+v", orders)
+	}
+	steps := v.Flows[0].Files[0].Scenarios[0].Steps
+	if len(steps) == 0 || steps[0].Text == "" || !strings.HasPrefix(v.Flows[0].Files[0].Path, "flows/") {
+		t.Errorf("flow view = %+v", v.Flows[0])
+	}
+
+	w = do(h, "GET", "/api/plan?flow=orders&local=orders", "", nil)
+	if w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	var p struct{ Services map[string]string }
+	json.Unmarshal(w.Body.Bytes(), &p)
+	if p.Services["orders"] != "real - build local" || !strings.HasPrefix(p.Services["inventory"], "mock") {
+		t.Errorf("plan = %v", p.Services)
+	}
+}
+
+// The browser iterates these lists: they must be [] in JSON, never null.
+func TestListsAreNeverNull(t *testing.T) {
+	w := do(server(t), "GET", "/api/workspace", "", nil)
+	if strings.Contains(w.Body.String(), "null") {
+		t.Errorf("null in workspace JSON: %s", w.Body)
+	}
+}

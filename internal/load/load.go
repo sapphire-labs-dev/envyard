@@ -1,0 +1,227 @@
+// Package load reads the workspace and service manifests and validates them.
+package load
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/sapphire-labs-dev/envyard/internal/gitcache"
+	"github.com/sapphire-labs-dev/envyard/internal/infra"
+	"github.com/sapphire-labs-dev/envyard/internal/model"
+)
+
+// ServiceManifest is the file name expected at the root of each service.
+const ServiceManifest = "envyard.yaml"
+
+// Options change where service manifests are read from.
+type Options struct {
+	// Refs checks out another ref of git services: service -> branch, tag or commit.
+	Refs map[string]string
+	// Paths reads services from a folder instead (a working copy): service -> path relative to the
+	// current directory.
+	Paths map[string]string
+}
+
+// Workspace reads a workspace file and every service manifest it references.
+func Workspace(file string) (*model.LoadedWorkspace, error) { return WorkspaceWith(file, Options{}) }
+
+// WorkspaceWith reads a workspace, cloning git services into .envyard/repos and applying overrides.
+func WorkspaceWith(file string, opt Options) (*model.LoadedWorkspace, error) {
+	abs, err := filepath.Abs(file)
+	if err != nil {
+		return nil, err
+	}
+	if st, err := os.Stat(abs); err != nil || st.IsDir() {
+		return nil, model.Errorf("workspace file not found: %s (use -w <file> or run from the workspace directory)", abs)
+	}
+	var ws model.Workspace
+	if err := readYAML(abs, &ws); err != nil {
+		return nil, err
+	}
+	ws.ApplyDefaults()
+	if ws.Name == "" {
+		return nil, model.Errorf("%s: 'name' is required", abs)
+	}
+
+	lw := &model.LoadedWorkspace{File: abs, Workspace: &ws, Services: map[string]*model.LoadedService{}}
+	for _, k := range append(model.SortedKeys(opt.Refs), model.SortedKeys(opt.Paths)...) {
+		if _, ok := ws.Services[k]; !ok {
+			return nil, model.Errorf("'%s' is not in the workspace catalog (known: %s)", k, strings.Join(model.SortedKeys(ws.Services), ", "))
+		}
+	}
+	for _, name := range model.SortedKeys(ws.Services) {
+		ref := ws.Services[name]
+		dir, source, fromPath, err := serviceDir(lw, name, ref, opt)
+		if err != nil {
+			return nil, err
+		}
+		f := filepath.Join(dir, ServiceManifest)
+		var m model.Service
+		if err := readYAML(f, &m); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				return nil, model.Errorf("services.%s: %s not found", name, f)
+			}
+			return nil, err
+		}
+		m.ApplyDefaults()
+		if m.Name != "" && m.Name != name {
+			return nil, model.Errorf("%s: name '%s' does not match catalog key '%s'", f, m.Name, name)
+		}
+		lw.Services[name] = &model.LoadedService{Name: name, Dir: dir, Manifest: &m, Source: source, FromPath: fromPath}
+	}
+	return lw, nil
+}
+
+// serviceDir finds the folder of a service: an override path, a git checkout, or a workspace path.
+func serviceDir(lw *model.LoadedWorkspace, name string, ref model.ServiceRef, opt Options) (dir, source string, fromPath bool, err error) {
+	if p, ok := opt.Paths[name]; ok {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return "", "", false, err
+		}
+		if st, err := os.Stat(abs); err != nil || !st.IsDir() {
+			return "", "", false, model.Errorf("--local %s=%s: folder not found", name, p)
+		}
+		return abs, "local " + p, false, nil
+	}
+	switch {
+	case ref.Path != "" && ref.Repo != "":
+		return "", "", false, model.Errorf("services.%s: use either 'path' or 'repo', not both", name)
+	case ref.Path != "":
+		if r, ok := opt.Refs[name]; ok {
+			return "", "", false, model.Errorf("--ref %s=%s: '%s' is a folder of the workspace, not a git repo", name, r, name)
+		}
+		return filepath.Join(lw.Root(), ref.Path), ref.Path, true, nil
+	case ref.Repo != "":
+		want := ref.Ref
+		if r, ok := opt.Refs[name]; ok {
+			want = r
+		}
+		co, err := gitcache.Get(filepath.Join(lw.Root(), ".envyard", "repos", name), ref.Repo, want)
+		if err != nil {
+			return "", "", false, model.Errorf("services.%s: %v", name, err)
+		}
+		label := want
+		if label == "" {
+			label = "default branch"
+		}
+		return filepath.Join(co.Dir, filepath.FromSlash(ref.Dir)), fmt.Sprintf("git %s @ %s (%s)", ref.Repo, label, co.Commit), false, nil
+	}
+	return "", "", false, model.Errorf("services.%s: 'path' or 'repo' is required", name)
+}
+
+func readYAML(file string, out any) error {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	if err := yaml.Unmarshal(data, out); err != nil {
+		return model.Errorf("cannot parse %s: %v", file, err)
+	}
+	return nil
+}
+
+// Result of a validation: errors block commands, warnings are informative.
+type Result struct {
+	Errors   []string
+	Warnings []string
+}
+
+// OK reports whether there are no errors.
+func (r Result) OK() bool { return len(r.Errors) == 0 }
+
+// Validate runs static checks over the manifests.
+func Validate(lw *model.LoadedWorkspace) Result {
+	var r Result
+	errf := func(f string, a ...any) { r.Errors = append(r.Errors, fmt.Sprintf(f, a...)) }
+
+	for _, name := range lw.Names() {
+		s := lw.Services[name]
+		m := s.Manifest
+		p := name + ": "
+
+		if m.Image == nil || (m.Image.Repository == "" && m.Image.Build == nil) {
+			errf("%simage.repository or image.build is required", p)
+		}
+		if m.Image != nil && m.Image.Build != nil {
+			t := m.Image.Build.Type
+			if !slices.Contains([]string{"jib", "dockerfile", "command"}, t) {
+				errf("%simage.build.type must be jib | dockerfile | command (got '%s')", p, t)
+			}
+			if t == "command" && m.Image.Build.Command == "" {
+				errf("%simage.build.command is required when type is 'command'", p)
+			}
+		}
+
+		for _, cap := range model.SortedKeys(m.Requires.Infra) {
+			c, ok := infra.Find(cap)
+			if !ok {
+				errf("%srequires.infra.%s: unknown capability (supported: %s)", p, cap, strings.Join(infra.Names(), ", "))
+				continue
+			}
+			checkTemplates(&r, p+"requires.infra."+cap, m.Requires.Infra[cap].Env, c.OutputNames())
+		}
+		for _, dep := range model.SortedKeys(m.Requires.Services) {
+			if _, ok := lw.Services[dep]; !ok {
+				errf("%srequires.services.%s: not in the workspace catalog", p, dep)
+			}
+			if dep == name {
+				errf("%sa service cannot require itself", p)
+			}
+			checkTemplates(&r, p+"requires.services."+dep, m.Requires.Services[dep].Env, infra.ServiceOutputNames)
+		}
+
+		if f := m.OpenAPIPath(); f != "" && !isFile(s.Resolve(f)) {
+			errf("%sprovides.http.openapi file not found: %s", p, f)
+		}
+		for _, e := range m.Provides.Events {
+			if e.Topic == "" {
+				errf("%sprovides.events: 'topic' is required", p)
+			}
+			if e.AsyncAPI != "" && !isFile(s.Resolve(e.AsyncAPI)) {
+				errf("%sprovides.events[%s].asyncapi file not found: %s", p, e.Topic, e.AsyncAPI)
+			}
+		}
+		if m.Mock.WireMock != "" && !isDir(s.Resolve(m.Mock.WireMock)) {
+			errf("%smock.wiremock directory not found: %s", p, m.Mock.WireMock)
+		}
+
+		var callers []string
+		for _, other := range lw.Names() {
+			if _, ok := lw.Services[other].Manifest.Requires.Services[name]; ok {
+				callers = append(callers, other)
+			}
+		}
+		if len(callers) > 0 && !m.Mockable() {
+			r.Warnings = append(r.Warnings, fmt.Sprintf("%sis called by %s but has no mock source "+
+				"(mock.wiremock or provides.http.openapi); it cannot be mocked", p, strings.Join(callers, ", ")))
+		}
+	}
+
+	if lw.Workspace.LegacyFlows != nil {
+		r.Warnings = append(r.Warnings, "'flows:' in the workspace is no longer used and is ignored: "+
+			"flows now come from @flow('name') in .flowyard files (see docs/reference.md)")
+	}
+	return r
+}
+
+func checkTemplates(r *Result, where string, env map[string]string, outputs []string) {
+	for _, v := range model.SortedKeys(env) {
+		for _, key := range infra.TemplateKeys(env[v]) {
+			if !slices.Contains(outputs, key) {
+				r.Errors = append(r.Errors, fmt.Sprintf("%s.env.%s: unknown output '{{%s}}' (available: %s)",
+					where, v, key, strings.Join(outputs, ", ")))
+			}
+		}
+	}
+}
+
+func isFile(p string) bool { st, err := os.Stat(p); return err == nil && !st.IsDir() }
+func isDir(p string) bool  { st, err := os.Stat(p); return err == nil && st.IsDir() }

@@ -1,0 +1,29 @@
+asyncapi: 3.0.0
+info:
+  title: payments events
+  version: 0.0.1
+channels:
+  paymentProcessed:
+    address: payment-processed
+    messages:
+      PaymentProcessed:
+        $ref: "#/components/messages/PaymentProcessed"
+operations:
+  publishPaymentProcessed:
+    action: send
+    channel:
+      $ref: "#/channels/paymentProcessed"
+components:
+  messages:
+    PaymentProcessed:
+      payload:
+        $ref: "#/components/schemas/PaymentProcessed"
+  schemas:
+    PaymentProcessed:
+      type: object
+      required: [paymentId, orderRef, amount, status]
+      properties:
+        paymentId: { type: string }
+        orderRef: { type: string }
+        amount: { type: number }
+        status: { type: string, enum: [APPROVED, DECLINED] }

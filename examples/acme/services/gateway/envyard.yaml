@@ -1,0 +1,26 @@
+apiVersion: envyard.io/v1alpha1
+kind: Service
+name: gateway
+
+image:
+  repository: ghcr.io/acme/gateway
+  build:
+    type: jib
+
+port: 8080
+health: /actuator/health
+resources:
+  memory: 512Mi
+
+env:
+  JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=75 -XX:+UseSerialGC -XX:TieredStopAtLevel=1"
+
+provides:
+  http:
+    openapi: api/openapi.yaml
+
+requires:
+  services:
+    orders:
+      env:
+        ORDERS_BASE_URL: "{{url}}"

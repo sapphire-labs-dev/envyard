@@ -1,0 +1,327 @@
+// Package render turns a plan into Kubernetes objects. Pure: no cluster access.
+package render
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/sapphire-labs-dev/envyard/internal/infra"
+	"github.com/sapphire-labs-dev/envyard/internal/k8s"
+	"github.com/sapphire-labs-dev/envyard/internal/model"
+	"github.com/sapphire-labs-dev/envyard/internal/plan"
+	"github.com/sapphire-labs-dev/envyard/internal/runtime"
+)
+
+const (
+	// EntrypointNodePort is the node port mapped to the host by the kind config.
+	EntrypointNodePort = 30080
+	// WireMockImage serves the stubs of services mocked with WireMock.
+	WireMockImage = "wiremock/wiremock:3.9.1"
+	// PrismImage serves the mocks generated from an OpenAPI document.
+	PrismImage = "stoplight/prism:5"
+)
+
+// Options configure Render.
+type Options struct {
+	// BuildID, when set, is stamped on locally built pods so re-running `up` rolls them
+	// even though the image tag did not change.
+	BuildID string
+	// RuntimeImage, when set, puts a recording proxy in front of every service (real or mock) and
+	// deploys the agent (needed by `envyard test`).
+	RuntimeImage string
+}
+
+// Render builds every object of the plan.
+func Render(lw *model.LoadedWorkspace, p *plan.Plan, opt Options) ([]k8s.Object, error) {
+	out := []k8s.Object{k8s.NamespaceObject(p.Flow)}
+	if opt.RuntimeImage != "" {
+		_, kafka := p.Infra["kafka"]
+		out = append(out, agent(opt.RuntimeImage, kafka)...)
+	}
+
+	for _, name := range model.SortedKeys(p.Infra) {
+		c, err := infra.Get(name)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c.Resources(p.Infra[name])...)
+	}
+
+	for _, ps := range p.Services {
+		s := lw.MustService(ps.Name)
+		nodePort := 0
+		if ps.Name == p.Entrypoint {
+			nodePort = EntrypointNodePort
+		}
+		var objs []k8s.Object
+		var err error
+		switch ps.Mode {
+		case plan.Local, plan.Image:
+			objs, err = realService(lw, s, ps, nodePort, opt)
+		case plan.MockWireMock:
+			objs, err = wiremock(s, nodePort)
+		case plan.MockOpenAPI:
+			objs, err = prism(s, nodePort)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if opt.RuntimeImage != "" {
+			objs = withProxy(objs, s, opt.RuntimeImage, nodePort)
+		}
+		out = append(out, objs...)
+	}
+	return out, nil
+}
+
+// KindConfig maps the entrypoint node port to hostPort on the machine.
+// With registry, containerd reads per-host mirror settings from /etc/containerd/certs.d (filled by `up`).
+func KindConfig(hostPort int, registry bool) string {
+	cfg := fmt.Sprintf(`kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - containerPort: %d
+        hostPort: %d
+        protocol: TCP
+`, EntrypointNodePort, hostPort)
+	if registry {
+		cfg += `containerdConfigPatches:
+  - |-
+    [plugins."io.containerd.grpc.v1.cri".registry]
+      config_path = "/etc/containerd/certs.d"
+`
+	}
+	return cfg
+}
+
+// ResolveEnv is the final env of a real service: static env, then infra outputs, then service outputs.
+func ResolveEnv(lw *model.LoadedWorkspace, s *model.LoadedService) (map[string]string, error) {
+	m := s.Manifest
+	env := map[string]string{}
+	for k, v := range m.Env {
+		env[k] = v
+	}
+	for _, cap := range model.SortedKeys(m.Requires.Infra) {
+		req := m.Requires.Infra[cap]
+		c, err := infra.Get(cap)
+		if err != nil {
+			return nil, err
+		}
+		outputs := c.Outputs(s.Name, req.Database)
+		for _, k := range model.SortedKeys(req.Env) {
+			v, err := infra.Render(req.Env[k], outputs, fmt.Sprintf("%s -> requires.infra.%s.env.%s", s.Name, cap, k))
+			if err != nil {
+				return nil, err
+			}
+			env[k] = v
+		}
+	}
+	for _, dep := range model.SortedKeys(m.Requires.Services) {
+		d, err := lw.Service(dep)
+		if err != nil {
+			return nil, err
+		}
+		// same DNS name whether the dependency is real or mocked
+		outputs := infra.ServiceOutputs(dep, d.Manifest.Port)
+		req := m.Requires.Services[dep]
+		for _, k := range model.SortedKeys(req.Env) {
+			v, err := infra.Render(req.Env[k], outputs, fmt.Sprintf("%s -> requires.services.%s.env.%s", s.Name, dep, k))
+			if err != nil {
+				return nil, err
+			}
+			env[k] = v
+		}
+	}
+	return env, nil
+}
+
+func realService(lw *model.LoadedWorkspace, s *model.LoadedService, ps plan.Service, nodePort int, opt Options) ([]k8s.Object, error) {
+	m := s.Manifest
+	probe := k8s.Object{"tcpSocket": k8s.Object{"port": m.Port}}
+	if m.Health != "" {
+		probe = k8s.Object{"httpGet": k8s.Object{"path": m.Health, "port": m.Port}}
+	}
+	probe["initialDelaySeconds"] = 5
+	probe["periodSeconds"] = 5
+	probe["failureThreshold"] = 60 // JVMs on a laptop can take a while
+
+	env, err := ResolveEnv(lw, s)
+	if err != nil {
+		return nil, err
+	}
+	c := k8s.Object{
+		"name":            s.Name,
+		"image":           ps.Image,
+		"imagePullPolicy": pullPolicy(ps.Mode),
+		"ports":           []any{k8s.Object{"containerPort": m.Port}},
+		"readinessProbe":  probe,
+		"resources":       k8s.Resources(m.Resources.Memory, m.Resources.CPU),
+	}
+	if len(env) > 0 {
+		c["env"] = k8s.EnvList(env)
+	}
+	var ann map[string]string
+	if ps.Mode == plan.Local && opt.BuildID != "" {
+		ann = map[string]string{"envyard.io/build-id": opt.BuildID}
+	}
+	return []k8s.Object{
+		k8s.Deployment(s.Name, "service", s.Name, c, nil, ann),
+		k8s.Service(s.Name, "service", s.Name, m.Port, m.Port, nodePort),
+	}, nil
+}
+
+// pullPolicy keeps local builds, which are loaded into the nodes, and pulls published tags again on every
+// rollout, since tags such as main or pr-42 move.
+func pullPolicy(m plan.Mode) string {
+	if m == plan.Local {
+		return "IfNotPresent"
+	}
+	return "Always"
+}
+
+// withProxy puts the recording proxy in front of a service (real or mock): "<svc>" (what callers use)
+// -> proxy -> "<svc>-real" -> the pod. The proxy records requests and answers the scenario's Mock lines.
+func withProxy(objs []k8s.Object, s *model.LoadedService, image string, nodePort int) []k8s.Object {
+	port := s.Manifest.Port
+	for _, o := range objs {
+		if k8s.Kind(o) == "Service" && k8s.Name(o) == s.Name {
+			o["metadata"].(k8s.Object)["name"] = s.Name + "-real"
+			spec := o["spec"].(k8s.Object)
+			spec["type"] = "ClusterIP"
+			for _, p := range spec["ports"].([]any) {
+				delete(p.(k8s.Object), "nodePort")
+			}
+		}
+	}
+	proxyName := s.Name + "-proxy"
+	pc := k8s.Object{
+		"name":            "proxy",
+		"image":           image,
+		"imagePullPolicy": "IfNotPresent",
+		"args":            []string{"proxy"},
+		"env": k8s.EnvList(map[string]string{
+			"TARGET": fmt.Sprintf("http://%s-real:%d", s.Name, port),
+			"LISTEN": fmt.Sprintf(":%d", port),
+			"ADMIN":  fmt.Sprintf(":%d", runtime.AdminPort),
+		}),
+		"ports":          []any{k8s.Object{"containerPort": port}, k8s.Object{"containerPort": runtime.AdminPort}},
+		"readinessProbe": k8s.Object{"httpGet": k8s.Object{"path": "/health", "port": runtime.AdminPort}, "periodSeconds": 2},
+		"resources":      k8s.Resources("64Mi", ""),
+	}
+	front := k8s.Service(s.Name, "proxy", proxyName, port, port, nodePort)
+	spec := front["spec"].(k8s.Object)
+	spec["ports"] = append(spec["ports"].([]any),
+		k8s.Object{"name": "admin", "port": runtime.AdminPort, "targetPort": runtime.AdminPort})
+	return append(objs, k8s.Deployment(proxyName, "proxy", proxyName, pc, nil, nil), front)
+}
+
+// agent is the in-cluster helper of `envyard test`, allowed to list pods to identify callers.
+func agent(image string, kafka bool) []k8s.Object {
+	env := map[string]string{"NAMESPACE": k8s.Namespace}
+	if kafka {
+		env["KAFKA"] = infra.KafkaBootstrap
+	}
+	c := k8s.Object{
+		"name":            "agent",
+		"image":           image,
+		"imagePullPolicy": "IfNotPresent",
+		"args":            []string{"agent"},
+		"env":             k8s.EnvList(env),
+		"ports":           []any{k8s.Object{"containerPort": runtime.AgentPort}},
+		"readinessProbe":  k8s.Object{"httpGet": k8s.Object{"path": "/health", "port": runtime.AgentPort}, "periodSeconds": 2},
+		"resources":       k8s.Resources("128Mi", ""),
+	}
+	dep := k8s.Deployment(runtime.AgentName, "agent", runtime.AgentName, c, nil, nil)
+	podSpec := dep["spec"].(k8s.Object)["template"].(k8s.Object)["spec"].(k8s.Object)
+	podSpec["serviceAccountName"] = runtime.AgentName
+
+	meta := func() k8s.Object { return k8s.Object{"name": runtime.AgentName, "namespace": k8s.Namespace} }
+	return []k8s.Object{
+		{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": meta()},
+		{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": meta(),
+			"rules": []any{k8s.Object{"apiGroups": []string{""}, "resources": []string{"pods"}, "verbs": []string{"get", "list"}}}},
+		{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding", "metadata": meta(),
+			"roleRef":  k8s.Object{"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": runtime.AgentName},
+			"subjects": []any{k8s.Object{"kind": "ServiceAccount", "name": runtime.AgentName, "namespace": k8s.Namespace}}},
+		dep,
+		k8s.Service(runtime.AgentName, "agent", runtime.AgentName, runtime.AgentPort, runtime.AgentPort, 0),
+	}
+}
+
+func wiremock(s *model.LoadedService, nodePort int) ([]k8s.Object, error) {
+	mockName := s.Name + "-mock"
+	dir := s.Resolve(s.Manifest.Mock.WireMock)
+	files, err := readFiles(dir, ".json")
+	if err != nil {
+		return nil, err
+	}
+	if len(files) == 0 {
+		return nil, model.Errorf("%s: no *.json mappings in %s", s.Name, dir)
+	}
+	c := k8s.Object{
+		"name":            "wiremock",
+		"image":           WireMockImage,
+		"imagePullPolicy": "IfNotPresent",
+		"args":            []string{"--port", "8080", "--global-response-templating", "--disable-banner"},
+		"ports":           []any{k8s.Object{"containerPort": 8080}},
+		"volumeMounts":    []any{k8s.Object{"name": "mappings", "mountPath": "/home/wiremock/mappings"}},
+		"readinessProbe":  k8s.Object{"tcpSocket": k8s.Object{"port": 8080}, "periodSeconds": 3},
+		"resources":       k8s.Resources("256Mi", ""),
+	}
+	return []k8s.Object{
+		k8s.ConfigMap(mockName, "mock", files),
+		k8s.Deployment(mockName, "mock", mockName, c,
+			[]any{k8s.Object{"name": "mappings", "configMap": k8s.Object{"name": mockName}}}, nil),
+		k8s.Service(s.Name, "mock", mockName, s.Manifest.Port, 8080, nodePort),
+	}, nil
+}
+
+func prism(s *model.LoadedService, nodePort int) ([]k8s.Object, error) {
+	mockName := s.Name + "-mock"
+	spec := s.Resolve(s.Manifest.OpenAPIPath())
+	data, err := os.ReadFile(spec)
+	if err != nil {
+		return nil, model.Errorf("cannot read %s: %v", spec, err)
+	}
+	fileName := filepath.Base(spec)
+	c := k8s.Object{
+		"name":            "prism",
+		"image":           PrismImage,
+		"imagePullPolicy": "IfNotPresent",
+		// multiprocess mode crashes on recent Node versions of the image (cluster.isPrimary)
+		"args":           []string{"mock", "-h", "0.0.0.0", "-p", "4010", "--multiprocess=false", "/spec/" + fileName},
+		"ports":          []any{k8s.Object{"containerPort": 4010}},
+		"volumeMounts":   []any{k8s.Object{"name": "spec", "mountPath": "/spec"}},
+		"readinessProbe": k8s.Object{"tcpSocket": k8s.Object{"port": 4010}, "periodSeconds": 3},
+		"resources":      k8s.Resources("256Mi", ""),
+	}
+	return []k8s.Object{
+		k8s.ConfigMap(mockName, "mock", map[string]string{fileName: string(data)}),
+		k8s.Deployment(mockName, "mock", mockName, c,
+			[]any{k8s.Object{"name": "spec", "configMap": k8s.Object{"name": mockName}}}, nil),
+		k8s.Service(s.Name, "mock", mockName, s.Manifest.Port, 4010, nodePort),
+	}, nil
+}
+
+func readFiles(dir, suffix string) (map[string]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, model.Errorf("cannot read %s: %v", dir, err)
+	}
+	files := map[string]string{}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), suffix) {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return nil, err
+		}
+		files[e.Name()] = string(data)
+	}
+	return files, nil
+}

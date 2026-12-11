@@ -1,0 +1,197 @@
+package plan_test
+
+import (
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/sapphire-labs-dev/envyard/internal/flowyard"
+	"github.com/sapphire-labs-dev/envyard/internal/load"
+	"github.com/sapphire-labs-dev/envyard/internal/model"
+	"github.com/sapphire-labs-dev/envyard/internal/plan"
+)
+
+var acmeDir = filepath.Join("..", "..", "examples", "acme")
+
+func loadAcme(t *testing.T) *model.LoadedWorkspace {
+	t.Helper()
+	lw, err := load.Workspace(filepath.Join(acmeDir, "envyard-workspace.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lw
+}
+
+// source derives the plan input from the example's .flowyard files, like the CLI does.
+func source(t *testing.T, lw *model.LoadedWorkspace, flow string) plan.Source {
+	t.Helper()
+	cat, err := flowyard.Load(lw, []string{acmeDir}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fl, err := cat.Get(flow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return plan.Source{Flow: fl.Name, Origin: fl.Origin(), Participants: fl.Participants(),
+		Topics: fl.Topics(), Entrypoint: fl.Entrypoint(), Observed: fl.Observed()}
+}
+
+func modes(p *plan.Plan) map[string]plan.Mode {
+	m := map[string]plan.Mode{}
+	for _, s := range p.Services {
+		m[s.Name] = s.Mode
+	}
+	return m
+}
+
+func mustPlan(t *testing.T, flow string, o plan.Options) *plan.Plan {
+	t.Helper()
+	lw := loadAcme(t)
+	p, err := plan.Make(lw, source(t, lw, flow), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestExampleWorkspaceIsValid(t *testing.T) {
+	r := load.Validate(loadAcme(t))
+	if !r.OK() || len(r.Warnings) > 0 {
+		t.Fatalf("errors=%v warnings=%v", r.Errors, r.Warnings)
+	}
+}
+
+func TestCheckoutRunsScenarioParticipantsForReal(t *testing.T) {
+	p := mustPlan(t, "checkout", plan.Options{})
+	want := map[string]plan.Mode{
+		"inventory": plan.Image, "gateway": plan.Image, "orders": plan.Image, "payments": plan.Image,
+	}
+	if got := modes(p); !reflect.DeepEqual(got, want) {
+		t.Fatalf("modes = %v", got)
+	}
+	// D (notifications) only consumes payment-processed: not deployed, Envyard reads the topic itself
+	if !reflect.DeepEqual(p.Skipped, []string{"notifications"}) {
+		t.Fatalf("skipped = %v", p.Skipped)
+	}
+	if !reflect.DeepEqual(model.SortedKeys(p.Infra), []string{"kafka", "postgres", "redis"}) {
+		t.Fatalf("infra = %v", p.Infra)
+	}
+	if p.Entrypoint != "gateway" {
+		t.Fatalf("entrypoint = %s", p.Entrypoint)
+	}
+	if !strings.Contains(p.Origin, "checkout.flowyard") {
+		t.Fatalf("origin = %s", p.Origin)
+	}
+}
+
+func TestOrdersFlowMocksWhatScenariosDoNotObserve(t *testing.T) {
+	p := mustPlan(t, "orders", plan.Options{Local: []string{"orders"}})
+	want := map[string]plan.Mode{"orders": plan.Local, "inventory": plan.MockOpenAPI, "payments": plan.MockWireMock}
+	if got := modes(p); !reflect.DeepEqual(got, want) {
+		t.Fatalf("modes = %v", got)
+	}
+	// mocked payments must not pull redis in
+	if !reflect.DeepEqual(model.SortedKeys(p.Infra), []string{"kafka", "postgres"}) {
+		t.Fatalf("infra = %v", p.Infra)
+	}
+	if !reflect.DeepEqual(p.Infra["postgres"], []string{"orders"}) {
+		t.Fatalf("databases = %v", p.Infra["postgres"])
+	}
+	if p.Services[0].Image != "ghcr.io/acme/orders:envyard-dev" {
+		t.Fatalf("image = %s", p.Services[0].Image)
+	}
+}
+
+func TestKafkaComesFromScenariosEvenWithoutServiceRequirement(t *testing.T) {
+	lw := loadAcme(t)
+	// inventory needs no infra, but the scenario reads a topic
+	p, err := plan.Make(lw, plan.Source{Flow: "x", Participants: []string{"inventory"}, Topics: []string{"t"}}, plan.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := p.Infra["kafka"]; !ok || len(p.Infra) != 1 {
+		t.Fatalf("infra = %v", p.Infra)
+	}
+}
+
+func TestMockingAnObservedServiceWarns(t *testing.T) {
+	p := mustPlan(t, "checkout", plan.Options{Mock: []string{"payments"}})
+	if modes(p)["payments"] != plan.MockWireMock {
+		t.Fatalf("modes = %v", modes(p))
+	}
+	if len(p.Warnings) != 1 || !strings.Contains(p.Warnings[0], "--mock payments") {
+		t.Fatalf("warnings = %v", p.Warnings)
+	}
+	if _, ok := p.Infra["redis"]; ok {
+		t.Fatal("redis should not be needed when payments is mocked")
+	}
+}
+
+func TestWithLocalAllAndTag(t *testing.T) {
+	p := mustPlan(t, "orders", plan.Options{Local: []string{"all"}, With: []string{"payments"}, ImageTag: "pr-42"})
+	m := modes(p)
+	if m["orders"] != plan.Local || m["payments"] != plan.Local || m["inventory"] != plan.MockOpenAPI {
+		t.Fatalf("modes = %v", m)
+	}
+	p = mustPlan(t, "checkout", plan.Options{ImageTag: "pr-42"})
+	if p.Services[0].Image != "ghcr.io/acme/inventory:pr-42" {
+		t.Fatalf("image = %s", p.Services[0].Image)
+	}
+}
+
+func TestLocalMustBeReal(t *testing.T) {
+	lw := loadAcme(t)
+	_, err := plan.Make(lw, source(t, lw, "orders"), plan.Options{Local: []string{"inventory"}})
+	if err == nil || !strings.Contains(err.Error(), "--with inventory") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestUnknownFlowListsAvailable(t *testing.T) {
+	lw := loadAcme(t)
+	cat, err := flowyard.Load(lw, []string{acmeDir}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = cat.Get("nope")
+	if err == nil || !strings.Contains(err.Error(), "checkout, orders") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestFlowWithErrorsIsRefused(t *testing.T) {
+	lw := loadAcme(t)
+	cat, err := flowyard.Load(lw, []string{filepath.Join("testdata", "broken.flowyard")}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = cat.Get("broken")
+	if err == nil || !strings.Contains(err.Error(), "fix them first") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestPerServiceTag(t *testing.T) {
+	lw := loadAcme(t)
+	src := plan.Source{Flow: "checkout", Participants: []string{"gateway", "orders", "payments", "inventory"}, Entrypoint: "gateway"}
+	p, err := plan.Make(lw, src, plan.Options{Local: []string{"orders"}, ImageTag: "main", Tags: map[string]string{"payments": "pr-42"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"payments":  "ghcr.io/acme/payments:pr-42",
+		"gateway":   "ghcr.io/acme/gateway:main",
+		"orders":    "ghcr.io/acme/orders:" + plan.LocalTag,
+		"inventory": "ghcr.io/acme/inventory:main",
+	}
+	for _, s := range p.Services {
+		if want[s.Name] != s.Image {
+			t.Errorf("%s: image %s, want %s", s.Name, s.Image, want[s.Name])
+		}
+	}
+	if _, err := plan.Make(lw, src, plan.Options{Tags: map[string]string{"nope": "x"}}); err == nil {
+		t.Error("unknown service in --tag must fail")
+	}
+}

@@ -1,0 +1,14 @@
+/bin/
+target/
+.envyard/
+out/
+.idea/
+*.iml
+.vscode/
+node_modules/
+
+# local notes, not part of the project
+docs/SPEC.md
+docs/TODO.md
+apresentacao.html
+imagens/

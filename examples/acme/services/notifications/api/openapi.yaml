@@ -1,0 +1,14 @@
+openapi: 3.0.3
+info:
+  title: notifications
+  version: 0.0.1
+paths:
+  /notifications:
+    get:
+      responses:
+        "200":
+          description: Events received
+          content:
+            application/json:
+              schema: { type: array, items: { type: string } }
+              example: ['{"id":1,"sku":"SKU-1","status":"CONFIRMED"}']

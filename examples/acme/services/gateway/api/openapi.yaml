@@ -1,0 +1,44 @@
+openapi: 3.0.3
+info:
+  title: gateway
+  version: 0.0.1
+paths:
+  /checkout:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sku, quantity]
+              properties:
+                sku: { type: string }
+                quantity: { type: integer }
+      responses:
+        "200":
+          description: Order created through the gateway
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  via: { type: string }
+                  order:
+                    type: object
+                    properties:
+                      id: { type: integer }
+                      sku: { type: string }
+                      quantity: { type: integer }
+                      amount: { type: number }
+                      paymentId: { type: string }
+                      status: { type: string, enum: [CONFIRMED, REJECTED] }
+        "409":
+          description: Not enough stock (propagated from orders)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  via: { type: string }
+                  error: { type: string }

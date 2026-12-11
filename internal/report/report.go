@@ -1,0 +1,282 @@
+// Package report writes a self-contained HTML report of a `envyard test` run: per scenario, the lines
+// that passed or failed and a sequence diagram of what actually happened after the trigger.
+package report
+
+import (
+	"bytes"
+	_ "embed"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"html/template"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/sapphire-labs-dev/envyard/internal/runner"
+)
+
+//go:embed report.html.tmpl
+var page string
+
+//go:embed icon-32.png
+var icon []byte
+
+// Meta describes the run.
+type Meta struct {
+	Workspace string
+	Generated time.Time
+	Modes     map[string]map[string]string // flow -> service -> mode ("real - build local", "mock - Prism"...)
+}
+
+// View is the report's data: what the HTML page shows and what `envyard ui` sends to the browser.
+type View struct {
+	Meta
+	Icon                  string `json:"-"` // the Envyard icon, base64 (the page is self-contained)
+	Total, Passed, Failed int
+	Duration              string
+	Flows                 []FlowView
+}
+
+// FlowView is one flow of the report.
+type FlowView struct {
+	Name           string
+	Passed, Failed int
+	Cases          []CaseView
+}
+
+// CaseView is one scenario: its lines, its failures and the diagram of what happened.
+type CaseView struct {
+	ID       string
+	Name     string
+	File     string
+	Line     int
+	OK       bool
+	Duration string
+	Failures []string
+	Steps    []runner.StepResult
+	Diagram  template.HTML
+	Events   []EventView
+}
+
+// EventView is one arrow of the diagram, with the request and response it carried.
+type EventView struct {
+	ID       string
+	N        int
+	Title    string
+	Verdict  string
+	Lines    string
+	Status   string
+	Stubbed  bool
+	Error    string
+	Request  string
+	Response string
+}
+
+// Write renders the report to path.
+func Write(path string, res runner.Result, meta Meta) error {
+	return writeHTML(path, Build(res, meta))
+}
+
+// Build turns a run into the report's data.
+func Build(res runner.Result, meta Meta) View {
+	v := View{Meta: meta, Total: len(res.Cases), Passed: res.Passed, Failed: res.Failed}
+	var total time.Duration
+	for i, c := range res.Cases {
+		total += c.Duration
+		if len(v.Flows) == 0 || v.Flows[len(v.Flows)-1].Name != c.Flow {
+			v.Flows = append(v.Flows, FlowView{Name: c.Flow})
+		}
+		f := &v.Flows[len(v.Flows)-1]
+		cv := CaseView{
+			ID: fmt.Sprintf("s%d", i+1), Name: c.Name, File: c.File, Line: c.Line, OK: len(c.Failures) == 0,
+			Duration: c.Duration.Round(time.Millisecond).String(), Failures: c.Failures, Steps: c.Steps,
+		}
+		if cv.OK {
+			f.Passed++
+		} else {
+			f.Failed++
+		}
+		for n, e := range c.Events {
+			ev := EventView{ID: fmt.Sprintf("%s-e%d", cv.ID, n+1), N: n + 1, Verdict: string(e.Verdict),
+				Stubbed: e.Stubbed, Error: e.Error, Request: pretty(e.Request), Response: pretty(e.Response)}
+			if e.Kind == "http" {
+				ev.Title = fmt.Sprintf("%s → %s  %s %s", e.From, e.To, e.Method, e.Path)
+				ev.Status = fmt.Sprint(e.Status)
+			} else {
+				ev.Title = fmt.Sprintf("%s → %s  message", e.From, e.To)
+			}
+			var lines []string
+			for _, l := range e.Lines {
+				lines = append(lines, fmt.Sprint(l))
+			}
+			ev.Lines = strings.Join(lines, ", ")
+			cv.Events = append(cv.Events, ev)
+		}
+		cv.Diagram = diagram(cv.ID, c.Events, meta.Modes[c.Flow])
+		f.Cases = append(f.Cases, cv)
+	}
+	v.Duration = total.Round(time.Millisecond).String()
+	return v
+}
+
+func writeHTML(path string, v View) error {
+	v.Icon = base64.StdEncoding.EncodeToString(icon)
+	t, err := template.New("report").Funcs(template.FuncMap{"base": filepath.Base}).Parse(page)
+	if err != nil {
+		return err
+	}
+	var buf bytes.Buffer
+	if err := t.Execute(&buf, v); err != nil {
+		return err
+	}
+	if dir := filepath.Dir(path); dir != "" {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	return os.WriteFile(path, buf.Bytes(), 0o644)
+}
+
+// pretty indents JSON; anything else is returned as is.
+func pretty(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	var out bytes.Buffer
+	if json.Indent(&out, []byte(s), "", "  ") == nil {
+		return out.String()
+	}
+	return s
+}
+
+const (
+	laneW   = 168
+	left    = 24
+	headH   = 52
+	rowH    = 38
+	padBot  = 18
+	boxW    = 140
+	boxH    = 36
+	selfW   = 36
+	maxText = 34
+)
+
+// diagram draws one lane per participant (Envyard, services in order of appearance, then topics) and one
+// arrow per event, colored by verdict. Each arrow links to the event's details.
+func diagram(caseID string, evs []runner.Event, modes map[string]string) template.HTML {
+	if len(evs) == 0 {
+		return template.HTML(`<p class="muted">Nothing was recorded after the trigger.</p>`)
+	}
+	var lanes []string
+	add := func(n string) {
+		if !slices.Contains(lanes, n) {
+			lanes = append(lanes, n)
+		}
+	}
+	add(runner.Envyard)
+	for _, e := range evs {
+		if e.Kind == "http" {
+			add(e.From)
+			add(e.To)
+		} else {
+			add(e.From)
+		}
+	}
+	for _, e := range evs {
+		if e.Kind == "kafka" {
+			add(e.To)
+		}
+	}
+	x := map[string]int{}
+	for i, l := range lanes {
+		x[l] = left + boxW/2 + i*laneW
+	}
+	width := left*2 + boxW + (len(lanes)-1)*laneW + selfW
+	height := headH + len(evs)*rowH + padBot
+
+	var b strings.Builder
+	fmt.Fprintf(&b, `<svg class="seq" viewBox="0 0 %d %d" width="%d" height="%d" role="img" aria-label="sequence diagram">`,
+		width, height, width, height)
+	b.WriteString(`<defs>`)
+	for _, v := range []string{"trigger", "verified", "forbidden", "unverified"} {
+		fmt.Fprintf(&b, `<marker id="%s-%s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="head %s"/></marker>`, caseID, v, v)
+	}
+	b.WriteString(`</defs>`)
+
+	for _, l := range lanes {
+		cx := x[l]
+		topic := strings.HasPrefix(l, "(")
+		cls := "lane"
+		if topic {
+			cls = "lane topic"
+		} else if l == runner.Envyard {
+			cls = "lane by"
+		}
+		fmt.Fprintf(&b, `<line x1="%d" y1="%d" x2="%d" y2="%d" class="life"/>`, cx, headH-8, cx, height-6)
+		fmt.Fprintf(&b, `<g class="%s"><rect x="%d" y="6" width="%d" height="%d" rx="%d"/>`, cls, cx-boxW/2, boxW, boxH, map[bool]int{true: 18, false: 6}[topic])
+		label, sub := l, ""
+		if m := modes[l]; m != "" {
+			sub = m
+		}
+		if sub != "" {
+			fmt.Fprintf(&b, `<text x="%d" y="22" class="name">%s</text><text x="%d" y="35" class="mode">%s</text></g>`,
+				cx, esc(clip(label, 20)), cx, esc(clip(sub, 24)))
+		} else {
+			fmt.Fprintf(&b, `<text x="%d" y="29" class="name">%s</text></g>`, cx, esc(clip(label, 20)))
+		}
+	}
+
+	for i, e := range evs {
+		y := headH + i*rowH + rowH/2 + 6
+		x1, x2 := x[e.From], x[e.To]
+		v := string(e.Verdict)
+		label := fmt.Sprintf("%d. %s %s", i+1, e.Method, e.Path)
+		if e.Kind == "kafka" {
+			label = fmt.Sprintf("%d. message", i+1)
+		}
+		// the status goes after the label, colored when it is an error
+		status := ""
+		if e.Kind == "http" {
+			cls := "status"
+			if e.Status >= 400 || e.Status == 0 {
+				cls += " err"
+			}
+			st := fmt.Sprint(e.Status)
+			if e.Stubbed {
+				st += " mock"
+			}
+			status = fmt.Sprintf(` <tspan class="%s">→ %s</tspan>`, cls, esc(st))
+		}
+		fmt.Fprintf(&b, `<a href="#%s-e%d"><g class="ev %s">`, caseID, i+1, v)
+		fmt.Fprintf(&b, `<title>%s</title>`, esc(fmt.Sprintf("%s → %s %s", e.From, e.To, strings.TrimPrefix(label, fmt.Sprintf("%d. ", i+1)))))
+		if x1 == x2 { // a service calling itself
+			fmt.Fprintf(&b, `<path d="M%d,%d h%d v12 h-%d" class="arrow %s" marker-end="url(#%s-%s)"/>`, x1, y-6, selfW, selfW, v, caseID, v)
+			fmt.Fprintf(&b, `<text x="%d" y="%d" class="label" text-anchor="start">%s%s</text>`, x1+selfW+6, y, esc(clip(label, maxText)), status)
+		} else {
+			dash := ""
+			if e.Kind == "kafka" {
+				dash = ` stroke-dasharray="6 4"`
+			}
+			fmt.Fprintf(&b, `<line x1="%d" y1="%d" x2="%d" y2="%d" class="arrow %s"%s marker-end="url(#%s-%s)"/>`, x1, y, x2, y, v, dash, caseID, v)
+			mid := (x1 + x2) / 2
+			fmt.Fprintf(&b, `<text x="%d" y="%d" class="label">%s%s</text>`, mid, y-6, esc(clip(label, maxText)), status)
+		}
+		b.WriteString(`</g></a>`)
+	}
+	b.WriteString(`</svg>`)
+	return template.HTML(b.String())
+}
+
+func clip(s string, n int) string {
+	r := []rune(s)
+	if len(r) > n {
+		return string(r[:n-1]) + "…"
+	}
+	return s
+}
+
+func esc(s string) string { return template.HTMLEscapeString(s) }

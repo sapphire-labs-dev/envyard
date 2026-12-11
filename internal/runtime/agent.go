@@ -1,0 +1,310 @@
+package runtime
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+// Agent runs inside the cluster: it performs scenario actions and reads what happened.
+type Agent struct {
+	Namespace string
+	Kafka     []string // bootstrap servers; empty when the flow has no Kafka
+
+	http *http.Client
+
+	mu    sync.Mutex
+	marks map[string]map[int32]int64 // topic -> partition -> offset at mark time
+}
+
+// NewAgent creates an agent.
+func NewAgent(namespace string, kafka []string) *Agent {
+	return &Agent{
+		Namespace: namespace,
+		Kafka:     kafka,
+		http:      &http.Client{Timeout: 30 * time.Second},
+		marks:     map[string]map[int32]int64{},
+	}
+}
+
+// Handler is the agent API used by the CLI.
+func (a *Agent) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("POST /http", a.handleHTTP)
+	mux.HandleFunc("POST /kafka/produce", a.handleProduce)
+	mux.HandleFunc("POST /kafka/mark", a.handleMark)
+	mux.HandleFunc("GET /kafka/messages", a.handleMessages)
+	mux.HandleFunc("GET /records", a.handleRecords)
+	mux.HandleFunc("POST /records/clear", a.handleClear)
+	mux.HandleFunc("POST /stubs", a.handleStubs)
+	mux.HandleFunc("POST /sql", a.handleSQL)
+	mux.HandleFunc("POST /reset", a.handleReset)
+	return mux
+}
+
+func fail(w http.ResponseWriter, status int, err error) {
+	writeJSON(w, status, ErrorBody{Error: err.Error()})
+}
+
+func decode(r *http.Request, v any) error {
+	return json.NewDecoder(r.Body).Decode(v)
+}
+
+func (a *Agent) handleHTTP(w http.ResponseWriter, r *http.Request) {
+	var act HTTPAction
+	if err := decode(r, &act); err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	url := fmt.Sprintf("http://%s:%d%s", act.Service, act.Port, act.Path)
+	var body io.Reader
+	if len(act.Body) > 0 {
+		body = bytes.NewReader(act.Body)
+	}
+	req, err := http.NewRequestWithContext(r.Context(), act.Method, url, body)
+	if err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := a.http.Do(req)
+	if err != nil {
+		fail(w, http.StatusBadGateway, fmt.Errorf("%s %s: %w", act.Method, url, err))
+		return
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	writeJSON(w, http.StatusOK, HTTPResult{Status: resp.StatusCode, Body: string(b)})
+}
+
+func (a *Agent) client(opts ...kgo.Opt) (*kgo.Client, error) {
+	if len(a.Kafka) == 0 {
+		return nil, errors.New("this flow has no Kafka")
+	}
+	return kgo.NewClient(append([]kgo.Opt{kgo.SeedBrokers(a.Kafka...), kgo.AllowAutoTopicCreation()}, opts...)...)
+}
+
+func (a *Agent) handleProduce(w http.ResponseWriter, r *http.Request) {
+	var act ProduceAction
+	if err := decode(r, &act); err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	cl, err := a.client()
+	if err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	defer cl.Close()
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	if err := cl.ProduceSync(ctx, &kgo.Record{Topic: act.Topic, Value: act.Value}).FirstErr(); err != nil {
+		fail(w, http.StatusBadGateway, fmt.Errorf("produce to %s: %w", act.Topic, err))
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// endOffsets returns the current end offset of every partition of the topics (missing topics are omitted).
+func (a *Agent) endOffsets(ctx context.Context, topics []string) (map[string]map[int32]int64, error) {
+	cl, err := a.client()
+	if err != nil {
+		return nil, err
+	}
+	defer cl.Close()
+	adm := kadm.NewClient(cl)
+	ends, err := adm.ListEndOffsets(ctx, topics...)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]map[int32]int64{}
+	ends.Each(func(o kadm.ListedOffset) {
+		if o.Err != nil {
+			return // unknown topic: it will start at 0
+		}
+		if out[o.Topic] == nil {
+			out[o.Topic] = map[int32]int64{}
+		}
+		out[o.Topic][o.Partition] = o.Offset
+	})
+	return out, nil
+}
+
+func (a *Agent) handleMark(w http.ResponseWriter, r *http.Request) {
+	var req MarkRequest
+	if err := decode(r, &req); err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	ends, err := a.endOffsets(ctx, req.Topics)
+	if err != nil {
+		fail(w, http.StatusBadGateway, err)
+		return
+	}
+	a.mu.Lock()
+	for _, t := range req.Topics {
+		a.marks[t] = ends[t] // nil when the topic does not exist yet: read from the beginning
+	}
+	a.mu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleMessages returns every message of ?topic= published after the last mark.
+func (a *Agent) handleMessages(w http.ResponseWriter, r *http.Request) {
+	topic := r.URL.Query().Get("topic")
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+
+	ends, err := a.endOffsets(ctx, []string{topic})
+	if err != nil {
+		fail(w, http.StatusBadGateway, err)
+		return
+	}
+	a.mu.Lock()
+	marks := a.marks[topic]
+	a.mu.Unlock()
+
+	start := map[int32]kgo.Offset{}
+	remaining := map[int32]int64{}
+	for p, end := range ends[topic] {
+		from := marks[p] // 0 when the partition (or topic) appeared after the mark
+		if end > from {
+			start[p] = kgo.NewOffset().At(from)
+			remaining[p] = end
+		}
+	}
+	msgs := []Message{}
+	if len(start) == 0 {
+		writeJSON(w, http.StatusOK, msgs)
+		return
+	}
+	cl, err := a.client(kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: start}))
+	if err != nil {
+		fail(w, http.StatusBadGateway, err)
+		return
+	}
+	defer cl.Close()
+	for len(remaining) > 0 && ctx.Err() == nil {
+		fetches := cl.PollFetches(ctx)
+		fetches.EachRecord(func(rec *kgo.Record) {
+			if end, ok := remaining[rec.Partition]; ok && rec.Offset < end {
+				msgs = append(msgs, Message{Topic: rec.Topic, Partition: rec.Partition, Offset: rec.Offset,
+					Key: string(rec.Key), Value: string(rec.Value), Time: rec.Timestamp})
+				if rec.Offset+1 >= end {
+					delete(remaining, rec.Partition)
+				}
+			}
+		})
+	}
+	writeJSON(w, http.StatusOK, msgs)
+}
+
+func (a *Agent) handleRecords(w http.ResponseWriter, r *http.Request) {
+	svc := r.URL.Query().Get("service")
+	resp, err := a.http.Get(fmt.Sprintf("http://%s:%d/records", svc, AdminPort))
+	if err != nil {
+		fail(w, http.StatusBadGateway, fmt.Errorf("proxy of %s: %w", svc, err))
+		return
+	}
+	defer resp.Body.Close()
+	var recs []Record
+	if err := json.NewDecoder(resp.Body).Decode(&recs); err != nil {
+		fail(w, http.StatusBadGateway, fmt.Errorf("proxy of %s: %w", svc, err))
+		return
+	}
+	pods, err := a.podsByIP(r.Context())
+	if err != nil {
+		fail(w, http.StatusBadGateway, err)
+		return
+	}
+	for i := range recs {
+		recs[i].Caller = pods[recs[i].RemoteIP]
+	}
+	writeJSON(w, http.StatusOK, recs)
+}
+
+func (a *Agent) handleClear(w http.ResponseWriter, r *http.Request) {
+	var req ClearRequest
+	if err := decode(r, &req); err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	for _, svc := range req.Services {
+		hreq, _ := http.NewRequestWithContext(r.Context(), http.MethodDelete,
+			fmt.Sprintf("http://%s:%d/records", svc, AdminPort), nil)
+		resp, err := a.http.Do(hreq)
+		if err != nil {
+			fail(w, http.StatusBadGateway, fmt.Errorf("proxy of %s: %w", svc, err))
+			return
+		}
+		resp.Body.Close()
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// podsByIP maps pod IPs to the service name (label app.kubernetes.io/name) using the in-cluster API.
+func (a *Agent) podsByIP(ctx context.Context) (map[string]string, error) {
+	const sa = "/var/run/secrets/kubernetes.io/serviceaccount/"
+	token, err := os.ReadFile(sa + "token")
+	if err != nil {
+		return nil, fmt.Errorf("no service account token: %w", err)
+	}
+	ca, err := os.ReadFile(sa + "ca.crt")
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(ca)
+	cl := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet,
+		"https://kubernetes.default.svc/api/v1/namespaces/"+a.Namespace+"/pods", nil)
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
+	resp, err := cl.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("list pods: %s: %s", resp.Status, b)
+	}
+	var list struct {
+		Items []struct {
+			Metadata struct {
+				Labels map[string]string `json:"labels"`
+			} `json:"metadata"`
+			Status struct {
+				PodIP string `json:"podIP"`
+			} `json:"status"`
+		} `json:"items"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, p := range list.Items {
+		if p.Status.PodIP != "" {
+			out[p.Status.PodIP] = p.Metadata.Labels["app.kubernetes.io/name"]
+		}
+	}
+	return out, nil
+}

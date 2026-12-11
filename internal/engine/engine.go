@@ -1,0 +1,401 @@
+// Package engine runs Envyard's operations (deploy a flow, test, publish) for every front end: the CLI
+// prints what happens, `envyard ui` streams it to the browser. Both see the same stages and results.
+package engine
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/sapphire-labs-dev/envyard/internal/execx"
+	"github.com/sapphire-labs-dev/envyard/internal/flowyard"
+	"github.com/sapphire-labs-dev/envyard/internal/infra"
+	"github.com/sapphire-labs-dev/envyard/internal/k8s"
+	"github.com/sapphire-labs-dev/envyard/internal/model"
+	"github.com/sapphire-labs-dev/envyard/internal/plan"
+	"github.com/sapphire-labs-dev/envyard/internal/render"
+	"github.com/sapphire-labs-dev/envyard/internal/runner"
+	"github.com/sapphire-labs-dev/envyard/internal/runtime"
+)
+
+// Stages of bringing a flow up, then running it. The UI draws them as a pipeline.
+const (
+	StageCluster   = "cluster"
+	StageImages    = "images"
+	StageNamespace = "namespace"
+	StageApply     = "apply"
+	StageRollout   = "rollout"
+	StageRun       = "run"
+)
+
+// Stages in order; StageRun is only part of `test`.
+var Stages = []string{StageCluster, StageImages, StageNamespace, StageApply, StageRollout, StageRun}
+
+// Event is a live update: a stage of a flow started or ended, or a scenario/line changed status.
+type Event struct {
+	Type     string           `json:"type"` // "plan", "stage", "progress"
+	Flow     string           `json:"flow"`
+	Stage    string           `json:"stage,omitempty"`
+	Status   runner.Status    `json:"status,omitempty"`
+	Msg      string           `json:"msg,omitempty"`
+	Plan     *PlanView        `json:"plan,omitempty"`
+	Progress *runner.Progress `json:"progress,omitempty"`
+}
+
+// PlanView is a plan as the UI shows it.
+type PlanView struct {
+	Flow       string            `json:"flow"`
+	Entrypoint string            `json:"entrypoint"`
+	Services   map[string]string `json:"services"` // name -> mode
+	Skipped    []string          `json:"skipped"`
+	Infra      []string          `json:"infra"`
+	Warnings   []string          `json:"warnings"`
+}
+
+// ViewOf summarizes a plan.
+func ViewOf(p *plan.Plan) *PlanView {
+	v := &PlanView{Flow: p.Flow, Entrypoint: p.Entrypoint, Services: map[string]string{}, Skipped: p.Skipped,
+		Infra: model.SortedKeys(p.Infra), Warnings: p.Warnings}
+	for _, s := range p.Services {
+		v.Services[s.Name] = s.Mode.String()
+	}
+	return v
+}
+
+// Engine runs operations. Out receives the log (commands and their output); OnEvent, the live updates.
+type Engine struct {
+	Version string
+	Out     io.Writer
+	OnEvent func(Event)
+	OnPlan  func(*model.LoadedWorkspace, *plan.Plan) // the CLI prints the plan before deploying
+
+	built map[string]bool // local images built in this run: `test` deploys flow after flow and must not rebuild
+}
+
+func (e *Engine) out() io.Writer {
+	if e.Out == nil {
+		return os.Stdout
+	}
+	return e.Out
+}
+
+func (e *Engine) emit(ev Event) {
+	if e.OnEvent != nil {
+		e.OnEvent(ev)
+	}
+}
+
+// stage prints the CLI header and tells the UI that the stage started.
+func (e *Engine) stage(flow, name string, n int) {
+	fmt.Fprintf(e.out(), "\n==> %d/5 %s\n", n, name)
+	e.emit(Event{Type: "stage", Flow: flow, Stage: name, Status: runner.Running})
+}
+
+func (e *Engine) done(flow, name string, err error) {
+	ev := Event{Type: "stage", Flow: flow, Stage: name, Status: runner.Passed}
+	if err != nil {
+		ev.Status, ev.Msg = runner.Failed, err.Error()
+	}
+	e.emit(ev)
+}
+
+// PlanFor slices the workspace for one flow.
+func PlanFor(lw *model.LoadedWorkspace, fl *flowyard.Flow, opt plan.Options) (*plan.Plan, error) {
+	return plan.Make(lw, plan.Source{
+		Flow: fl.Name, Origin: fl.Origin(), Participants: fl.Participants(),
+		Topics: fl.Topics(), Entrypoint: fl.Entrypoint(), Observed: fl.Observed(),
+	}, opt)
+}
+
+// Deploy creates/reuses the cluster, builds and loads images, applies the flow (with recording proxies and
+// the agent) and waits for every rollout. It returns the cluster and the applied manifests file.
+func (e *Engine) Deploy(lw *model.LoadedWorkspace, p *plan.Plan, skipBuild bool, timeout string) (execx.Cluster, string, error) {
+	cl := execx.Cluster{Name: lw.Workspace.Cluster.Name}
+	var (
+		runtimeImage, resources string
+		objs                    []k8s.Object
+	)
+	steps := []struct {
+		name string
+		run  func() error
+	}{
+		{StageCluster, func() error { return e.cluster(lw, cl, p.Flow) }},
+		{StageImages, func() (err error) { runtimeImage, err = e.images(lw, cl, p, skipBuild); return err }},
+		{StageNamespace, func() error { return e.namespace(cl, p.Flow) }},
+		{StageApply, func() (err error) { resources, objs, err = e.apply(lw, cl, p, runtimeImage); return err }},
+		{StageRollout, func() error { return e.rollouts(cl, objs, timeout) }},
+	}
+	for i, s := range steps {
+		e.stage(p.Flow, s.name, i+1)
+		err := s.run()
+		e.done(p.Flow, s.name, err)
+		if err != nil {
+			return cl, "", err
+		}
+	}
+	return cl, resources, nil
+}
+
+func (e *Engine) work(lw *model.LoadedWorkspace, flow string) (string, error) {
+	dir := filepath.Join(lw.Root(), ".envyard", flow)
+	return dir, os.MkdirAll(dir, 0o755)
+}
+
+func (e *Engine) cluster(lw *model.LoadedWorkspace, cl execx.Cluster, flow string) error {
+	reg := lw.Workspace.Registry.Local
+	if reg {
+		if err := execx.EnsureRegistry(); err != nil {
+			return err
+		}
+	}
+	if cl.Exists() {
+		fmt.Fprintf(e.out(), "  reusing kind cluster '%s'\n", cl.Name)
+	} else {
+		work, err := e.work(lw, flow)
+		if err != nil {
+			return err
+		}
+		cfg := filepath.Join(work, "kind-config.yaml")
+		if err := os.WriteFile(cfg, []byte(render.KindConfig(lw.Workspace.Cluster.HostPort, reg)), 0o644); err != nil {
+			return err
+		}
+		if err := cl.Create(cfg); err != nil {
+			return err
+		}
+	}
+	if reg {
+		return cl.UseRegistry(execx.ImageHosts(CatalogImages(lw)))
+	}
+	return nil
+}
+
+// images makes every image the flow needs available on the cluster; it returns the runtime image.
+func (e *Engine) images(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan, skipBuild bool) (string, error) {
+	if err := e.checkPublished(p, lw.Workspace.Registry.Local); err != nil {
+		return "", err
+	}
+	runtimeImage, err := execx.BuildRuntimeImage(e.Version)
+	if err != nil {
+		return "", err
+	}
+	if err := cl.LoadImage(runtimeImage); err != nil {
+		return "", err
+	}
+	if e.built == nil {
+		e.built = map[string]bool{}
+	}
+	for _, s := range p.Local() {
+		if !skipBuild && !e.built[s.Image] {
+			if err := execx.BuildImage(lw.MustService(s.Name), s.Image); err != nil {
+				return "", err
+			}
+			e.built[s.Image] = true
+		}
+		if err := cl.LoadImage(s.Image); err != nil {
+			return "", err
+		}
+	}
+	if len(p.Local()) == 0 {
+		fmt.Fprintln(e.out(), "  no local builds; real services use published images")
+	}
+	return runtimeImage, nil
+}
+
+func (e *Engine) namespace(cl execx.Cluster, flow string) error {
+	if active := cl.ActiveFlow(); active != "" && active != flow {
+		fmt.Fprintf(e.out(), "  flow '%s' is active; replacing it (one flow per cluster for now)\n", active)
+		return cl.DeleteNamespace()
+	}
+	return nil
+}
+
+func (e *Engine) apply(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan, runtimeImage string) (string, []k8s.Object, error) {
+	objs, err := render.Render(lw, p, render.Options{
+		BuildID:      strconv.FormatInt(time.Now().UnixMilli(), 10),
+		RuntimeImage: runtimeImage,
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	y, err := k8s.ToYAML(objs)
+	if err != nil {
+		return "", nil, err
+	}
+	work, err := e.work(lw, p.Flow)
+	if err != nil {
+		return "", nil, err
+	}
+	resources := filepath.Join(work, "resources.yaml")
+	if err := os.WriteFile(resources, []byte(y), 0o644); err != nil {
+		return "", nil, err
+	}
+	return resources, objs, cl.Apply(resources)
+}
+
+func (e *Engine) rollouts(cl execx.Cluster, objs []k8s.Object, timeout string) error {
+	for _, o := range objs {
+		if k8s.Kind(o) == "Deployment" {
+			if err := cl.WaitRollout(k8s.Name(o), timeout); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// checkPublished fails early when a real service's image is not in the local registry.
+func (e *Engine) checkPublished(p *plan.Plan, reg bool) error {
+	if !reg {
+		return nil
+	}
+	var missing []string
+	for _, s := range p.Services {
+		if s.Mode == plan.Image && !execx.RegistryHas(s.Image) {
+			missing = append(missing, s.Name)
+			fmt.Fprintf(e.out(), "  missing in the registry: %s\n", s.Image)
+		}
+	}
+	if len(missing) > 0 {
+		return model.Errorf("%d image(s) not published: publish them (envyard publish %s --tag <tag>) "+
+			"or build them here (--local %s)", len(missing), strings.Join(missing, " "), strings.Join(missing, ","))
+	}
+	for _, s := range p.Services {
+		if s.Mode == plan.Image {
+			fmt.Fprintf(e.out(), "  %s from the registry\n", s.Image)
+		}
+	}
+	return nil
+}
+
+// CatalogImages are the published image names of every service of the catalog (any tag).
+func CatalogImages(lw *model.LoadedWorkspace) []string {
+	var out []string
+	for _, name := range lw.Names() {
+		if img := lw.Services[name].Manifest.Image; img != nil && img.Repository != "" {
+			out = append(out, img.Repository+":latest")
+		}
+	}
+	return out
+}
+
+// TestOptions configures `test`.
+type TestOptions struct {
+	Plan       plan.Options
+	Timeout    string // rollout timeout per deployment
+	SkipBuild  bool
+	SkipDeploy bool
+	Reset      bool // reset before every scenario
+}
+
+// Test deploys each flow and runs its scenarios. Modes (flow -> service -> mode) feed the reports.
+func (e *Engine) Test(lw *model.LoadedWorkspace, cat *flowyard.Catalog, flows []string, opt TestOptions) (runner.Result, map[string]map[string]string, error) {
+	total := runner.Result{}
+	modes := map[string]map[string]string{}
+	for _, name := range flows {
+		fl, err := cat.Get(name)
+		if err != nil {
+			return total, modes, err
+		}
+		p, err := PlanFor(lw, fl, opt.Plan)
+		if err != nil {
+			return total, modes, err
+		}
+		if e.OnPlan != nil {
+			e.OnPlan(lw, p)
+		}
+		e.emit(Event{Type: "plan", Flow: fl.Name, Plan: ViewOf(p)})
+		modes[fl.Name] = map[string]string{}
+		for _, s := range p.Services {
+			modes[fl.Name][s.Name] = strings.Replace(s.Mode.String(), " (OpenAPI)", "", 1)
+		}
+		if !opt.SkipDeploy {
+			if _, _, err := e.Deploy(lw, p, opt.SkipBuild, opt.Timeout); err != nil {
+				return total, modes, err
+			}
+		}
+		res, err := e.run(lw, fl, p, opt.Reset)
+		total.Add(res)
+		if err != nil {
+			return total, modes, err
+		}
+	}
+	return total, modes, nil
+}
+
+func (e *Engine) run(lw *model.LoadedWorkspace, fl *flowyard.Flow, p *plan.Plan, reset bool) (runner.Result, error) {
+	fmt.Fprintf(e.out(), "\n==> running flow '%s'\n", fl.Name)
+	e.emit(Event{Type: "stage", Flow: fl.Name, Stage: StageRun, Status: runner.Running})
+	base, stop, err := runner.PortForward("kind-" + lw.Workspace.Cluster.Name)
+	if err != nil {
+		e.done(fl.Name, StageRun, err)
+		return runner.Result{}, err
+	}
+	defer stop()
+	var recorded []string
+	for _, s := range p.Services {
+		recorded = append(recorded, s.Name) // every service, real or mock, is behind a proxy
+	}
+	r := &runner.Runner{LW: lw, Agent: runner.NewAgentClient(base), Out: e.out(),
+		Recorded: recorded, ResetAll: reset, Reset: ResetFor(p),
+		Progress: func(pr runner.Progress) { e.emit(Event{Type: "progress", Flow: fl.Name, Progress: &pr}) }}
+	res := r.RunFlow(fl)
+	var failed error
+	if res.Failed > 0 {
+		failed = fmt.Errorf("%d scenario(s) failed", res.Failed)
+	}
+	e.done(fl.Name, StageRun, failed)
+	return res, nil
+}
+
+// ResetFor lists what a reset cleans in this plan: every database, Redis, and the Kafka consumers' lag.
+func ResetFor(p *plan.Plan) runtime.ResetRequest {
+	var req runtime.ResetRequest
+	if dbs, ok := p.Infra["postgres"]; ok {
+		pg, _ := infra.Get("postgres")
+		for _, db := range dbs {
+			req.Postgres = append(req.Postgres, pg.Outputs("", db)["url"])
+		}
+	}
+	if _, ok := p.Infra["redis"]; ok {
+		req.Redis = infra.RedisAddress
+	}
+	_, req.Kafka = p.Infra["kafka"]
+	return req
+}
+
+// Publish builds services and pushes repository:tag (to the local registry when the workspace has one).
+func (e *Engine) Publish(lw *model.LoadedWorkspace, names []string, tag string) error {
+	reg := lw.Workspace.Registry.Local
+	if reg {
+		if err := execx.EnsureRegistry(); err != nil {
+			return err
+		}
+	}
+	for _, name := range names {
+		s, err := lw.Service(name)
+		if err != nil {
+			return err
+		}
+		if s.Manifest.Image == nil || s.Manifest.Image.Repository == "" {
+			return model.Errorf("%s: no image.repository to publish to", name)
+		}
+		image := s.Manifest.Image.Repository + ":" + tag
+		fmt.Fprintf(e.out(), "\n==> publish %s\n", image)
+		if err := execx.BuildImage(s, image); err != nil {
+			return err
+		}
+		if reg {
+			err = execx.PushLocal(image)
+		} else {
+			err = execx.Run("", "docker", "push", image)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}

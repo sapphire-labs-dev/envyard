@@ -1,0 +1,30 @@
+# Checkout: gateway (A) -> orders (B) -> payments (C) over HTTP,
+# and payments publishes to Kafka for notifications (D), which stays out of the flow.
+@flow('checkout')
+@timeout('15s')
+
+Before Flow:
+  [HTTP] PUT /inventory/SKU-1 inputs [inventory] with { "available": 10, "unitPrice": 19.90 }
+
+Before Scenario:
+  [HTTP] PUT /inventory/SKU-3 inputs [inventory] with { "available": 0, "unitPrice": 5.50 }
+
+Scenario: approved order
+  When [HTTP] POST /checkout inputs [gateway] with { "sku": "SKU-1", "quantity": 2 }
+  Then [gateway] [HTTP] POST /orders inputs [orders] with { "sku": "SKU-1", "quantity": 2 }
+  Then [orders] [HTTP] GET /inventory/SKU-1 inputs [inventory]
+  Then [orders] [HTTP] POST /payments inputs [payments] with {
+    "orderRef": "SKU-1",
+    "amount": 39.80
+  }
+  Then [payments] [KAFKA_MESSAGE] outputs to (payment-processed) with { "status": "APPROVED", "paymentId": "*" }
+  Then [gateway] [HTTP] responds 200 with { "order": { "status": "CONFIRMED", "amount": 39.80 } }
+
+# Same path, different outcome: out of stock, orders must not call payments.
+Scenario: out of stock does not charge the payment
+  When [HTTP] POST /checkout inputs [gateway] with { "sku": "SKU-3", "quantity": 1 }
+  Then [gateway] [HTTP] POST /orders inputs [orders] with { "sku": "SKU-3" }
+  Then [orders] [HTTP] GET /inventory/SKU-3 inputs [inventory]
+  Then not [orders] [HTTP] POST /payments inputs [payments]
+  Then not [payments] [KAFKA_MESSAGE] outputs to (payment-processed)
+  Then [gateway] [HTTP] responds 409

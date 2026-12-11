@@ -1,0 +1,320 @@
+# Envyard reference
+
+- [Workspace manifest](#workspace-manifest) (`envyard-workspace.yaml`)
+- [Service manifest](#service-manifest) (`envyard.yaml`)
+- [The `.flowyard` format](#the-flowyard-format)
+- [How a flow is planned](#how-a-flow-is-planned)
+- [What `check` verifies](#what-check-verifies)
+- [Mocks](#mocks)
+- [Infrastructure](#infrastructure)
+- [How scenarios are observed](#how-scenarios-are-observed)
+
+## Workspace manifest
+
+The catalog of services, usually in a platform repository.
+
+```yaml
+apiVersion: envyard.io/v1alpha1
+kind: Workspace
+name: acme
+
+cluster:
+  name: envyard           # kind cluster name
+  hostPort: 30080         # host port of the flow's entrypoint, for manual calls
+
+defaults:
+  imageTag: main          # tag of published images (override with --tag)
+
+registry:
+  local: true             # run a local registry that kind uses as a mirror (see below)
+
+services:                 # name -> where its envyard.yaml lives
+  gateway:  { path: services/gateway }                       # folder, relative to this file
+  orders:   { repo: git@github.com:acme/orders.git }         # git repository, default branch
+  payments: { repo: https://github.com/acme/pay.git, ref: release-3, dir: services/payments }
+```
+
+- `path`: a folder relative to the workspace file.
+- `repo` (with optional `ref` and `dir`): Envyard clones it into `.envyard/repos/<service>`, fetching
+  once per run (offline, it uses the cached clone with a warning), and checks out `ref`: a branch, a
+  tag or a commit; the default is the remote's default branch. `dir` is the service folder inside the
+  repository (monorepos). The manifest, the contracts and, with `--local`, the build all come from
+  that checkout.
+- `--ref service=ref`, on any command, reads a git service at another ref. Run with `check`, it tells
+  you before deploying anything whether another team's branch breaks your scenarios.
+- `--local service=folder` reads a service from a folder, such as your working copy with uncommitted
+  changes, and builds it from there.
+
+Flows are not listed in the workspace: they come from the `@flow('name')` of the `.flowyard` files.
+
+### Published images and the local registry
+
+A real service that is not built with `--local` runs its published image,
+`image.repository:<tag>`, where the tag comes from `--tag` or `defaults.imageTag`. You only build what
+you are changing; everything else comes from the other teams' CI.
+
+- `envyard publish <service...> | --all --tag <tag>` builds and pushes images (what each team's CI does).
+- With `registry.local: true`, Envyard runs a `registry:2` container (`kind-registry`) on
+  `localhost:5001` and configures the kind nodes to use it as a **mirror** of the catalog's image
+  hosts (e.g. `ghcr.io`). Manifests keep saying `ghcr.io/acme/orders`; `publish` pushes to
+  `localhost:5001/acme/orders:<tag>`. When the mirror does not have an image, the node falls back to
+  the real host.
+- Before deploying, Envyard checks that every published image exists and, if one is missing, says
+  what to do (`publish` or `--local`).
+- Published images are pulled on every rollout (tags like `main` and `pr-42` move); local builds are
+  loaded straight into the nodes.
+- In a company setup, remove `registry.local` and give the nodes pull access to the real registry.
+
+## Service manifest
+
+`envyard.yaml` at the root of each service.
+
+```yaml
+apiVersion: envyard.io/v1alpha1
+kind: Service
+name: payments
+
+image:
+  repository: ghcr.io/acme/payments    # published image
+  build:
+    type: jib                           # jib | dockerfile | command
+    # dockerfile: Dockerfile            # (dockerfile)
+    # context: .                        # (dockerfile)
+    # command: "make image IMAGE={{image}}"   # (command)
+
+port: 8080
+health: /actuator/health                # HTTP readiness probe (optional)
+resources: { memory: 512Mi, cpu: 500m } # limits; requests are half of them
+
+env:                                    # static environment variables
+  JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=75"
+
+provides:
+  http:
+    openapi: api/openapi.yaml           # validates scenarios and generates a mock (Prism)
+  events:                               # topics THIS service publishes
+    - topic: payment-processed
+      asyncapi: api/asyncapi.yaml       # validates the messages of the scenarios
+
+requires:
+  infra:
+    redis:
+      env:
+        SPRING_DATA_REDIS_HOST: "{{host}}"
+    kafka:
+      env:
+        SPRING_KAFKA_BOOTSTRAP_SERVERS: "{{bootstrapServers}}"
+  services:
+    ledger:
+      env:
+        LEDGER_BASE_URL: "{{url}}"
+
+mock:
+  wiremock: mocks/wiremock              # WireMock mappings; they win over the OpenAPI mock
+```
+
+Any language works: you say which environment variable receives which value.
+
+### Template outputs
+
+| Dependency | Outputs |
+|---|---|
+| `services.<x>` | `url` (`http://x:port`), `host`, `port` |
+| `infra.postgres` | `host`, `port`, `database`, `username`, `password`, `jdbcUrl`, `url` (`postgres://...`) |
+| `infra.kafka` | `bootstrapServers`, `host`, `port` |
+| `infra.redis` | `host`, `port`, `url` (`redis://...`) |
+
+A template with an unknown output is a validation error. `requires.infra.postgres` also accepts
+`database: <name>` (default: the service name).
+
+## The `.flowyard` format
+
+### Example
+
+```
+# A -> B -> C over HTTP, and C publishes to D over Kafka, with D out of the flow.
+@flow('checkout')
+@timeout('15s')
+
+Before Flow:
+  [HTTP] PUT /inventory/SKU-1 inputs [inventory] with { "available": 10, "unitPrice": 19.90 }
+
+Scenario: approved order
+  When [HTTP] POST /checkout inputs [gateway] with { "sku": "SKU-1", "quantity": 2 }
+  Then [gateway] [HTTP] POST /orders inputs [orders] with { "sku": "SKU-1", "quantity": 2 }
+  Then [orders] [HTTP] POST /payments inputs [payments] with {
+    "orderRef": "SKU-1",
+    "amount": 39.80
+  }
+  Then [payments] [KAFKA_MESSAGE] outputs to (payment-processed) with { "status": "APPROVED", "paymentId": "*" }
+  Then [gateway] [HTTP] responds 200 with { "order": { "status": "CONFIRMED" } }
+```
+
+### Structure
+
+```
+file      := line*
+tags      := "@flow('name')" (required, one per file) | "@timeout('15s')" | "@settle('2s')" | "@reset"
+hook      := ("Before Flow:" | "Before Scenario:") followed by indented actions and Mock lines
+scenario  := [scenario tags] "Scenario:" name
+             ("Mock" stub)*
+             "When" action
+             ("Then" ["not"] check)*
+comment   := "#" to the end of the line
+```
+
+- Tags before the first `Scenario:` apply to the file; tags right above a `Scenario:` apply to it only.
+- Scenario names are unique within a file.
+- Every scenario has exactly one `When`. Only `Mock` lines may come before it.
+
+### Instructions
+
+**Actions**, performed by Envyard (in `When` and in hooks):
+
+| Instruction | Meaning |
+|---|---|
+| `[HTTP] <METHOD> <path> inputs [svc] with <json>` | Envyard sends this request to `svc` |
+| `[KAFKA_MESSAGE] inputs to (<topic>) with <json>` | Envyard publishes this message to the topic |
+| `[SQL] executes "<sql>" on [svc]` | Envyard runs the statement on the database of `svc` |
+
+**Stubs** (before the `When`, or in hooks):
+
+| Instruction | Meaning |
+|---|---|
+| `Mock [svc] [HTTP] <METHOD> <path> responds <status> [with <json>]` | during the scenario, `svc` answers this to that request |
+
+**Checks** (in `Then`):
+
+| Instruction | Meaning |
+|---|---|
+| `[from] [HTTP] <METHOD> <path> inputs [to] with <json>` | `to` received this request from `from` |
+| `[svc] [KAFKA_MESSAGE] outputs to (<topic>) with <json>` | `svc` published this message to the topic |
+| `[svc] [HTTP] responds <status> [with <json>]` | the response to the trigger (`svc` is the target of the `When`) |
+| `[svc] [SQL] query "<select>" [with <json>]` | the result of the query on the database of `svc` |
+| `not [from] [HTTP] <METHOD> <path> inputs [to] [with <json>]` | `to` did **not** receive this from `from` |
+| `not [svc] [KAFKA_MESSAGE] outputs to (<topic>) [with <json>]` | `svc` did **not** publish this |
+
+- `query` without `with` expects at least one row; `with [ {...}, ... ]` compares the rows in order
+  (same count); `with { ... }` expects one of the rows to match.
+- SQL goes between double quotes (single quotes inside are fine; `\"` escapes a double quote).
+- `with <json>` is optional for requests without a body (e.g. `GET`).
+- JSON may span several lines: reading goes on until the brackets close.
+- Method and path are always written in the line. The contract is used to validate them, not to
+  infer them.
+
+### JSON matching
+
+- Only the fields written in the scenario are compared; extra fields in the real message are ignored.
+- `"*"` accepts any value (the field must exist).
+- Numbers compare by value (`39.80` equals `39.8`).
+- Arrays must have the same length; elements are compared one by one, each one partially.
+
+### Execution and timing
+
+- The `When` is the **trigger**: it runs once.
+- Every `Then` is a **check with a timeout** (default 10s; `@timeout('30s')` on the file or the
+  scenario). The order of `Then` lines is only for reading: parallel calls pass.
+- At the trigger, Envyard notes the position of every Kafka topic and clears the proxies'
+  recordings, so checks only see what happened after it.
+- **Negative** checks (`Then not`) fail as soon as the forbidden thing appears. They watch until the
+  positive checks are done and at least `@settle` (default 2s) has passed since the trigger.
+- `Mock` lines (of the scenario and of its hooks) are installed before the hooks run and removed
+  afterwards: each scenario starts without the previous one's stubs.
+
+### Hooks
+
+- `Before Flow:` runs once, before the first scenario of the file.
+- `Before Scenario:` runs before each scenario.
+- Both accept the same actions as `When` (HTTP, Kafka, SQL) and `Mock` lines.
+
+### Reuse and reset
+
+- Every scenario of a `@flow` shares the same environment.
+- `@reset` (on the file or a scenario) or `--reset` cleans state before the scenario, without
+  recreating anything:
+  - Postgres: `TRUNCATE ... RESTART IDENTITY CASCADE` on every table of every database of the flow,
+    except migration history (Flyway, Liquibase, `schema_migrations`);
+  - Redis: `FLUSHALL`;
+  - Kafka: waits until **every consumer group has no lag**, so messages of the previous scenario do
+    not leak into the next one. Topics and groups are kept.
+
+## How a flow is planned
+
+A flow is every `.flowyard` file with the same `@flow` (by default, found under the workspace
+folder). A flow with `check` errors is not used.
+
+```
+participants = targets and callers of HTTP instructions (hooks included)
+               + publishers checked on Kafka, across every scenario of the flow
+real         = participants ∪ --with − --mock
+mocked       = dependencies of real services that are not real
+skipped      = catalog − real − mocked
+infra        = requires.infra of real services (+ kafka when a scenario uses KAFKA_MESSAGE)
+local        = --local (real services only; "all" means every real one)
+entrypoint   = target of the first HTTP When; exposed on the host (hostPort) for manual use
+```
+
+- A service that only **consumes** a checked message does not run: Envyard reads the topic itself.
+- The target of a `Then not ... inputs [to]` does not become a participant: the forbidden call is
+  seen by the proxy, even in front of a mock. `[SQL]` does make a service a participant: databases
+  only exist for real services.
+- What the scenarios do not observe is mocked even if it is called (in the example `orders` flow,
+  `payments` and `inventory` are mocks).
+- A service prepared by a hook (e.g. `PUT /inventory/...` in `Before Flow`) is a participant: it has
+  to be real to keep the data.
+- `--mock` on an **observed** service (the caller of an HTTP `Then` or the publisher of a Kafka
+  `Then`) prints a warning: those checks will fail against a mock.
+- Every mocked service needs `mock.wiremock` or `provides.http.openapi`.
+- Postgres runs **one instance** with **one database per service**.
+
+## What `check` verifies
+
+`envyard check` needs no cluster. For every `.flowyard`:
+
+| Rule | Level |
+|---|---|
+| syntax, one `@flow`, `When` first in the scenario, unique names | error |
+| every `[svc]` exists in the catalog | error |
+| HTTP: the target has `provides.http.openapi` | warning (cannot validate) |
+| HTTP: `METHOD path` exists in the target's OpenAPI (`/inventory/{sku}` accepts `/inventory/SKU-1`) | error |
+| HTTP: the JSON matches the request schema; **actions** must have the `required` fields, **checks** (partial) need not | error |
+| HTTP: a field the schema does not have (likely a typo) | error |
+| `responds`: the status is declared for the trigger's operation and the JSON matches it | error |
+| `responds`: `[svc]` is the target of the `When` | error |
+| Kafka `outputs`: the topic is in the `provides.events` of `svc` | error |
+| Kafka: the message matches the channel payload in the AsyncAPI (2.x or 3.x) | error |
+| Kafka `inputs`: a topic unknown to the catalog | warning |
+| `[from] ... inputs [to]`: `from` declares `to` in `requires.services` | error |
+| `Mock`: the operation exists, the status is declared and the JSON is a **complete**, valid response | error |
+| `[SQL]`: the service declares `postgres` in `requires.infra` | error |
+| `Then not` only with HTTP calls and Kafka messages; `Mock` only before the `When` | error |
+
+The contract is the source of truth: when the `payments` OpenAPI changes, scenarios that fell out of
+date fail before anything runs.
+
+## Mocks
+
+| Priority | Source | Engine |
+|---|---|---|
+| 1 | `mock.wiremock` (JSON mappings) | WireMock |
+| 2 | `provides.http.openapi` | Prism (answers with the `examples`) |
+| — | `Mock [...]` in a scenario | the recording proxy answers before forwarding (works for mocks **and** real services) |
+
+## Infrastructure
+
+| Capability | Image | Notes |
+|---|---|---|
+| `postgres` | `postgres:16-alpine` | user and password `envyard`; one database per service |
+| `kafka` | Redpanda (dev-container mode) | Kafka API, light; topics are created on first use |
+| `redis` | `redis:7-alpine` | |
+
+## How scenarios are observed
+
+- Every service of the flow, real or mock, has two Kubernetes Services: `<svc>` points to a
+  **recording proxy**, and `<svc>-real` points to the pod. The proxy forwards everything and records
+  method, path, body, status and **caller** (identified by the calling pod's IP).
+- The proxy also holds the scenario's `Mock` stubs: a request that matches one is answered directly
+  (the last matching `Mock` line wins).
+- An **agent** inside the cluster performs the actions, reads Kafka, runs SQL, resets state and
+  gathers the proxies' recordings. The CLI talks only to it, through `kubectl port-forward`.
+- Proxy and agent are the same small Go binary, `envyard-runtime`.

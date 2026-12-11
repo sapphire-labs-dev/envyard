@@ -1,0 +1,114 @@
+// Package runtime is what Envyard runs inside the cluster: a recording proxy in front of every real
+// service and an agent that performs actions and collects observations for `envyard test`.
+package runtime
+
+import (
+	"encoding/json"
+	"time"
+)
+
+const (
+	// AdminPort is where each proxy serves its recordings.
+	AdminPort = 9901
+	// AgentPort is the agent's HTTP API.
+	AgentPort = 8080
+	// AgentName is the agent's Deployment/Service name.
+	AgentName = "envyard-agent"
+	// ImageName is the runtime image (proxy + agent).
+	ImageName = "envyard.local/runtime"
+)
+
+// Record is one HTTP exchange seen by a proxy.
+type Record struct {
+	Seq          int64     `json:"seq"`
+	Time         time.Time `json:"time"`
+	Method       string    `json:"method"`
+	Path         string    `json:"path"` // including query string
+	RemoteIP     string    `json:"remoteIP"`
+	Caller       string    `json:"caller,omitempty"` // filled by the agent from the pod IP
+	Status       int       `json:"status"`
+	RequestBody  string    `json:"requestBody,omitempty"`
+	ResponseBody string    `json:"responseBody,omitempty"`
+	Error        string    `json:"error,omitempty"`
+	Stubbed      bool      `json:"stubbed,omitempty"` // answered by a Mock line, not forwarded
+}
+
+// HTTPAction asks the agent to call a service inside the cluster.
+type HTTPAction struct {
+	Service string          `json:"service"`
+	Port    int             `json:"port"`
+	Method  string          `json:"method"`
+	Path    string          `json:"path"`
+	Body    json.RawMessage `json:"body,omitempty"`
+}
+
+// HTTPResult is the response of an HTTPAction.
+type HTTPResult struct {
+	Status int    `json:"status"`
+	Body   string `json:"body"`
+}
+
+// ProduceAction publishes a message.
+type ProduceAction struct {
+	Topic string          `json:"topic"`
+	Value json.RawMessage `json:"value"`
+}
+
+// MarkRequest snapshots the end offsets of topics: later reads only return newer messages.
+type MarkRequest struct {
+	Topics []string `json:"topics"`
+}
+
+// Message is a Kafka record read by the agent.
+type Message struct {
+	Topic     string    `json:"topic"`
+	Partition int32     `json:"partition"`
+	Offset    int64     `json:"offset"`
+	Key       string    `json:"key,omitempty"`
+	Value     string    `json:"value"`
+	Time      time.Time `json:"time"`
+}
+
+// ClearRequest empties the recordings of some services' proxies.
+type ClearRequest struct {
+	Services []string `json:"services"`
+}
+
+// ErrorBody is returned with non-2xx statuses by the agent and proxies.
+type ErrorBody struct {
+	Error string `json:"error"`
+}
+
+// Stub makes a proxy answer a request itself instead of forwarding it (Mock lines of a scenario).
+type Stub struct {
+	Method string          `json:"method"`
+	Path   string          `json:"path"` // with a query string, it must match exactly; without, any query matches
+	Status int             `json:"status"`
+	Body   json.RawMessage `json:"body,omitempty"`
+}
+
+// StubsRequest replaces the stubs of a service's proxy (an empty list removes them).
+type StubsRequest struct {
+	Service string `json:"service"`
+	Stubs   []Stub `json:"stubs"`
+}
+
+// SQLRequest runs a statement on a database; Query returns rows.
+type SQLRequest struct {
+	URL   string `json:"url"` // postgres://user:pass@host:port/db
+	SQL   string `json:"sql"`
+	Query bool   `json:"query"`
+}
+
+// SQLResult holds the rows of a query (column -> value) or the affected row count.
+type SQLResult struct {
+	Rows     []map[string]any `json:"rows,omitempty"`
+	Affected int64            `json:"affected"`
+}
+
+// ResetRequest cleans state without recreating anything.
+type ResetRequest struct {
+	Postgres []string `json:"postgres,omitempty"` // database URLs: every table is truncated
+	Redis    string   `json:"redis,omitempty"`    // host:port: FLUSHALL
+	Kafka    bool     `json:"kafka"`              // wait until every consumer group has no lag
+}

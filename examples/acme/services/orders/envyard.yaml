@@ -1,0 +1,42 @@
+apiVersion: envyard.io/v1alpha1
+kind: Service
+name: orders
+
+image:
+  repository: ghcr.io/acme/orders
+  build:
+    type: jib
+
+port: 8080
+health: /actuator/health
+resources:
+  memory: 512Mi
+
+env:
+  JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=75 -XX:+UseSerialGC -XX:TieredStopAtLevel=1"
+
+provides:
+  http:
+    openapi: api/openapi.yaml
+  events:
+    - topic: order-created
+      asyncapi: api/asyncapi.yaml
+
+requires:
+  infra:
+    postgres:
+      database: orders
+      env:
+        SPRING_DATASOURCE_URL: "{{jdbcUrl}}"
+        SPRING_DATASOURCE_USERNAME: "{{username}}"
+        SPRING_DATASOURCE_PASSWORD: "{{password}}"
+    kafka:
+      env:
+        SPRING_KAFKA_BOOTSTRAP_SERVERS: "{{bootstrapServers}}"
+  services:
+    payments:
+      env:
+        PAYMENTS_BASE_URL: "{{url}}"
+    inventory:
+      env:
+        INVENTORY_BASE_URL: "{{url}}"

@@ -1,0 +1,45 @@
+openapi: 3.0.3
+info:
+  title: inventory
+  version: 0.0.1
+paths:
+  /inventory/{sku}:
+    parameters:
+      - { name: sku, in: path, required: true, schema: { type: string } }
+    get:
+      responses:
+        "200":
+          description: Stock for a SKU
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Stock" }
+              # Prism returns this example when inventory is mocked
+              example: { sku: "SKU-1", available: 999, unitPrice: 10.00 }
+        "404":
+          description: Unknown SKU
+    put:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [available, unitPrice]
+              properties:
+                available: { type: integer }
+                unitPrice: { type: number }
+      responses:
+        "200":
+          description: Stock after the update
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Stock" }
+              example: { sku: "SKU-1", available: 10, unitPrice: 19.90 }
+components:
+  schemas:
+    Stock:
+      type: object
+      properties:
+        sku: { type: string }
+        available: { type: integer }
+        unitPrice: { type: number }

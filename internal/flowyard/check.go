@@ -1,0 +1,340 @@
+package flowyard
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/sapphire-labs-dev/envyard/internal/contract"
+	"github.com/sapphire-labs-dev/envyard/internal/model"
+)
+
+// Check validates a parsed file against the catalog and the contracts (docs/reference.md). No cluster needed.
+func Check(lw *model.LoadedWorkspace, f *File) []Diagnostic {
+	c := &checker{lw: lw, f: f}
+	for _, st := range f.BeforeFlow {
+		c.step(st, nil)
+	}
+	for _, st := range f.BeforeScenario {
+		c.step(st, nil)
+	}
+	for i := range f.Scenarios {
+		s := &f.Scenarios[i]
+		for _, st := range s.Mocks {
+			c.step(st, s)
+		}
+		if s.When != nil {
+			c.step(*s.When, s)
+		}
+		for _, st := range s.Thens {
+			c.step(st, s)
+		}
+	}
+	sort.SliceStable(c.diags, func(i, j int) bool { return c.diags[i].Line < c.diags[j].Line })
+	return c.diags
+}
+
+type checker struct {
+	lw    *model.LoadedWorkspace
+	f     *File
+	diags []Diagnostic
+}
+
+func (c *checker) err(line int, format string, a ...any) {
+	c.diags = append(c.diags, Diagnostic{File: c.f.Path, Line: line, Msg: fmt.Sprintf(format, a...)})
+}
+
+func (c *checker) warn(line int, format string, a ...any) {
+	c.diags = append(c.diags, Diagnostic{File: c.f.Path, Line: line, Warning: true, Msg: fmt.Sprintf(format, a...)})
+}
+
+// service resolves a name in the catalog, reporting unknown ones.
+func (c *checker) service(line int, name string) *model.LoadedService {
+	s, ok := c.lw.Services[name]
+	if !ok {
+		c.err(line, "service [%s] is not in the workspace catalog (known: %s)", name, strings.Join(c.lw.Names(), ", "))
+		return nil
+	}
+	return s
+}
+
+func (c *checker) step(st Step, sc *Scenario) {
+	switch st.Kind {
+	case HTTPRequest:
+		c.httpRequest(st)
+	case HTTPResponds:
+		c.httpResponds(st, sc)
+	case KafkaOutput:
+		c.kafkaOutput(st)
+	case KafkaInput:
+		c.kafkaInput(st)
+	case HTTPMock:
+		c.httpMock(st)
+	case SQLExec, SQLQuery:
+		c.sql(st)
+	}
+}
+
+func (c *checker) httpMock(st Step) {
+	s := c.service(st.Line, st.Service)
+	if s == nil {
+		return
+	}
+	op := c.operation(st.Line, s, st.Method, st.Path)
+	if op == nil {
+		return
+	}
+	schema, found := op.ResponseSchema(st.Status)
+	if !found {
+		c.err(st.Line, "%s %s of [%s] does not declare status %d (declared: %s)",
+			st.Method, op.Template, st.Service, st.Status, strings.Join(op.Statuses(), ", "))
+		return
+	}
+	if st.HasBody {
+		// the stub is what callers receive: it must be a complete, valid response
+		for _, e := range contract.Validate(schema, st.Body, contract.Full) {
+			c.err(st.Line, "mocked response does not match the contract of [%s] %s %s (%d): %s",
+				st.Service, st.Method, op.Template, st.Status, e)
+		}
+	}
+}
+
+func (c *checker) sql(st Step) {
+	s := c.service(st.Line, st.Service)
+	if s == nil {
+		return
+	}
+	if _, ok := s.Manifest.Requires.Infra["postgres"]; !ok {
+		c.err(st.Line, "[%s] has no database: it does not declare postgres in requires.infra", st.Service)
+	}
+	if strings.TrimSpace(st.SQL) == "" {
+		c.err(st.Line, "the SQL is empty")
+	}
+	if st.HasBody {
+		switch st.Body.(type) {
+		case []any, map[string]any:
+		default:
+			c.err(st.Line, "the expected result of a query is a list of rows [ {...} ] or one row {...}")
+		}
+	}
+}
+
+func mode(st Step) contract.Mode {
+	if st.Role == Action {
+		return contract.Full
+	}
+	return contract.Partial
+}
+
+func (c *checker) httpRequest(st Step) {
+	target := c.service(st.Line, st.Target)
+	var caller *model.LoadedService
+	if st.Service != "" {
+		caller = c.service(st.Line, st.Service)
+	}
+	if caller != nil && target != nil {
+		if _, ok := caller.Manifest.Requires.Services[st.Target]; !ok {
+			c.err(st.Line, "[%s] does not declare [%s] in requires.services of its envyard.yaml, "+
+				"so it cannot call it in the environment", st.Service, st.Target)
+		}
+	}
+	if target == nil {
+		return
+	}
+	op := c.operation(st.Line, target, st.Method, st.Path)
+	if op == nil {
+		return
+	}
+	schema, declared, required := op.RequestSchema()
+	switch {
+	case st.HasBody && !declared:
+		c.err(st.Line, "%s %s of [%s] declares no request body, but the scenario sends one", st.Method, op.Template, st.Target)
+	case !st.HasBody && declared && required && st.Role == Action:
+		c.err(st.Line, "%s %s of [%s] requires a request body: add 'with {...}'", st.Method, op.Template, st.Target)
+	case st.HasBody:
+		for _, e := range contract.Validate(schema, st.Body, mode(st)) {
+			c.err(st.Line, "request body does not match the contract of [%s] %s %s: %s", st.Target, st.Method, op.Template, e)
+		}
+	}
+}
+
+func (c *checker) httpResponds(st Step, sc *Scenario) {
+	if sc == nil || sc.When == nil {
+		return
+	}
+	w := sc.When
+	if w.Kind != HTTPRequest {
+		c.err(st.Line, "'responds' checks the HTTP response of the trigger, but this scenario's When is not an HTTP call")
+		return
+	}
+	if st.Service != w.Target {
+		c.err(st.Line, "'responds' refers to the trigger's target [%s], not [%s]", w.Target, st.Service)
+		return
+	}
+	target := c.lw.Services[w.Target]
+	if target == nil {
+		return // already reported on the When
+	}
+	op := c.operation(-1, target, w.Method, w.Path) // errors already reported on the When line
+	if op == nil {
+		return
+	}
+	schema, found := op.ResponseSchema(st.Status)
+	if !found {
+		c.err(st.Line, "%s %s of [%s] does not declare status %d (declared: %s)",
+			w.Method, op.Template, w.Target, st.Status, strings.Join(op.Statuses(), ", "))
+		return
+	}
+	if st.HasBody {
+		for _, e := range contract.Validate(schema, st.Body, contract.Partial) {
+			c.err(st.Line, "response body does not match the contract of [%s] %s %s (%d): %s",
+				w.Target, w.Method, op.Template, st.Status, e)
+		}
+	}
+}
+
+// operation finds the OpenAPI operation; line < 0 suppresses diagnostics.
+func (c *checker) operation(line int, s *model.LoadedService, method, path string) *contract.Operation {
+	spec := s.Manifest.OpenAPIPath()
+	if spec == "" {
+		if line >= 0 {
+			c.warn(line, "[%s] has no provides.http.openapi; %s %s cannot be validated", s.Name, method, path)
+		}
+		return nil
+	}
+	doc, err := contract.LoadOpenAPI(s.Resolve(spec))
+	if err != nil {
+		if line >= 0 {
+			c.err(line, "%v", err)
+		}
+		return nil
+	}
+	op, err := contract.FindOperation(doc, method, path)
+	if err != nil {
+		if line >= 0 {
+			c.err(line, "[%s] contract: %v", s.Name, err)
+		}
+		return nil
+	}
+	return op
+}
+
+func (c *checker) kafkaOutput(st Step) {
+	pub := c.service(st.Line, st.Service)
+	if pub == nil {
+		return
+	}
+	ev, ok := pub.Manifest.PublishesTopic(st.Topic)
+	if !ok {
+		var topics []string
+		for _, e := range pub.Manifest.Provides.Events {
+			topics = append(topics, e.Topic)
+		}
+		c.err(st.Line, "[%s] does not declare topic (%s) in provides.events (declared: %s)",
+			st.Service, st.Topic, orNone(topics))
+		return
+	}
+	if st.HasBody {
+		c.validateMessage(st, pub, ev, contract.Partial)
+	}
+}
+
+func (c *checker) kafkaInput(st Step) {
+	// find who publishes this topic in the catalog: its AsyncAPI describes the message
+	for _, name := range c.lw.Names() {
+		s := c.lw.Services[name]
+		if ev, ok := s.Manifest.PublishesTopic(st.Topic); ok {
+			c.validateMessage(st, s, ev, contract.Full)
+			return
+		}
+	}
+	c.warn(st.Line, "no service declares topic (%s) in provides.events; the message cannot be validated", st.Topic)
+}
+
+func (c *checker) validateMessage(st Step, s *model.LoadedService, ev model.Event, m contract.Mode) {
+	if ev.AsyncAPI == "" {
+		c.warn(st.Line, "[%s] declares (%s) without asyncapi; the message cannot be validated", s.Name, st.Topic)
+		return
+	}
+	doc, err := contract.LoadAsyncAPI(s.Resolve(ev.AsyncAPI))
+	if err != nil {
+		c.err(st.Line, "%v", err)
+		return
+	}
+	payloads, ok := doc.Payloads[st.Topic]
+	if !ok {
+		c.err(st.Line, "topic (%s) is not in %s of [%s] (declares: %s)",
+			st.Topic, ev.AsyncAPI, s.Name, orNone(doc.Topics()))
+		return
+	}
+	if len(payloads) == 0 {
+		return
+	}
+	var first []string
+	for i, p := range payloads {
+		errs := contract.Validate(p, st.Body, m)
+		if len(errs) == 0 {
+			return
+		}
+		if i == 0 {
+			first = errs
+		}
+	}
+	for _, e := range first {
+		c.err(st.Line, "message does not match the AsyncAPI of [%s] (%s): %s", s.Name, st.Topic, e)
+	}
+}
+
+func orNone(list []string) string {
+	if len(list) == 0 {
+		return "none"
+	}
+	return strings.Join(list, ", ")
+}
+
+// Discover expands files and directories into .flowyard files (directories are walked recursively).
+func Discover(paths []string) ([]string, error) {
+	var out []string
+	seen := map[string]bool{}
+	add := func(p string) {
+		if abs, err := filepath.Abs(p); err == nil && !seen[abs] {
+			seen[abs] = true
+			out = append(out, p)
+		}
+	}
+	for _, p := range paths {
+		st, err := os.Stat(p)
+		if err != nil {
+			return nil, model.Errorf("%s: not found", p)
+		}
+		if !st.IsDir() {
+			add(p)
+			continue
+		}
+		err = filepath.WalkDir(p, func(path string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				switch d.Name() {
+				case ".git", ".envyard", "target", "node_modules", "testdata":
+					if path != p {
+						return filepath.SkipDir
+					}
+				}
+				return nil
+			}
+			if strings.HasSuffix(d.Name(), Extension) {
+				add(path)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}

@@ -1,0 +1,292 @@
+package runner
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sapphire-labs-dev/envyard/internal/flowyard"
+	"github.com/sapphire-labs-dev/envyard/internal/load"
+	"github.com/sapphire-labs-dev/envyard/internal/runtime"
+)
+
+// fakeAgent simulates the cluster: the trigger produces some records/messages.
+type fakeAgent struct {
+	onHTTP   func(a runtime.HTTPAction) runtime.HTTPResult
+	records  map[string][]runtime.Record
+	messages map[string][]runtime.Message
+	rows     map[string][]map[string]any // SQL -> rows
+	calls    []string
+}
+
+func (f *fakeAgent) Stubs(svc string, stubs []runtime.Stub) error {
+	var parts []string
+	for _, s := range stubs {
+		parts = append(parts, fmt.Sprintf("%s %s %d %s", s.Method, s.Path, s.Status, s.Body))
+	}
+	f.calls = append(f.calls, "stubs "+svc+" ["+strings.Join(parts, "; ")+"]")
+	return nil
+}
+func (f *fakeAgent) SQL(req runtime.SQLRequest) (runtime.SQLResult, error) {
+	f.calls = append(f.calls, "sql "+req.URL+" "+req.SQL)
+	return runtime.SQLResult{Rows: f.rows[req.SQL]}, nil
+}
+func (f *fakeAgent) Reset(req runtime.ResetRequest) error {
+	f.calls = append(f.calls, fmt.Sprintf("reset pg=%d redis=%s kafka=%v", len(req.Postgres), req.Redis, req.Kafka))
+	return nil
+}
+
+func (f *fakeAgent) HTTP(a runtime.HTTPAction) (runtime.HTTPResult, error) {
+	f.calls = append(f.calls, "http "+a.Method+" "+a.Service+a.Path)
+	return f.onHTTP(a), nil
+}
+func (f *fakeAgent) Produce(topic string, _ json.RawMessage) error {
+	f.calls = append(f.calls, "produce "+topic)
+	return nil
+}
+func (f *fakeAgent) Mark(topics []string) error {
+	f.calls = append(f.calls, "mark "+strings.Join(topics, ","))
+	return nil
+}
+func (f *fakeAgent) Messages(topic string) ([]runtime.Message, error) { return f.messages[topic], nil }
+func (f *fakeAgent) Records(svc string) ([]runtime.Record, error)     { return f.records[svc], nil }
+func (f *fakeAgent) Clear([]string) error {
+	f.calls = append(f.calls, "clear")
+	return nil
+}
+
+const flow = `@flow('checkout')
+
+Before Flow:
+  [HTTP] PUT /inventory/SKU-1 inputs [inventory] with { "available": 10, "unitPrice": 19.90 }
+
+Scenario: approved
+  When [HTTP] POST /checkout inputs [gateway] with { "sku": "SKU-1", "quantity": 2 }
+  Then [gateway] [HTTP] POST /orders inputs [orders] with { "sku": "SKU-1" }
+  Then [orders] [HTTP] POST /payments inputs [payments] with { "amount": 39.80 }
+  Then [payments] [KAFKA_MESSAGE] outputs to (payment-processed) with { "status": "APPROVED", "paymentId": "*" }
+  Then [gateway] [HTTP] responds 200 with { "order": { "status": "CONFIRMED" } }
+`
+
+func run(t *testing.T, agent *fakeAgent, src string) (Result, string) {
+	t.Helper()
+	return runWith(t, agent, src, nil)
+}
+
+func runWith(t *testing.T, agent *fakeAgent, src string, setup func(*Runner)) (Result, string) {
+	t.Helper()
+	lw, err := load.Workspace(filepath.Join("..", "..", "examples", "acme", "envyard-workspace.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, diags := flowyard.Parse("t.flowyard", src)
+	if len(diags) > 0 {
+		t.Fatal(diags)
+	}
+	for i := range f.Scenarios {
+		f.Scenarios[i].Timeout = 300 * time.Millisecond
+		f.Scenarios[i].Settle = 100 * time.Millisecond
+	}
+	var out bytes.Buffer
+	r := &Runner{LW: lw, Agent: agent, Out: &out, Recorded: []string{"gateway", "orders", "payments", "inventory"},
+		Poll: 50 * time.Millisecond, Reset: runtime.ResetRequest{Postgres: []string{"pg"}, Redis: "redis:6379", Kafka: true}}
+	if setup != nil {
+		setup(r)
+	}
+	res := r.RunFlow(&flowyard.Flow{Name: f.Flow, Files: []*flowyard.File{f}})
+	return res, out.String()
+}
+
+func happyAgent() *fakeAgent {
+	return &fakeAgent{
+		onHTTP: func(a runtime.HTTPAction) runtime.HTTPResult {
+			if a.Service == "gateway" {
+				return runtime.HTTPResult{Status: 200, Body: `{"via":"gateway","order":{"id":7,"status":"CONFIRMED","amount":39.8}}`}
+			}
+			return runtime.HTTPResult{Status: 200, Body: `{}`}
+		},
+		records: map[string][]runtime.Record{
+			"orders":   {{Method: "POST", Path: "/orders", Caller: "gateway", RequestBody: `{"sku":"SKU-1","quantity":2}`}},
+			"payments": {{Method: "POST", Path: "/payments", Caller: "orders", RequestBody: `{"orderRef":"SKU-1","amount":39.8}`}},
+		},
+		messages: map[string][]runtime.Message{
+			"payment-processed": {{Value: `{"paymentId":"p-1","orderRef":"SKU-1","amount":39.8,"status":"APPROVED"}`}},
+		},
+	}
+}
+
+func TestHappyPath(t *testing.T) {
+	a := happyAgent()
+	res, out := run(t, a, flow)
+	if res.Passed != 1 || res.Failed != 0 {
+		t.Fatalf("result %+v\n%s", res, out)
+	}
+	// hook, then clear + mark before the trigger
+	want := []string{"http PUT inventory/inventory/SKU-1", "clear", "mark payment-processed", "http POST gateway/checkout"}
+	if strings.Join(a.calls, "|") != strings.Join(want, "|") {
+		t.Fatalf("calls = %v", a.calls)
+	}
+}
+
+func TestFailuresExplainWhatHappened(t *testing.T) {
+	a := happyAgent()
+	a.records["payments"][0].Caller = "gateway"                                        // wrong caller
+	a.records["orders"][0].RequestBody = `{"sku":"SKU-9","quantity":2}`                // wrong body
+	a.messages["payment-processed"][0].Value = `{"paymentId":"p","status":"DECLINED"}` // wrong status
+	res, out := run(t, a, flow)
+	if res.Failed != 1 {
+		t.Fatalf("result %+v\n%s", res, out)
+	}
+	for _, s := range []string{
+		`$.sku: expected "SKU-1", got "SKU-9"`,
+		"came from [gateway], not [orders]",
+		`$.status: expected "APPROVED", got "DECLINED"`,
+		"waited 300ms",
+	} {
+		if !strings.Contains(out, s) {
+			t.Errorf("output missing %q:\n%s", s, out)
+		}
+	}
+	if strings.Contains(out, "responds") {
+		t.Errorf("responds check should have passed:\n%s", out)
+	}
+}
+
+func TestNothingHappened(t *testing.T) {
+	a := happyAgent()
+	a.records = map[string][]runtime.Record{}
+	a.messages = map[string][]runtime.Message{}
+	a.onHTTP = func(runtime.HTTPAction) runtime.HTTPResult {
+		return runtime.HTTPResult{Status: 409, Body: `{"error":"x"}`}
+	}
+	_, out := run(t, a, flow)
+	// the Before Flow PUT failing (409) stops the scenario with a clear message
+	if !strings.Contains(out, "Before Flow failed") {
+		t.Fatalf("output:\n%s", out)
+	}
+}
+
+func TestNoRequestsAndNoMessages(t *testing.T) {
+	a := happyAgent()
+	a.records = map[string][]runtime.Record{}
+	a.messages = map[string][]runtime.Message{}
+	_, out := run(t, a, flow)
+	for _, s := range []string{"received no requests after the trigger", "nothing was published after the trigger"} {
+		if !strings.Contains(out, s) {
+			t.Errorf("output missing %q:\n%s", s, out)
+		}
+	}
+}
+
+func TestSamePath(t *testing.T) {
+	if !samePath("/inventory/SKU-1", "/inventory/SKU-1?x=1") || samePath("/a?x=1", "/a?x=2") || samePath("/a", "/b") {
+		t.Fatal("samePath")
+	}
+}
+
+const phase2 = `@flow('checkout')
+@reset
+
+Scenario: declined payment
+  Mock [payments] [HTTP] POST /payments responds 402 with { "status": "DECLINED" }
+  When [HTTP] POST /checkout inputs [gateway] with { "sku": "SKU-1", "quantity": 2 }
+  Then not [payments] [KAFKA_MESSAGE] outputs to (payment-processed)
+  Then [orders] [SQL] query "SELECT status FROM orders" with { "status": "REJECTED" }
+
+Scenario: no stubs left
+  When [HTTP] POST /checkout inputs [gateway] with { "sku": "SKU-1", "quantity": 2 }
+  Then [orders] [SQL] query "SELECT count(*) AS n FROM orders" with [ { "n": 1 } ]
+`
+
+func TestMocksResetSQLAndNegatives(t *testing.T) {
+	a := happyAgent()
+	a.messages = map[string][]runtime.Message{}
+	a.rows = map[string][]map[string]any{
+		"SELECT status FROM orders":        {{"status": "CONFIRMED"}, {"status": "REJECTED"}},
+		"SELECT count(*) AS n FROM orders": {{"n": 1}},
+	}
+	res, out := run(t, a, phase2)
+	if res.Passed != 2 {
+		t.Fatalf("result %+v\n%s", res, out)
+	}
+	calls := strings.Join(a.calls, "\n")
+	for _, want := range []string{
+		"reset pg=1 redis=redis:6379 kafka=true",
+		`stubs payments [POST /payments 402 {"status":"DECLINED"}]`,
+		"stubs payments []", // removed for the second scenario
+		"sql postgres://envyard:envyard@postgres:5432/orders SELECT status FROM orders",
+	} {
+		if !strings.Contains(calls, want) {
+			t.Errorf("missing call %q in:\n%s", want, calls)
+		}
+	}
+	if strings.Index(calls, "stubs payments [POST") > strings.Index(calls, "http POST gateway/checkout") {
+		t.Errorf("stubs must be installed before the trigger:\n%s", calls)
+	}
+}
+
+func TestNegativeCheckFails(t *testing.T) {
+	a := happyAgent() // payment-processed IS published
+	_, out := run(t, a, phase2)
+	if !strings.Contains(out, "[payments] published to (payment-processed), but the scenario says it must not") {
+		t.Fatalf("output:\n%s", out)
+	}
+	if !strings.Contains(out, "no row matches") {
+		t.Fatalf("SQL failure missing:\n%s", out)
+	}
+}
+
+func TestMockOfUndeployedService(t *testing.T) {
+	a := happyAgent()
+	src := strings.Replace(phase2, "Mock [payments]", "Mock [notifications]", 1)
+	src = strings.Replace(src, "POST /payments responds 402 with { \"status\": \"DECLINED\" }", "POST /x responds 200", 1)
+	_, out := run(t, a, src)
+	if !strings.Contains(out, "Mock [notifications]: the service is not deployed") {
+		t.Fatalf("output:\n%s", out)
+	}
+}
+
+func TestWrongResponseFailsWithoutWaiting(t *testing.T) {
+	a := happyAgent()
+	src := strings.Replace(flow, "responds 200", "responds 409", 1)
+	start := time.Now()
+	_, out := run(t, a, src)
+	if !strings.Contains(out, "responded 200, expected 409") {
+		t.Fatalf("output:\n%s", out)
+	}
+	if strings.Contains(out, "waited") || time.Since(start) > 250*time.Millisecond {
+		t.Fatalf("a wrong response is final; it must not wait for the timeout (%s):\n%s", time.Since(start), out)
+	}
+}
+
+func TestProgressReportsEveryLine(t *testing.T) {
+	var got []Progress
+	runWith(t, happyAgent(), flow, func(r *Runner) { r.Progress = func(p Progress) { got = append(got, p) } })
+	var last Progress
+	lines := map[int]Status{}
+	for _, p := range got {
+		if p.Role == "scenario" {
+			last = p
+		} else {
+			lines[p.Line] = p.Status
+		}
+	}
+	if got[0].Role != "scenario" || got[0].Status != Running {
+		t.Errorf("first update = %+v", got[0])
+	}
+	if last.Status != Passed {
+		t.Errorf("scenario ended %+v", last)
+	}
+	for line, st := range lines {
+		if st != Passed {
+			t.Errorf("line %d ended %s", line, st)
+		}
+	}
+	if len(lines) == 0 {
+		t.Error("no line updates")
+	}
+}

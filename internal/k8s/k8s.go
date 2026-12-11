@@ -1,0 +1,161 @@
+// Package k8s has tiny builders for the Kubernetes objects Envyard emits (plain maps → YAML).
+package k8s
+
+import (
+	"bytes"
+	"regexp"
+	"strconv"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/sapphire-labs-dev/envyard/internal/model"
+)
+
+// Object is a Kubernetes object (or any nested part of one).
+type Object = map[string]any
+
+// Names shared by every object Envyard emits.
+const (
+	// Namespace holds the active flow.
+	Namespace = "envyard"
+	// LabelApp names the service a pod belongs to.
+	LabelApp = "app.kubernetes.io/name"
+	// LabelRole is "service", "mock" or "infra".
+	LabelRole = "envyard.io/role"
+	// AnnotationFlow, on the namespace, names the deployed flow.
+	AnnotationFlow = "envyard.io/flow"
+)
+
+// NamespaceObject is the namespace that holds a flow, annotated with the flow name.
+func NamespaceObject(flow string) Object {
+	return Object{
+		"apiVersion": "v1",
+		"kind":       "Namespace",
+		"metadata":   Object{"name": Namespace, "annotations": Object{AnnotationFlow: flow}},
+	}
+}
+
+func metadata(name, role string) Object {
+	return Object{
+		"name":      name,
+		"namespace": Namespace,
+		"labels":    Object{LabelApp: name, LabelRole: role},
+	}
+}
+
+// EnvList converts a map to a container env list (sorted by name).
+func EnvList(env map[string]string) []any {
+	list := make([]any, 0, len(env))
+	for _, k := range model.SortedKeys(env) {
+		list = append(list, Object{"name": k, "value": env[k]})
+	}
+	return list
+}
+
+// Deployment is a single-container Deployment. selectorName is the pod label the Service selects.
+func Deployment(name, role, selectorName string, container Object, volumes []any, podAnnotations map[string]string) Object {
+	podMeta := Object{"labels": Object{LabelApp: selectorName, LabelRole: role}}
+	if len(podAnnotations) > 0 {
+		podMeta["annotations"] = podAnnotations
+	}
+	podSpec := Object{"containers": []any{container}}
+	if len(volumes) > 0 {
+		podSpec["volumes"] = volumes
+	}
+	return Object{
+		"apiVersion": "apps/v1",
+		"kind":       "Deployment",
+		"metadata":   metadata(name, role),
+		"spec": Object{
+			"replicas": 1,
+			"selector": Object{"matchLabels": Object{LabelApp: selectorName}},
+			"template": Object{"metadata": podMeta, "spec": podSpec},
+		},
+	}
+}
+
+// Service is a ClusterIP Service, or NodePort when nodePort > 0.
+func Service(name, role, selectorName string, port, targetPort, nodePort int) Object {
+	p := Object{"name": "main", "port": port, "targetPort": targetPort}
+	typ := "ClusterIP"
+	if nodePort > 0 {
+		p["nodePort"] = nodePort
+		typ = "NodePort"
+	}
+	return Object{
+		"apiVersion": "v1",
+		"kind":       "Service",
+		"metadata":   metadata(name, role),
+		"spec": Object{
+			"type":     typ,
+			"selector": Object{LabelApp: selectorName},
+			"ports":    []any{p},
+		},
+	}
+}
+
+// ConfigMap is a ConfigMap with string data.
+func ConfigMap(name, role string, data map[string]string) Object {
+	d := Object{}
+	for k, v := range data {
+		d[k] = v
+	}
+	return Object{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata":   metadata(name, role),
+		"data":       d,
+	}
+}
+
+// Resources requests half the memory limit: more pods fit on a laptop, runaway JVMs are capped.
+func Resources(memory, cpu string) Object {
+	req := Object{"memory": halfOf(memory), "cpu": "50m"}
+	lim := Object{"memory": memory}
+	if cpu != "" {
+		req["cpu"] = cpu
+		lim["cpu"] = cpu
+	}
+	return Object{"requests": req, "limits": lim}
+}
+
+var quantity = regexp.MustCompile(`^(\d+)([A-Za-z]*)$`)
+
+func halfOf(q string) string {
+	m := quantity.FindStringSubmatch(q)
+	if m == nil {
+		return q
+	}
+	n, _ := strconv.Atoi(m[1])
+	if n/2 < 1 {
+		return "1" + m[2]
+	}
+	return strconv.Itoa(n/2) + m[2]
+}
+
+// ToYAML serializes objects as a multi-document YAML stream.
+func ToYAML(objects []Object) (string, error) {
+	var buf bytes.Buffer
+	for i, o := range objects {
+		if i > 0 {
+			buf.WriteString("---\n")
+		}
+		enc := yaml.NewEncoder(&buf)
+		enc.SetIndent(2)
+		if err := enc.Encode(o); err != nil {
+			return "", err
+		}
+		_ = enc.Close()
+	}
+	return buf.String(), nil
+}
+
+// Kind returns an object's kind.
+func Kind(o Object) string { s, _ := o["kind"].(string); return s }
+
+// Name returns an object's metadata.name.
+func Name(o Object) string {
+	m, _ := o["metadata"].(Object)
+	s, _ := m["name"].(string)
+	return s
+}
