@@ -17,6 +17,8 @@ const (
 	Full Mode = iota
 	// Partial: the value is an expectation; only the fields written are checked.
 	Partial
+	// Template: like Full, but the wildcard stands for values only known when it is sent.
+	Template
 )
 
 // Wildcard matches any value in expectations.
@@ -34,7 +36,7 @@ func validate(s *openapi3.Schema, v any, mode Mode, path string, errs *[]string)
 	if s == nil {
 		return
 	}
-	if str, ok := v.(string); ok && str == Wildcard && mode == Partial {
+	if str, ok := v.(string); ok && str == Wildcard && mode != Full {
 		return
 	}
 	add := func(format string, a ...any) { *errs = append(*errs, path+": "+fmt.Sprintf(format, a...)) }
@@ -97,7 +99,7 @@ func validate(s *openapi3.Schema, v any, mode Mode, path string, errs *[]string)
 				add("unknown field '%s' (contract has: %s)", k, strings.Join(propNames(s), ", "))
 			}
 		}
-		if mode == Full {
+		if mode != Partial {
 			for _, r := range s.Required {
 				if _, ok := val[r]; !ok {
 					add("missing required field '%s'", r)

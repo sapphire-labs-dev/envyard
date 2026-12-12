@@ -113,3 +113,22 @@ func TestRetryableDialErrors(t *testing.T) {
 		t.Errorf("refused should be retried: %v", err)
 	}
 }
+
+func TestProxyHeaders(t *testing.T) {
+	p, err := NewProxy("http://127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.stubs = []Stub{{Method: "GET", Path: "/x", Status: 200, Headers: map[string]string{"X-Id": "7"}}}
+	r := httptest.NewRequest(http.MethodGet, "/x", nil)
+	r.Header.Add("X-Tenant", "a")
+	r.Header.Add("X-Tenant", "b")
+	w := httptest.NewRecorder()
+	p.Handler().ServeHTTP(w, r)
+	if w.Header().Get("X-Id") != "7" {
+		t.Errorf("stub headers = %v", w.Header())
+	}
+	if got := p.records[0].RequestHeaders["X-Tenant"]; got != "a, b" {
+		t.Errorf("recorded %q", got)
+	}
+}

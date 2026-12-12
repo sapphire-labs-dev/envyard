@@ -37,7 +37,7 @@ func (fl *Flow) Participants() []string {
 	return out
 }
 
-// Topics is the union of the Kafka topics the scenarios publish to or check.
+// Topics is the union of the Kafka topics the scenarios publish to, check or mock.
 func (fl *Flow) Topics() []string {
 	var out []string
 	for _, f := range fl.Files {
@@ -50,24 +50,50 @@ func (fl *Flow) Topics() []string {
 	return out
 }
 
-// Sent is the union of the Kafka topics Envyard itself publishes to (in When lines and hooks).
+// Sent is the union of the Kafka topics Envyard itself publishes to in When lines and hooks.
 func (fl *Flow) Sent() []string {
+	return fl.topics(func(st Step) string {
+		if st.Kind == KafkaInput {
+			return st.Topic
+		}
+		return ""
+	})
+}
+
+// MockedOn are the topics the Kafka mocks listen to.
+func (fl *Flow) MockedOn() []string {
+	return fl.topics(func(st Step) string {
+		if st.Kind == KafkaMock {
+			return st.Topic
+		}
+		return ""
+	})
+}
+
+// MockedTo are the topics the Kafka mocks answer on.
+func (fl *Flow) MockedTo() []string {
+	return fl.topics(func(st Step) string {
+		if st.Kind == KafkaMock {
+			return st.Reply.Topic
+		}
+		return ""
+	})
+}
+
+// topics collects what pick returns for the steps Envyard performs (hooks, mocks and triggers).
+func (fl *Flow) topics(pick func(Step) string) []string {
 	var out []string
-	visit := func(st Step) {
-		if st.Kind == KafkaInput && !slices.Contains(out, st.Topic) {
-			out = append(out, st.Topic)
-		}
-	}
 	for _, f := range fl.Files {
-		for _, st := range f.BeforeFlow {
-			visit(st)
-		}
-		for _, st := range f.BeforeScenario {
-			visit(st)
-		}
+		steps := slices.Concat(f.BeforeFlow, f.BeforeScenario)
 		for _, s := range f.Scenarios {
+			steps = append(steps, s.Mocks...)
 			if s.When != nil {
-				visit(*s.When)
+				steps = append(steps, *s.When)
+			}
+		}
+		for _, st := range steps {
+			if t := pick(st); t != "" && !slices.Contains(out, t) {
+				out = append(out, t)
 			}
 		}
 	}

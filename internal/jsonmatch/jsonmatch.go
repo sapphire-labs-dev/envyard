@@ -1,5 +1,6 @@
 // Package jsonmatch compares an expected JSON (from a .flowyard) with an actual one, partially:
-// only the fields written in the expectation are checked; "*" accepts any value; numbers compare by value.
+// only the fields written in the expectation are checked; "*" accepts any value; numbers compare by value; "$name"
+// captures a value the first time and compares with it from then on.
 package jsonmatch
 
 import (
@@ -23,17 +24,30 @@ func Decode(s string) (any, error) {
 	return v, nil
 }
 
-// Match returns the differences between expected and actual (empty means it matches).
+// Match returns the differences between expected and actual (empty means it matches). Variables are not
+// special here.
 func Match(expected, actual any) []string {
-	var diffs []string
-	match(expected, actual, "$", &diffs)
-	return diffs
+	var m matcher
+	m.match(expected, actual, "$")
+	return m.diffs
 }
 
-func match(exp, act any, path string, diffs *[]string) {
-	add := func(format string, a ...any) { *diffs = append(*diffs, path+": "+fmt.Sprintf(format, a...)) }
+type matcher struct {
+	vars     Vars // nil: "$name" is an ordinary string
+	captured Vars
+	diffs    []string
+}
+
+func (m *matcher) match(exp, act any, path string) {
+	add := func(format string, a ...any) { m.diffs = append(m.diffs, path+": "+fmt.Sprintf(format, a...)) }
 
 	if s, ok := exp.(string); ok && s == Wildcard {
+		return
+	}
+	if name, ok := Var(exp); ok && m.vars != nil {
+		if d := m.variable(name, act); d != "" {
+			add("%s", d)
+		}
 		return
 	}
 	switch e := exp.(type) {
@@ -54,7 +68,7 @@ func match(exp, act any, path string, diffs *[]string) {
 				add("missing field '%s'", k)
 				continue
 			}
-			match(e[k], v, path+"."+k, diffs)
+			m.match(e[k], v, path+"."+k)
 		}
 	case []any:
 		a, ok := act.([]any)
@@ -67,7 +81,7 @@ func match(exp, act any, path string, diffs *[]string) {
 			return
 		}
 		for i := range e {
-			match(e[i], a[i], fmt.Sprintf("%s[%d]", path, i), diffs)
+			m.match(e[i], a[i], fmt.Sprintf("%s[%d]", path, i))
 		}
 	default:
 		if !equalScalar(exp, act) {

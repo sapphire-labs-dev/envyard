@@ -123,6 +123,18 @@ Scenario: a declined payment rejects the order
   Then not [orders] [KAFKA_MESSAGE] outputs to (order-created) with { "status": "CONFIRMED" }
 ```
 
+It can also send and check `headers {...}`, follow an id along the flow with a variable, and stand in for the
+services that would answer a message:
+
+```
+Scenario: the reply confirms the order
+  Mock on (order-requested) with { "correlationId": "$id" }
+    outputs to (order-result) with { "correlationId": "$id", "status": "CONFIRMED" }
+  When [HTTP] POST /orders inputs [orders-api] headers { "X-Tenant": "acme" } with { "sku": "SKU-1", "quantity": 2 }
+  Then [orders-api] [KAFKA_MESSAGE] outputs to (order-requested) with { "correlationId": "$id" }
+  Then [orders-api] [HTTP] responds 200 with { "status": "CONFIRMED", "correlationId": "$id" }
+```
+
 Every service runs behind a proxy that records what it receives; an agent inside the cluster
 triggers the `When`, reads Kafka from the moment of the trigger and checks each `Then` until the
 `@timeout`. A failure looks like this:

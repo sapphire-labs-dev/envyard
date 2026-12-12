@@ -1,0 +1,22 @@
+# The orders-api team testing only its own service: stock and billing do not run. Envyard reads
+# order-requested and answers on order-result in their place.
+@flow('orders-api')
+@timeout('15s')
+
+Scenario: the reply confirms the order
+  Mock on (order-requested) with { "correlationId": "$id", "sku": "$sku", "quantity": "$quantity" }
+    outputs to (order-result) with { "correlationId": "$id", "sku": "$sku", "quantity": "$quantity", "status": "CONFIRMED" }
+  When [HTTP] POST /orders inputs [orders-api] with { "sku": "SKU-1", "quantity": 2 }
+  Then [orders-api] [KAFKA_MESSAGE] outputs to (order-requested) with { "sku": "SKU-1", "correlationId": "$id" }
+  Then [orders-api] [HTTP] responds 200 with { "status": "CONFIRMED", "quantity": 2, "correlationId": "$id" }
+
+Scenario: a reply to somebody else is ignored
+  Mock on (order-requested) outputs to (order-result) with {
+    "correlationId": "another-order", "sku": "SKU-1", "quantity": 2, "status": "CONFIRMED"
+  }
+  When [HTTP] POST /orders inputs [orders-api] with { "sku": "SKU-1", "quantity": 2 }
+  Then [orders-api] [HTTP] responds 504
+
+Scenario: nobody replies
+  When [HTTP] POST /orders inputs [orders-api] with { "sku": "SKU-1", "quantity": 2 }
+  Then [orders-api] [HTTP] responds 504 with { "error": "*" }

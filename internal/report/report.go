@@ -237,6 +237,9 @@ func diagram(caseID string, evs []runner.Event, modes map[string]string) templat
 		label := fmt.Sprintf("%d. %s %s", i+1, e.Method, e.Path)
 		if e.Kind == "kafka" {
 			label = fmt.Sprintf("%d. message", i+1)
+			if e.Stubbed {
+				label += " (mock)"
+			}
 		}
 		// the status goes after the label, colored when it is an error
 		status := ""

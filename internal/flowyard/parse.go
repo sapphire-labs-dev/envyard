@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/sapphire-labs-dev/envyard/internal/jsonmatch"
 )
 
 // Extension of scenario files.
@@ -34,7 +36,10 @@ const (
 	HTTPMock                 // Mock [svc] [HTTP] METHOD path responds status with json
 	SQLExec                  // [SQL] executes "statement" on [svc]
 	SQLQuery                 // [svc] [SQL] query "select" with [rows]
+	KafkaMock                // Mock on (topic) with json outputs to (topic) with json
 )
+
+// Headers may come before the json of every HTTP and Kafka instruction: headers {...} with {...}
 
 // Role says whether a step is an action Envyard performs or a check it verifies.
 type Role int
@@ -55,13 +60,37 @@ type Step struct {
 	Target  string // HTTPRequest: receiver
 	Method  string
 	Path    string
-	Topic   string
+	Topic   string // KafkaMock: the topic it listens to
 	Status  int
 	SQL     string
 	Negated bool // Then not ...
 	HasBody bool
 	Body    any // decoded JSON (numbers as json.Number)
+	Headers map[string]string
+	Reply   *Reply // KafkaMock: what it publishes when a message matches
 }
+
+// Reply is the message a KafkaMock publishes. It may use the variables its own "on" part captures.
+type Reply struct {
+	Topic   string
+	Headers map[string]string
+	Body    any
+}
+
+// Vars are the variables ($name) of the step's headers and JSON, without those of the reply.
+func (st Step) Vars() []string { return varsOf(st.Headers, st.Body) }
+
+func varsOf(headers map[string]string, body any) []string {
+	names := jsonmatch.Names(body)
+	for _, v := range headers {
+		names = append(names, jsonmatch.Names(v)...)
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// IsMock says whether the step is a Mock line.
+func (st Step) IsMock() bool { return st.Kind == HTTPMock || st.Kind == KafkaMock }
 
 // Tag is @name or @name('arg').
 type Tag struct {
@@ -379,6 +408,7 @@ func Parse(path, content string) (*File, []Diagnostic) {
 			}
 		}
 	}
+	checkVars(f, errAt)
 	if len(f.Scenarios) == 0 {
 		errAt(1, "the file has no Scenario")
 	}
@@ -396,8 +426,26 @@ func duration(t Tag, errAt func(int, string, ...any)) time.Duration {
 
 // parseInstruction understands the instruction text (without When/Then).
 func parseInstruction(text string, role Role, line int) (Step, string) {
+	if strings.HasPrefix(text, "Mock on ") {
+		return parseKafkaMock(text, role, line)
+	}
 	st := Step{Line: line, Role: role}
 	var body string
+
+	head, headers, with, errText := cutTail(text)
+	if errText != "" {
+		return st, errText
+	}
+	st.Headers = headers
+	if headers != nil {
+		if strings.Contains(head, "[SQL]") {
+			return st, "SQL instructions have no headers"
+		}
+		text = head
+		if with != "" {
+			text += " with " + with
+		}
+	}
 
 	switch {
 	case mockRe.MatchString(text):
@@ -487,7 +535,7 @@ func parseInstruction(text string, role Role, line int) (Step, string) {
 	default:
 		return st, "cannot understand instruction: " + short(text) +
 			" (expected [HTTP] ... inputs [svc], [svc] [HTTP] responds NNN, [KAFKA_MESSAGE] inputs|outputs to (topic), " +
-			"Mock [svc] [HTTP] ... responds NNN, [SQL] executes \"...\" on [svc] or [svc] [SQL] query \"...\")"
+			"Mock [svc] [HTTP] ... responds NNN, Mock on (topic) ... outputs to (topic), [SQL] executes \"...\" on [svc] or [svc] [SQL] query \"...\")"
 	}
 
 	if strings.TrimSpace(body) != "" {
@@ -513,18 +561,18 @@ func decodeJSON(s string) (any, error) {
 	return v, nil
 }
 
-// joinJSON appends following lines while the JSON after 'with' has unbalanced brackets.
+// joinJSON appends the following lines that belong to the instruction: while the JSON after 'headers' or 'with'
+// has unbalanced brackets, and those that start with 'headers {', 'with {' or 'outputs to ('.
 // It returns the joined text and how many extra lines were consumed.
 func joinJSON(text string, rest []string) (string, int) {
-	idx := strings.Index(text, " with ")
-	if idx < 0 {
-		return text, 0
-	}
 	var buf bytes.Buffer
 	buf.WriteString(text)
-	depth := bracketDepth(text[idx+6:])
+	depth := 0
+	if i := firstWord(text, "headers", "with"); i >= 0 {
+		depth = bracketDepth(text[i:])
+	}
 	n := 0
-	for depth > 0 && n < len(rest) {
+	for n < len(rest) && (depth > 0 || continuationRe.MatchString(rest[n])) {
 		next := rest[n]
 		n++
 		buf.WriteString("\n")
@@ -532,6 +580,159 @@ func joinJSON(text string, rest []string) (string, int) {
 		depth += bracketDepth(next)
 	}
 	return buf.String(), n
+}
+
+var continuationRe = regexp.MustCompile(`^\s*(headers\s+\{|with\s+[\[{]|outputs\s+to\s+\()`)
+
+// firstWord returns where the first of the words starts, outside JSON and quoted strings, or -1.
+func firstWord(s string, words ...string) int {
+	depth, inStr, esc := 0, false, false
+	space := func(i int) bool { return i >= len(s) || strings.ContainsRune(" \t\n", rune(s[i])) }
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case esc:
+			esc = false
+		case inStr:
+			esc, inStr = c == '\\', c != '"'
+		case c == '"':
+			inStr = true
+		case c == '{' || c == '[':
+			depth++
+		case c == '}' || c == ']':
+			depth--
+		case depth == 0 && i > 0 && space(i-1):
+			for _, w := range words {
+				if strings.HasPrefix(s[i:], w) && space(i+len(w)) {
+					return i
+				}
+			}
+		}
+	}
+	return -1
+}
+
+// cutTail splits "<head> headers {...} with <json>" (both optional). The error is for the user.
+func cutTail(text string) (head string, headers map[string]string, body, errText string) {
+	i := firstWord(text, "headers", "with")
+	if i < 0 {
+		return text, nil, "", ""
+	}
+	head, rest := strings.TrimSpace(text[:i]), text[i:]
+	if after, ok := strings.CutPrefix(rest, "headers"); ok {
+		dec := json.NewDecoder(strings.NewReader(after))
+		raw := map[string]any{}
+		if err := dec.Decode(&raw); err != nil {
+			return head, nil, "", "invalid JSON after 'headers': " + err.Error()
+		}
+		headers = map[string]string{}
+		for k, v := range raw {
+			s, ok := v.(string)
+			if !ok {
+				return head, nil, "", fmt.Sprintf("the value of header '%s' must be a string", k)
+			}
+			headers[k] = s
+		}
+		rest = strings.TrimSpace(after[dec.InputOffset():])
+		if rest == "" {
+			return head, headers, "", ""
+		}
+	}
+	body, ok := strings.CutPrefix(rest, "with")
+	if !ok {
+		return head, headers, "", "expected 'with' after the headers: " + short(rest)
+	}
+	return head, headers, strings.TrimSpace(body), ""
+}
+
+var (
+	mockOnRe  = regexp.MustCompile(`^Mock\s+on\s+\(([^)]+)\)$`)
+	mockOutRe = regexp.MustCompile(`^outputs\s+to\s+\(([^)]+)\)$`)
+)
+
+// parseKafkaMock understands Mock on (topic) [headers] [with] outputs to (topic) [headers] with.
+func parseKafkaMock(text string, role Role, line int) (Step, string) {
+	const syntax = "a Kafka mock is: Mock on (topic) with {...} outputs to (topic) with {...}"
+	st := Step{Line: line, Role: role, Kind: KafkaMock}
+	if role == Expectation {
+		return st, "Mock sets up a stub: write it before the When, without Then"
+	}
+	i := firstWord(text, "outputs")
+	if i < 0 {
+		return st, syntax
+	}
+	on, headers, body, errText := cutTail(strings.TrimSpace(text[:i]))
+	if errText != "" {
+		return st, errText
+	}
+	out, outHeaders, outBody, errText := cutTail(text[i:])
+	if errText != "" {
+		return st, errText
+	}
+	in, to := mockOnRe.FindStringSubmatch(on), mockOutRe.FindStringSubmatch(out)
+	if in == nil || to == nil {
+		return st, syntax
+	}
+	st.Topic, st.Headers = strings.TrimSpace(in[1]), headers
+	st.Reply = &Reply{Topic: strings.TrimSpace(to[1]), Headers: outHeaders}
+	if st.Topic == st.Reply.Topic {
+		return st, "a Kafka mock cannot answer on the topic it listens to"
+	}
+	if outBody == "" {
+		return st, "publishing a Kafka message needs 'with {...}' after 'outputs to (topic)'"
+	}
+	var err error
+	if body != "" {
+		if st.Body, err = decodeJSON(body); err != nil {
+			return st, "invalid JSON after 'with': " + err.Error()
+		}
+		st.HasBody = true
+	}
+	if st.Reply.Body, err = decodeJSON(outBody); err != nil {
+		return st, "invalid JSON after 'with': " + err.Error()
+	}
+	return st, ""
+}
+
+// checkVars makes sure every variable has a line that captures it: the first Then that uses it or, for the
+// reply of a Kafka mock, its own "on" part.
+func checkVars(f *File, errAt func(int, string, ...any)) {
+	action := func(st Step) {
+		if st.Kind == KafkaMock {
+			known := st.Vars()
+			for _, v := range varsOf(st.Reply.Headers, st.Reply.Body) {
+				if !slices.Contains(known, v) {
+					errAt(st.Line, "$%s is not captured by the 'on' part of this mock", v)
+				}
+			}
+			return
+		}
+		for _, v := range st.Vars() {
+			errAt(st.Line, "$%s has no value here: variables are captured by Then lines", v)
+		}
+	}
+	for _, st := range slices.Concat(f.BeforeFlow, f.BeforeScenario) {
+		action(st)
+	}
+	for _, s := range f.Scenarios {
+		for _, st := range s.Mocks {
+			action(st)
+		}
+		if s.When != nil {
+			action(*s.When)
+		}
+		var known []string
+		for _, st := range s.Thens {
+			for _, v := range st.Vars() {
+				if st.Negated && !slices.Contains(known, v) {
+					errAt(st.Line, "$%s is not captured by a Then above: 'Then not' only compares", v)
+				}
+			}
+			if !st.Negated {
+				known = append(known, st.Vars()...)
+			}
+		}
+	}
 }
 
 // bracketDepth counts {[ minus }] outside JSON strings. Strings do not span lines in practice.
@@ -598,18 +799,30 @@ func (f *File) Participants() []string {
 	return out
 }
 
-// Topics are the Kafka topics the file publishes to or checks.
+// Topics are the Kafka topics the file publishes to, checks or mocks.
 func (f *File) Topics() []string {
 	var out []string
+	add := func(t string) {
+		if !slices.Contains(out, t) {
+			out = append(out, t)
+		}
+	}
 	visit := func(st Step) {
-		if (st.Kind == KafkaInput || st.Kind == KafkaOutput) && !slices.Contains(out, st.Topic) {
-			out = append(out, st.Topic)
+		switch st.Kind {
+		case KafkaInput, KafkaOutput:
+			add(st.Topic)
+		case KafkaMock:
+			add(st.Topic)
+			add(st.Reply.Topic)
 		}
 	}
 	for _, st := range append(append([]Step{}, f.BeforeFlow...), f.BeforeScenario...) {
 		visit(st)
 	}
 	for _, s := range f.Scenarios {
+		for _, st := range s.Mocks {
+			visit(st)
+		}
 		if s.When != nil {
 			visit(*s.When)
 		}

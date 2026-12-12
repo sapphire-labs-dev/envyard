@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/sapphire-labs-dev/envyard/internal/flowyard"
+	"github.com/sapphire-labs-dev/envyard/internal/jsonmatch"
 	"github.com/sapphire-labs-dev/envyard/internal/runtime"
 )
 
@@ -37,10 +38,11 @@ type Event struct {
 	Method   string
 	Path     string
 	Status   int
+	Headers  map[string]string // of the request or message
 	Request  string
 	Response string
 	Topic    string
-	Stubbed  bool // answered by a Mock line
+	Stubbed  bool // answered (or, for a message, published) by a Mock line
 	Error    string
 	Verdict  Verdict
 	Lines    []int // .flowyard lines that describe it
@@ -51,7 +53,7 @@ const Envyard = "envyard"
 
 // trace collects every recorded call and message after the trigger and relates them to the scenario's lines.
 // It is best effort: a report must not fail a scenario.
-func (r *Runner) trace(s *flowyard.Scenario, topics []string, since time.Time) []Event {
+func (r *Runner) trace(s *flowyard.Scenario, topics []string, since time.Time, vars jsonmatch.Vars) []Event {
 	var evs []Event
 	for _, svc := range r.Recorded {
 		recs, err := r.Agent.Records(svc)
@@ -67,7 +69,7 @@ func (r *Runner) trace(s *flowyard.Scenario, topics []string, since time.Time) [
 				from = "unknown " + rec.RemoteIP
 			}
 			evs = append(evs, Event{Time: rec.Time, Kind: "http", From: from, To: svc, Method: rec.Method,
-				Path: rec.Path, Status: rec.Status, Request: rec.RequestBody, Response: rec.ResponseBody,
+				Path: rec.Path, Status: rec.Status, Headers: rec.RequestHeaders, Request: rec.RequestBody, Response: rec.ResponseBody,
 				Stubbed: rec.Stubbed, Error: rec.Error})
 		}
 	}
@@ -77,14 +79,18 @@ func (r *Runner) trace(s *flowyard.Scenario, topics []string, since time.Time) [
 			continue
 		}
 		for _, m := range msgs {
-			evs = append(evs, Event{Time: m.Time, Kind: "kafka", From: r.publisher(s, t), To: "(" + t + ")",
-				Topic: t, Request: m.Value})
+			from := r.publisher(s, t)
+			if m.Mocked {
+				from = Envyard
+			}
+			evs = append(evs, Event{Time: m.Time, Kind: "kafka", From: from, To: "(" + t + ")",
+				Topic: t, Headers: m.Headers, Request: m.Value, Stubbed: m.Mocked})
 		}
 	}
 	if s.When != nil && s.When.Kind == flowyard.KafkaInput {
 		// the trigger itself is a message published by Envyard: it is the first one on its topic
 		for i := range evs {
-			if evs[i].Kind == "kafka" && evs[i].Topic == s.When.Topic {
+			if evs[i].Kind == "kafka" && evs[i].Topic == s.When.Topic && !evs[i].Stubbed {
 				evs[i].From = Envyard
 				break
 			}
@@ -99,7 +105,7 @@ func (r *Runner) trace(s *flowyard.Scenario, topics []string, since time.Time) [
 			continue
 		}
 		for _, st := range s.Thens {
-			if describes(st, *e) {
+			if describes(st, *e, vars) {
 				e.Lines = append(e.Lines, st.Line)
 				if st.Negated {
 					e.Verdict = Forbidden
@@ -134,19 +140,23 @@ func isTrigger(w flowyard.Step, e Event) bool {
 	case flowyard.HTTPRequest:
 		return e.Kind == "http" && e.From == Envyard && e.To == w.Target && e.Method == w.Method && samePath(w.Path, e.Path)
 	case flowyard.KafkaInput:
-		return e.Kind == "kafka" && e.From == Envyard && e.Topic == w.Topic
+		return e.Kind == "kafka" && e.From == Envyard && e.Topic == w.Topic && !e.Stubbed
 	}
 	return false
 }
 
 // describes says whether a Then (read as positive) matches the event.
-func describes(st flowyard.Step, e Event) bool {
+func describes(st flowyard.Step, e Event, vars jsonmatch.Vars) bool {
+	matches := func() bool {
+		d, _ := diff(st, e.Headers, e.Request, "", vars)
+		return d == ""
+	}
 	switch st.Kind {
 	case flowyard.HTTPRequest:
 		return e.Kind == "http" && e.From == st.Service && e.To == st.Target && e.Method == st.Method &&
-			samePath(st.Path, e.Path) && bodyDiff(st, e.Request, "") == ""
+			samePath(st.Path, e.Path) && matches()
 	case flowyard.KafkaOutput:
-		return e.Kind == "kafka" && e.Topic == st.Topic && bodyDiff(st, e.Request, "") == ""
+		return e.Kind == "kafka" && e.Topic == st.Topic && !e.Stubbed && matches()
 	}
 	return false
 }

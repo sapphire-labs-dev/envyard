@@ -2,7 +2,6 @@ package runner
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -22,6 +21,7 @@ type fakeAgent struct {
 	onHTTP   func(a runtime.HTTPAction) runtime.HTTPResult
 	httpErr  error // HTTP actions fail with it
 	actions  []runtime.HTTPAction
+	mocks    [][]runtime.KafkaMock
 	records  map[string][]runtime.Record
 	messages map[string][]runtime.Message
 	rows     map[string][]map[string]any // SQL -> rows
@@ -53,8 +53,13 @@ func (f *fakeAgent) HTTP(a runtime.HTTPAction) (runtime.HTTPResult, error) {
 	}
 	return f.onHTTP(a), nil
 }
-func (f *fakeAgent) Produce(topic string, _ json.RawMessage) error {
-	f.calls = append(f.calls, "produce "+topic)
+func (f *fakeAgent) Produce(a runtime.ProduceAction) error {
+	f.calls = append(f.calls, "produce "+a.Topic)
+	return nil
+}
+func (f *fakeAgent) KafkaMocks(mocks []runtime.KafkaMock) error {
+	f.calls = append(f.calls, fmt.Sprintf("kafka mocks %d", len(mocks)))
+	f.mocks = append(f.mocks, mocks)
 	return nil
 }
 func (f *fakeAgent) Mark(topics []string) error {
@@ -363,5 +368,85 @@ func TestWaitConsumers(t *testing.T) {
 	left, err = WaitConsumers(func() ([]string, error) { return []string{"a"}, nil }, 5*time.Millisecond, time.Millisecond)
 	if err != nil || len(left) != 1 {
 		t.Errorf("left=%v err=%v", left, err)
+	}
+}
+
+const follow = `@flow('checkout')
+
+Scenario: same id
+  Mock on (a) with { "id": "$x" } outputs to (b) with { "id": "$x" }
+  When [HTTP] POST /checkout inputs [gateway] headers { "X-Tenant": "acme" } with { "sku": "SKU-1", "quantity": 2 }
+  Then [gateway] [HTTP] responds 200 headers { "x-id": "$id" }
+  Then [orders] [HTTP] POST /payments inputs [payments] headers { "X-Id": "$id" }
+  Then [payments] [KAFKA_MESSAGE] outputs to (payment-processed) headers { "tenant": "acme" } with { "paymentId": "$id" }
+  Then not [orders] [KAFKA_MESSAGE] outputs to (order-created) with { "id": "$id" }
+
+Scenario: no mocks
+  When [HTTP] POST /checkout inputs [gateway] with { "sku": "SKU-1", "quantity": 2 }
+`
+
+func followAgent() *fakeAgent {
+	return &fakeAgent{
+		onHTTP: func(runtime.HTTPAction) runtime.HTTPResult {
+			return runtime.HTTPResult{Status: 200, Headers: map[string]string{"X-Id": "42"}}
+		},
+		records: map[string][]runtime.Record{"payments": {
+			{Method: "POST", Path: "/payments", Caller: "orders", RequestHeaders: map[string]string{"X-Id": "41"}},
+			{Method: "POST", Path: "/payments", Caller: "orders", RequestHeaders: map[string]string{"X-Id": "42"}}}},
+		messages: map[string][]runtime.Message{
+			"payment-processed": {{Value: `{"paymentId":42}`, Headers: map[string]string{"tenant": "acme"}}},
+			"order-created":     {{Value: `{"id":41}`}},
+		},
+	}
+}
+
+func TestVariablesHeadersAndKafkaMocks(t *testing.T) {
+	a := followAgent()
+	res, out := run(t, a, follow)
+	if res.Passed != 2 {
+		t.Fatalf("result %+v\n%s", res, out)
+	}
+	if a.actions[0].Headers["X-Tenant"] != "acme" {
+		t.Errorf("action = %+v", a.actions[0])
+	}
+	if len(a.mocks) != 2 || len(a.mocks[0]) != 1 || len(a.mocks[1]) != 0 {
+		t.Errorf("the mock lasts for its scenario: %+v", a.mocks)
+	}
+	if m := a.mocks[0][0]; m.Topic != "a" || m.ReplyTopic != "b" || string(m.Match) != `{"id":"$x"}` || string(m.Reply) != `{"id":"$x"}` {
+		t.Errorf("mock = %+v", m)
+	}
+
+	a = followAgent()
+	a.messages["payment-processed"][0].Value = `{"paymentId":43}`
+	a.messages["order-created"][0].Value = `{"id":42}`
+	_, out = run(t, a, follow)
+	for _, want := range []string{`expected $id ("42"), got 43`, "[orders] published to (order-created), but the scenario says it must not"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+}
+
+func TestLinesWaitForTheirVariable(t *testing.T) {
+	a := followAgent()
+	a.records = nil
+	src := strings.Replace(follow, `responds 200 headers { "x-id": "$id" }`, "responds 200", 1)
+	_, out := run(t, a, src)
+	if !strings.Contains(out, "not checked: it needs $id, which line 7 did not capture") {
+		t.Errorf("output:\n%s", out)
+	}
+}
+
+func TestMockedMessagesAreNotTheService(t *testing.T) {
+	a := happyAgent()
+	a.messages["payment-processed"][0].Mocked = true
+	res, out := run(t, a, flow)
+	if res.Failed != 1 || !strings.Contains(out, "nothing was published after the trigger") {
+		t.Fatalf("result %+v\n%s", res, out)
+	}
+	for _, e := range res.Cases[0].Events {
+		if e.Kind == "kafka" && (e.From != Envyard || !e.Stubbed || e.Verdict != Unverified) {
+			t.Errorf("event = %+v", e)
+		}
 	}
 }

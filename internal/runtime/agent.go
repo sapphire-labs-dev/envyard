@@ -30,6 +30,8 @@ type Agent struct {
 	mu    sync.Mutex
 	marks map[string]map[int32]int64 // topic -> partition -> offset at mark time
 
+	mocks mockSet
+
 	resetMu sync.Mutex // one reset at a time
 	lag     lagTracker
 }
@@ -53,6 +55,7 @@ func (a *Agent) Handler() http.Handler {
 	mux.HandleFunc("POST /kafka/produce", a.handleProduce)
 	mux.HandleFunc("POST /kafka/mark", a.handleMark)
 	mux.HandleFunc("POST /kafka/topics", a.handleTopics)
+	mux.HandleFunc("POST /kafka/mocks", a.handleKafkaMocks)
 	mux.HandleFunc("POST /kafka/consumers", a.handleConsumers)
 	mux.HandleFunc("GET /kafka/messages", a.handleMessages)
 	mux.HandleFunc("GET /records", a.handleRecords)
@@ -93,6 +96,13 @@ func (a *Agent) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("Accept", "application/json")
+	for k, v := range act.Headers {
+		if strings.EqualFold(k, "Host") {
+			req.Host = v
+			continue
+		}
+		req.Header.Set(k, v)
+	}
 	resp, err := a.actions.Do(req)
 	if errors.Is(err, context.DeadlineExceeded) {
 		fail(w, http.StatusGatewayTimeout, fmt.Errorf("%s %s: no response after %s", act.Method, url, act.Timeout()))
@@ -108,7 +118,7 @@ func (a *Agent) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusGatewayTimeout, fmt.Errorf("%s %s: the response did not end after %s", act.Method, url, act.Timeout()))
 		return
 	}
-	writeJSON(w, http.StatusOK, HTTPResult{Status: resp.StatusCode, Body: string(b)})
+	writeJSON(w, http.StatusOK, HTTPResult{Status: resp.StatusCode, Headers: flatten(resp.Header), Body: string(b)})
 }
 
 func (a *Agent) client(opts ...kgo.Opt) (*kgo.Client, error) {
@@ -132,7 +142,7 @@ func (a *Agent) handleProduce(w http.ResponseWriter, r *http.Request) {
 	defer cl.Close()
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	if err := cl.ProduceSync(ctx, &kgo.Record{Topic: act.Topic, Value: act.Value}).FirstErr(); err != nil {
+	if err := cl.ProduceSync(ctx, &kgo.Record{Topic: act.Topic, Headers: recordHeaders(act.Headers), Value: act.Value}).FirstErr(); err != nil {
 		fail(w, http.StatusBadGateway, fmt.Errorf("produce to %s: %w", act.Topic, err))
 		return
 	}
@@ -225,13 +235,14 @@ func (a *Agent) handleMessages(w http.ResponseWriter, r *http.Request) {
 		fetches.EachRecord(func(rec *kgo.Record) {
 			if end, ok := remaining[rec.Partition]; ok && rec.Offset < end {
 				msgs = append(msgs, Message{Topic: rec.Topic, Partition: rec.Partition, Offset: rec.Offset,
-					Key: string(rec.Key), Value: string(rec.Value), Time: rec.Timestamp})
+					Key: string(rec.Key), Value: string(rec.Value), Headers: headersText(rec.Headers), Time: rec.Timestamp})
 				if rec.Offset+1 >= end {
 					delete(remaining, rec.Partition)
 				}
 			}
 		})
 	}
+	a.mocks.tag(msgs)
 	writeJSON(w, http.StatusOK, msgs)
 }
 

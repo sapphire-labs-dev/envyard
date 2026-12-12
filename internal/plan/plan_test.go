@@ -229,3 +229,26 @@ func TestConsumersAndWhoFeedsThem(t *testing.T) {
 		t.Errorf("Envyard publishes the topic itself, but: %v", p.Warnings)
 	}
 }
+
+func TestKafkaMocksStandInForPublishers(t *testing.T) {
+	lw, err := load.Workspace(filepath.Join("..", "..", "examples", "request-reply", "envyard-workspace.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := plan.Source{Flow: "x", Participants: []string{"orders-api"}, MockedOn: []string{"order-requested"}, MockedTo: []string{"order-result"}}
+	p, err := plan.Make(lw, src, plan.Options{Local: []string{"all"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Warnings) != 0 || !reflect.DeepEqual(p.Topics, map[string]int{"order-requested": 1, "order-result": 3}) {
+		t.Errorf("warnings = %v, topics = %v", p.Warnings, p.Topics)
+	}
+	src.Participants = []string{"orders-api", "billing"}
+	src.Sent = []string{"stock-reserved"}
+	if p, err = plan.Make(lw, src, plan.Options{Local: []string{"all"}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Warnings) != 1 || !strings.Contains(p.Warnings[0], "billing also runs for real") {
+		t.Errorf("warnings = %v", p.Warnings)
+	}
+}

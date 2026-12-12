@@ -235,3 +235,92 @@ Scenario: calls a worker
 		t.Fatalf("diags = %v", diags)
 	}
 }
+
+func TestHeadersVariablesAndKafkaMocks(t *testing.T) {
+	f, diags := flowyard.Parse("t.flowyard", `@flow('x')
+
+Scenario: s
+  Mock on (in) headers { "corr": "$c" } with {
+    "id": "$id", "text": "a } with { outputs to (b)"
+  } outputs to (out)
+    headers { "corr": "$c" }
+    with { "id": "$id" }
+  When [HTTP] POST /x inputs [a] headers { "Authorization": "Bearer {t} with x" } with { "n": 1 }
+  Then [a] [HTTP] GET /y inputs [b] headers { "X-Id": "$id" }
+  Then [a] [SQL] query "SELECT headers FROM t WHERE x = 'a with b'" with [
+    { "id": "$id" }
+  ]
+  Then not [a] [KAFKA_MESSAGE] outputs to (t) with { "id": "$id" }
+`)
+	if len(diags) > 0 {
+		t.Fatal(diags)
+	}
+	s := f.Scenarios[0]
+	m := s.Mocks[0]
+	if m.Kind != flowyard.KafkaMock || m.Topic != "in" || m.Headers["corr"] != "$c" || !m.HasBody ||
+		m.Reply.Topic != "out" || m.Reply.Headers["corr"] != "$c" || !reflect.DeepEqual(m.Reply.Body, map[string]any{"id": "$id"}) {
+		t.Errorf("mock = %+v reply = %+v", m, m.Reply)
+	}
+	if s.When.Headers["Authorization"] != "Bearer {t} with x" || !s.When.HasBody {
+		t.Errorf("when = %+v", s.When)
+	}
+	if s.Thens[0].Headers["X-Id"] != "$id" || s.Thens[0].HasBody {
+		t.Errorf("then = %+v", s.Thens[0])
+	}
+	if !strings.Contains(s.Thens[1].SQL, "a with b") || !s.Thens[1].HasBody || len(s.Thens) != 3 {
+		t.Errorf("sql = %+v", s.Thens[1])
+	}
+	if got := f.Topics(); !reflect.DeepEqual(got, []string{"in", "out", "t"}) {
+		t.Errorf("topics = %v", got)
+	}
+}
+
+func TestVariableAndMockErrors(t *testing.T) {
+	for line, want := range map[string]string{
+		`When [HTTP] POST /x inputs [a] with { "id": "$id" }`:                               "$id has no value here",
+		`When [HTTP] POST /x inputs [a] headers { "n": 1 }`:                                 "header 'n' must be a string",
+		`Then not [a] [KAFKA_MESSAGE] outputs to (t) with { "id": "$id" }`:                  "$id is not captured by a Then above",
+		`Mock on (x) with { "a": 1 } outputs to (z) with { "id": "$id" }`:                   "$id is not captured by the 'on' part",
+		`Mock on (x) outputs to (z)`:                                                        "needs 'with {...}'",
+		`Mock on (x) with { "a": 1 }`:                                                       "a Kafka mock is:",
+		`Mock on (x) outputs to (x) with {}`:                                                "cannot answer on the topic it listens to",
+		`Mock [a] [HTTP] GET /x responds 200 with { "id": "$id" }`:                          "$id has no value here",
+		`Then [a] [SQL] query "SELECT 1" headers { "a": "b" }`:                              "no headers",
+		`Then [a] [KAFKA_MESSAGE] outputs to (t) headers { "a": "b" } { "forgot": "with" }`: "expected 'with'",
+	} {
+		_, diags := flowyard.Parse("t.flowyard", "@flow('x')\n\nScenario: s\n  "+line+"\n")
+		var msgs []string
+		for _, d := range diags {
+			msgs = append(msgs, d.Msg)
+		}
+		if !strings.Contains(strings.Join(msgs, "\n"), want) {
+			t.Errorf("%s\n  got  %v\n  want %q", line, msgs, want)
+		}
+	}
+}
+
+func TestKafkaMockIsCheckedAgainstContracts(t *testing.T) {
+	lw, err := load.Workspace(filepath.Join("..", "..", "examples", "request-reply", "envyard-workspace.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, _ := flowyard.Parse("t.flowyard", `@flow('x')
+
+Scenario: s
+  Mock on (order-requested) with { "quantity": "$q", "typo": 1 } outputs to (order-result) with { "quantity": "$q", "status": "MAYBE" }
+  When [HTTP] POST /orders inputs [orders-api] with { "sku": "A", "quantity": 1 }
+`)
+	var msgs []string
+	for _, d := range flowyard.Check(lw, f) {
+		msgs = append(msgs, d.Msg)
+	}
+	all := strings.Join(msgs, "\n")
+	for _, want := range []string{"unknown field 'typo'", "missing required field 'correlationId'", `"MAYBE" is not one of`} {
+		if !strings.Contains(all, want) {
+			t.Errorf("missing %q in:\n%s", want, all)
+		}
+	}
+	if strings.Contains(all, "quantity: expected integer") {
+		t.Errorf("a variable fits any type:\n%s", all)
+	}
+}

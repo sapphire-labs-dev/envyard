@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/sapphire-labs-dev/envyard/internal/contract"
+	"github.com/sapphire-labs-dev/envyard/internal/jsonmatch"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 )
 
@@ -80,6 +81,8 @@ func (c *checker) step(st Step, sc *Scenario) {
 		c.kafkaInput(st)
 	case HTTPMock:
 		c.httpMock(st)
+	case KafkaMock:
+		c.kafkaMock(st)
 	case SQLExec, SQLQuery:
 		c.sql(st)
 	}
@@ -162,7 +165,7 @@ func (c *checker) httpRequest(st Step) {
 	case !st.HasBody && declared && required && st.Role == Action:
 		c.err(st.Line, "%s %s of [%s] requires a request body: add 'with {...}'", st.Method, op.Template, st.Target)
 	case st.HasBody:
-		for _, e := range contract.Validate(schema, st.Body, mode(st)) {
+		for _, e := range contract.Validate(schema, jsonmatch.Blank(st.Body), mode(st)) {
 			c.err(st.Line, "request body does not match the contract of [%s] %s %s: %s", st.Target, st.Method, op.Template, e)
 		}
 	}
@@ -196,7 +199,7 @@ func (c *checker) httpResponds(st Step, sc *Scenario) {
 		return
 	}
 	if st.HasBody {
-		for _, e := range contract.Validate(schema, st.Body, contract.Partial) {
+		for _, e := range contract.Validate(schema, jsonmatch.Blank(st.Body), contract.Partial) {
 			c.err(st.Line, "response body does not match the contract of [%s] %s %s (%d): %s",
 				w.Target, w.Method, op.Template, st.Status, e)
 		}
@@ -245,36 +248,47 @@ func (c *checker) kafkaOutput(st Step) {
 		return
 	}
 	if st.HasBody {
-		c.validateMessage(st, pub, ev, contract.Partial)
+		c.validateMessage(st.Line, st.Topic, st.Body, pub, ev, contract.Partial)
 	}
 }
 
 func (c *checker) kafkaInput(st Step) {
-	// find who publishes this topic in the catalog: its AsyncAPI describes the message
+	c.message(st.Line, st.Topic, st.Body, contract.Full)
+}
+
+func (c *checker) kafkaMock(st Step) {
+	if st.HasBody {
+		c.message(st.Line, st.Topic, st.Body, contract.Partial)
+	}
+	c.message(st.Line, st.Reply.Topic, st.Reply.Body, contract.Template)
+}
+
+// message validates what goes through a topic against the AsyncAPI of whoever publishes it in the catalog.
+func (c *checker) message(line int, topic string, body any, m contract.Mode) {
 	for _, name := range c.lw.Names() {
 		s := c.lw.Services[name]
-		if ev, ok := s.Manifest.PublishesTopic(st.Topic); ok {
-			c.validateMessage(st, s, ev, contract.Full)
+		if ev, ok := s.Manifest.PublishesTopic(topic); ok {
+			c.validateMessage(line, topic, body, s, ev, m)
 			return
 		}
 	}
-	c.warn(st.Line, "no service declares topic (%s) in provides.events; the message cannot be validated", st.Topic)
+	c.warn(line, "no service declares topic (%s) in provides.events; the message cannot be validated", topic)
 }
 
-func (c *checker) validateMessage(st Step, s *model.LoadedService, ev model.Event, m contract.Mode) {
+func (c *checker) validateMessage(line int, topic string, body any, s *model.LoadedService, ev model.Event, m contract.Mode) {
 	if ev.AsyncAPI == "" {
-		c.warn(st.Line, "[%s] declares (%s) without asyncapi; the message cannot be validated", s.Name, st.Topic)
+		c.warn(line, "[%s] declares (%s) without asyncapi; the message cannot be validated", s.Name, topic)
 		return
 	}
 	doc, err := contract.LoadAsyncAPI(s.Resolve(ev.AsyncAPI))
 	if err != nil {
-		c.err(st.Line, "%v", err)
+		c.err(line, "%v", err)
 		return
 	}
-	payloads, ok := doc.Payloads[st.Topic]
+	payloads, ok := doc.Payloads[topic]
 	if !ok {
-		c.err(st.Line, "topic (%s) is not in %s of [%s] (declares: %s)",
-			st.Topic, ev.AsyncAPI, s.Name, orNone(doc.Topics()))
+		c.err(line, "topic (%s) is not in %s of [%s] (declares: %s)",
+			topic, ev.AsyncAPI, s.Name, orNone(doc.Topics()))
 		return
 	}
 	if len(payloads) == 0 {
@@ -282,7 +296,7 @@ func (c *checker) validateMessage(st Step, s *model.LoadedService, ev model.Even
 	}
 	var first []string
 	for i, p := range payloads {
-		errs := contract.Validate(p, st.Body, m)
+		errs := contract.Validate(p, jsonmatch.Blank(body), m)
 		if len(errs) == 0 {
 			return
 		}
@@ -291,7 +305,7 @@ func (c *checker) validateMessage(st Step, s *model.LoadedService, ev model.Even
 		}
 	}
 	for _, e := range first {
-		c.err(st.Line, "message does not match the AsyncAPI of [%s] (%s): %s", s.Name, st.Topic, e)
+		c.err(line, "message does not match the AsyncAPI of [%s] (%s): %s", s.Name, topic, e)
 	}
 }
 

@@ -20,26 +20,29 @@ const (
 
 // Record is one HTTP exchange seen by a proxy.
 type Record struct {
-	Seq          int64     `json:"seq"`
-	Time         time.Time `json:"time"`
-	Method       string    `json:"method"`
-	Path         string    `json:"path"` // including query string
-	RemoteIP     string    `json:"remoteIP"`
-	Caller       string    `json:"caller,omitempty"` // filled by the agent from the pod IP
-	Status       int       `json:"status"`
-	RequestBody  string    `json:"requestBody,omitempty"`
-	ResponseBody string    `json:"responseBody,omitempty"`
-	Error        string    `json:"error,omitempty"`
-	Stubbed      bool      `json:"stubbed,omitempty"` // answered by a Mock line, not forwarded
+	Seq         int64     `json:"seq"`
+	Time        time.Time `json:"time"`
+	Method      string    `json:"method"`
+	Path        string    `json:"path"` // including query string
+	RemoteIP    string    `json:"remoteIP"`
+	Caller      string    `json:"caller,omitempty"` // filled by the agent from the pod IP
+	Status      int       `json:"status"`
+	RequestBody string    `json:"requestBody,omitempty"`
+	// RequestHeaders has repeated headers joined with ", ".
+	RequestHeaders map[string]string `json:"requestHeaders,omitempty"`
+	ResponseBody   string            `json:"responseBody,omitempty"`
+	Error          string            `json:"error,omitempty"`
+	Stubbed        bool              `json:"stubbed,omitempty"` // answered by a Mock line, not forwarded
 }
 
 // HTTPAction asks the agent to call a service inside the cluster.
 type HTTPAction struct {
-	Service string          `json:"service"`
-	Port    int             `json:"port"`
-	Method  string          `json:"method"`
-	Path    string          `json:"path"`
-	Body    json.RawMessage `json:"body,omitempty"`
+	Service string            `json:"service"`
+	Port    int               `json:"port"`
+	Method  string            `json:"method"`
+	Path    string            `json:"path"`
+	Headers map[string]string `json:"headers,omitempty"`
+	Body    json.RawMessage   `json:"body,omitempty"`
 	// TimeoutMS is how long to wait for the response; 0 means DefaultHTTPTimeout.
 	TimeoutMS int64 `json:"timeoutMs,omitempty"`
 }
@@ -57,14 +60,32 @@ func (a HTTPAction) Timeout() time.Duration {
 
 // HTTPResult is the response of an HTTPAction.
 type HTTPResult struct {
-	Status int    `json:"status"`
-	Body   string `json:"body"`
+	Status  int               `json:"status"`
+	Headers map[string]string `json:"headers,omitempty"`
+	Body    string            `json:"body"`
 }
 
 // ProduceAction publishes a message.
 type ProduceAction struct {
-	Topic string          `json:"topic"`
-	Value json.RawMessage `json:"value"`
+	Topic   string            `json:"topic"`
+	Headers map[string]string `json:"headers,omitempty"` // see headerText
+	Value   json.RawMessage   `json:"value"`
+}
+
+// KafkaMock answers messages of a topic on another one. Variables ($name) that Headers and Match capture can be
+// used in the reply.
+type KafkaMock struct {
+	Topic        string            `json:"topic"`
+	Headers      map[string]string `json:"headers,omitempty"`
+	Match        json.RawMessage   `json:"match,omitempty"` // empty: any message
+	ReplyTopic   string            `json:"replyTopic"`
+	ReplyHeaders map[string]string `json:"replyHeaders,omitempty"`
+	Reply        json.RawMessage   `json:"reply"`
+}
+
+// KafkaMocksRequest replaces the Kafka mocks (an empty list removes them).
+type KafkaMocksRequest struct {
+	Mocks []KafkaMock `json:"mocks"`
 }
 
 // MarkRequest snapshots the end offsets of topics: later reads only return newer messages.
@@ -100,12 +121,14 @@ type ConsumersResult struct {
 
 // Message is a Kafka record read by the agent.
 type Message struct {
-	Topic     string    `json:"topic"`
-	Partition int32     `json:"partition"`
-	Offset    int64     `json:"offset"`
-	Key       string    `json:"key,omitempty"`
-	Value     string    `json:"value"`
-	Time      time.Time `json:"time"`
+	Topic     string            `json:"topic"`
+	Partition int32             `json:"partition"`
+	Offset    int64             `json:"offset"`
+	Key       string            `json:"key,omitempty"`
+	Value     string            `json:"value"`
+	Headers   map[string]string `json:"headers,omitempty"` // see headerText
+	Mocked    bool              `json:"mocked,omitempty"`  // published by a Mock line
+	Time      time.Time         `json:"time"`
 }
 
 // ClearRequest empties the recordings of some services' proxies.
@@ -120,10 +143,11 @@ type ErrorBody struct {
 
 // Stub makes a proxy answer a request itself instead of forwarding it (Mock lines of a scenario).
 type Stub struct {
-	Method string          `json:"method"`
-	Path   string          `json:"path"` // with a query string, it must match exactly; without, any query matches
-	Status int             `json:"status"`
-	Body   json.RawMessage `json:"body,omitempty"`
+	Method  string            `json:"method"`
+	Path    string            `json:"path"` // with a query string, it must match exactly; without, any query matches
+	Status  int               `json:"status"`
+	Headers map[string]string `json:"headers,omitempty"`
+	Body    json.RawMessage   `json:"body,omitempty"`
 }
 
 // StubsRequest replaces the stubs of a service's proxy (an empty list removes them).

@@ -1,15 +1,16 @@
 # Request-reply over Kafka. orders-api holds the HTTP request until its reply comes back:
 #   orders-api -> (order-requested) -> stock -> (stock-reserved) -> billing -> (order-result) -> orders-api
 # The Then lines about stock and billing are also what makes them run for real.
+# $id is captured by the first line that uses it: the other ones must have the same id.
 @flow('order')
 @timeout('15s')
 
 Scenario: confirmed order
-  When [HTTP] POST /orders inputs [orders-api] with { "sku": "SKU-1", "quantity": 2 }
-  Then [orders-api] [KAFKA_MESSAGE] outputs to (order-requested) with { "sku": "SKU-1", "correlationId": "*" }
-  Then [stock] [KAFKA_MESSAGE] outputs to (stock-reserved) with { "status": "RESERVED", "correlationId": "*" }
-  Then [billing] [KAFKA_MESSAGE] outputs to (order-result) with { "status": "CONFIRMED", "correlationId": "*" }
-  Then [orders-api] [HTTP] responds 200 with { "status": "CONFIRMED" }
+  When [HTTP] POST /orders inputs [orders-api] headers { "X-Tenant": "acme" } with { "sku": "SKU-1", "quantity": 2 }
+  Then [orders-api] [KAFKA_MESSAGE] outputs to (order-requested) headers { "tenant": "acme" } with { "sku": "SKU-1", "correlationId": "$id" }
+  Then [stock] [KAFKA_MESSAGE] outputs to (stock-reserved) with { "status": "RESERVED", "correlationId": "$id" }
+  Then [billing] [KAFKA_MESSAGE] outputs to (order-result) headers { "tenant": "acme" } with { "status": "CONFIRMED", "correlationId": "$id" }
+  Then [orders-api] [HTTP] responds 200 with { "status": "CONFIRMED", "correlationId": "$id" }
 
 @reset
 Scenario: rejected order

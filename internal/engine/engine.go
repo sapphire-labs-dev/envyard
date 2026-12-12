@@ -107,7 +107,8 @@ func (e *Engine) done(flow, name string, err error) {
 func PlanFor(lw *model.LoadedWorkspace, fl *flowyard.Flow, opt plan.Options) (*plan.Plan, error) {
 	return plan.Make(lw, plan.Source{
 		Flow: fl.Name, Origin: fl.Origin(), Participants: fl.Participants(),
-		Topics: fl.Topics(), Sent: fl.Sent(), Entrypoint: fl.Entrypoint(), Observed: fl.Observed(),
+		Topics: fl.Topics(), Sent: fl.Sent(),
+		MockedOn: fl.MockedOn(), MockedTo: fl.MockedTo(), Entrypoint: fl.Entrypoint(), Observed: fl.Observed(),
 	}, opt)
 }
 

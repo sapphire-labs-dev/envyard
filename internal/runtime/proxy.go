@@ -86,6 +86,8 @@ func (p *Proxy) Handler() http.Handler {
 			Path:        r.URL.RequestURI(),
 			RemoteIP:    host,
 			RequestBody: truncate(body),
+
+			RequestHeaders: flatten(r.Header),
 		}
 		dropH2CUpgrade(r.Header)
 		if st, ok := p.stubFor(r); ok {
@@ -93,6 +95,9 @@ func (p *Proxy) Handler() http.Handler {
 			p.add(*rec)
 			if len(st.Body) > 0 {
 				w.Header().Set("Content-Type", "application/json")
+			}
+			for k, v := range st.Headers {
+				w.Header().Set(k, v)
 			}
 			w.WriteHeader(st.Status)
 			_, _ = w.Write(st.Body)
@@ -173,6 +178,15 @@ func (p *Proxy) add(rec Record) {
 	if len(p.records) > maxRecords {
 		p.records = p.records[len(p.records)-maxRecords:]
 	}
+}
+
+// flatten joins repeated headers with ", ", as HTTP allows.
+func flatten(h http.Header) map[string]string {
+	out := make(map[string]string, len(h))
+	for k, v := range h {
+		out[k] = strings.Join(v, ", ")
+	}
+	return out
 }
 
 // dropH2CUpgrade removes a cleartext HTTP/2 upgrade attempt (Java's HttpClient sends one on the first

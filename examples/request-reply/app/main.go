@@ -82,13 +82,14 @@ func client(group, topic string, offset kgo.Offset) *kgo.Client {
 	return cl
 }
 
-func publish(ctx context.Context, cl *kgo.Client, topic string, m message) error {
+// publish sends a message; its headers go along the whole chain.
+func publish(ctx context.Context, cl *kgo.Client, topic string, m message, headers []kgo.RecordHeader) error {
 	b, _ := json.Marshal(m)
-	return cl.ProduceSync(ctx, &kgo.Record{Topic: topic, Key: []byte(m.CorrelationID), Value: b}).FirstErr()
+	return cl.ProduceSync(ctx, &kgo.Record{Topic: topic, Key: []byte(m.CorrelationID), Headers: headers, Value: b}).FirstErr()
 }
 
 // consume calls handle for every valid message, forever.
-func consume(cl *kgo.Client, handle func(message)) {
+func consume(cl *kgo.Client, handle func(message, []kgo.RecordHeader)) {
 	for {
 		fetches := cl.PollFetches(context.Background())
 		fetches.EachError(func(t string, _ int32, err error) { log.Printf("fetch %s: %v", t, err) })
@@ -98,7 +99,7 @@ func consume(cl *kgo.Client, handle func(message)) {
 				log.Printf("%s: skipping invalid message: %v", r.Topic, err)
 				return
 			}
-			handle(m)
+			handle(m, r.Headers)
 		})
 	}
 }
@@ -106,9 +107,9 @@ func consume(cl *kgo.Client, handle func(message)) {
 // worker reads a topic and publishes the result to the next one. It has no HTTP port.
 func worker(group, from, to string, handle func(*message)) {
 	cl := client(group, from, kgo.NewOffset().AtStart())
-	consume(cl, func(m message) {
+	consume(cl, func(m message, headers []kgo.RecordHeader) {
 		handle(&m)
-		if err := publish(context.Background(), cl, to, m); err != nil {
+		if err := publish(context.Background(), cl, to, m, headers); err != nil {
 			log.Printf("publish %s: %v", to, err)
 		}
 	})
@@ -124,7 +125,7 @@ func ordersAPI() {
 
 	var mu sync.Mutex
 	waiting := map[string]chan message{}
-	go consume(cl, func(m message) {
+	go consume(cl, func(m message, _ []kgo.RecordHeader) {
 		mu.Lock()
 		defer mu.Unlock()
 		if ch, ok := waiting[m.CorrelationID]; ok {
@@ -151,7 +152,8 @@ func ordersAPI() {
 		defer func() { mu.Lock(); delete(waiting, m.CorrelationID); mu.Unlock() }()
 
 		w.Header().Set("Content-Type", "application/json")
-		if err := publish(r.Context(), cl, "order-requested", m); err != nil {
+		tenant := []kgo.RecordHeader{{Key: "tenant", Value: []byte(r.Header.Get("X-Tenant"))}}
+		if err := publish(r.Context(), cl, "order-requested", m, tenant); err != nil {
 			w.WriteHeader(http.StatusBadGateway)
 			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 			return

@@ -80,8 +80,13 @@ func (c *AgentClient) HTTP(a runtime.HTTPAction) (runtime.HTTPResult, error) {
 }
 
 // Produce publishes a message to a topic.
-func (c *AgentClient) Produce(topic string, value json.RawMessage) error {
-	return c.do(http.MethodPost, "/kafka/produce", runtime.ProduceAction{Topic: topic, Value: value}, nil)
+func (c *AgentClient) Produce(a runtime.ProduceAction) error {
+	return c.do(http.MethodPost, "/kafka/produce", a, nil)
+}
+
+// KafkaMocks replaces the Kafka mocks. When it returns, they are listening.
+func (c *AgentClient) KafkaMocks(mocks []runtime.KafkaMock) error {
+	return c.do(http.MethodPost, "/kafka/mocks", runtime.KafkaMocksRequest{Mocks: mocks}, nil)
 }
 
 // Mark snapshots the end of the topics: Messages only returns what is published afterwards.

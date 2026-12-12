@@ -80,6 +80,8 @@ type Source struct {
 	Participants []string // services that must run for real
 	Topics       []string // Kafka topics used by the scenarios
 	Sent         []string // those of Topics that Envyard itself publishes to
+	MockedOn     []string // topics the Kafka mocks listen to
+	MockedTo     []string // topics the Kafka mocks answer on
 	Entrypoint   string   // exposed on the host; may be ""
 	Observed     []string // services whose behavior is checked (mocking them breaks checks)
 }
@@ -221,7 +223,18 @@ func Make(lw *model.LoadedWorkspace, src Source, opt Options) (*Plan, error) {
 		p.Infra["kafka"] = nil
 	}
 
-	p.consumers(lw, real, src.Sent)
+	p.consumers(lw, real, concat(src.Sent, src.MockedTo))
+	for _, t := range concat(src.MockedOn, src.MockedTo) {
+		p.Topics[t] = partitions(lw, t) // a mock can only listen to a topic that exists
+	}
+	for _, s := range real {
+		for _, t := range src.MockedTo {
+			if _, ok := lw.MustService(s).Manifest.PublishesTopic(t); ok {
+				p.Warnings = append(p.Warnings, fmt.Sprintf("a Mock answers on (%s), but %s also runs for real and publishes it: "+
+					"both may answer. Put the scenarios that mock it in another @flow", t, s))
+			}
+		}
+	}
 
 	for _, s := range lw.Names() {
 		if !p.has(s) {

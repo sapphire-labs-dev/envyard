@@ -206,6 +206,7 @@ comment   := "#" to the end of the line
 | Instruction | Meaning |
 |---|---|
 | `Mock [svc] [HTTP] <METHOD> <path> responds <status> [with <json>]` | during the scenario, `svc` answers this to that request |
+| `Mock on (<topic>) [with <json>] outputs to (<topic>) with <json>` | during the scenario, Envyard answers each matching message of the first topic on the second |
 
 **Checks** (in `Then`):
 
@@ -222,9 +223,55 @@ comment   := "#" to the end of the line
   (same count); `with { ... }` expects one of the rows to match.
 - SQL goes between double quotes (single quotes inside are fine; `\"` escapes a double quote).
 - `with <json>` is optional for requests without a body (e.g. `GET`).
-- JSON may span several lines: reading goes on until the brackets close.
+- JSON may span several lines: reading goes on until the brackets close. `headers {`, `with {` and
+  `outputs to (` may also start a new line.
 - Method and path are always written in the line. The contract is used to validate them, not to
   infer them.
+
+### Headers
+
+Every HTTP and Kafka instruction takes `headers {...}` before `with`. Actions and mocks send them, checks
+compare them (only those written; HTTP ignores the case of the names, Kafka does not):
+
+```
+When [HTTP] POST /orders inputs [orders] headers { "Authorization": "Bearer test" } with { "sku": "SKU-1" }
+Then [orders] [KAFKA_MESSAGE] outputs to (order-created) headers { "tenant": "acme" } with { "sku": "SKU-1" }
+```
+
+Values are strings. A Kafka header that is not text is written `base64:<data>`. Contracts do not validate
+headers.
+
+### Variables
+
+A string that is just `$name`, in the JSON or the headers of a `Then`, **captures** a value in the first line
+that uses it; the next lines must have the same value. This follows an id along a flow:
+
+```
+Then [orders] [KAFKA_MESSAGE] outputs to (order-requested) with { "correlationId": "$id" }
+Then [billing] [KAFKA_MESSAGE] outputs to (order-result) with { "correlationId": "$id" }
+```
+
+- The first message (or request) that matches the rest of the line is the one captured; lines that use the
+  variable wait for it. Variables last for one scenario.
+- `Then not` only compares: a `Then` above it must capture the variable.
+- Actions (`When`, hooks) and HTTP mocks cannot use variables.
+- The value is compared as text, so a number in a body equals the same number in a header.
+
+### Kafka mocks
+
+`Mock on` replaces the services that would answer a message, so that the service that waits for the answer can
+be tested alone:
+
+```
+Mock on (order-requested) with { "correlationId": "$id" } outputs to (order-result) with { "correlationId": "$id", "status": "CONFIRMED" }
+```
+
+- The `on` part is compared like a check, and what it captures can be used in the reply. Without `with`, it
+  matches any message. The reply keeps the key of the message.
+- When several lines match a message, the last one for each output topic answers.
+- The messages of a mock are marked in the report and do not satisfy `Then [svc] ... outputs to`.
+- Do not mock a topic in a flow where its real publisher runs: both would answer (`plan` warns). Scenarios of a
+  `@flow` share the environment, so put them in another `@flow`.
 
 ### JSON matching
 
@@ -278,7 +325,7 @@ participants = targets and callers of HTTP instructions (hooks included)
 real         = participants ∪ --with − --mock
 mocked       = dependencies of real services that are not real
 skipped      = catalog − real − mocked
-infra        = requires.infra of real services (+ kafka when a scenario uses KAFKA_MESSAGE)
+infra        = requires.infra of real services (+ kafka when a scenario uses a topic)
 local        = --local (real services only; "all" means every real one)
 entrypoint   = target of the first HTTP When; exposed on the host (hostPort) for manual use
 ```
@@ -315,6 +362,8 @@ entrypoint   = target of the first HTTP When; exposed on the host (hostPort) for
 | Kafka `inputs`: a topic unknown to the catalog | warning |
 | `[from] ... inputs [to]`: `from` declares `to` in `requires.services` | error |
 | `Mock`: the operation exists, the status is declared and the JSON is a **complete**, valid response | error |
+| `Mock on`: both messages match the AsyncAPI; the one sent has the `required` fields | error |
+| a variable is captured before it is used | error |
 | `[SQL]`: the service declares `postgres` in `requires.infra` | error |
 | `Then not` only with HTTP calls and Kafka messages; `Mock` only before the `When` | error |
 

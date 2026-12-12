@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -19,7 +20,8 @@ import (
 // Agent is what the runner needs from the agent (an interface so it can be faked in tests).
 type Agent interface {
 	HTTP(runtime.HTTPAction) (runtime.HTTPResult, error)
-	Produce(topic string, value json.RawMessage) error
+	Produce(runtime.ProduceAction) error
+	KafkaMocks([]runtime.KafkaMock) error
 	Mark(topics []string) error
 	Messages(topic string) ([]runtime.Message, error)
 	Records(service string) ([]runtime.Record, error)
@@ -42,6 +44,7 @@ type Runner struct {
 	Progress func(Progress)       // optional: told about each scenario and line as the run goes
 
 	stubbed map[string]bool // services whose proxy currently has stubs
+	mocking bool            // there are Kafka mocks listening
 }
 
 // Status is the state of a scenario or a line while the flow runs.
@@ -157,14 +160,24 @@ func (r *Runner) fail(s *flowyard.Scenario, errs []string) {
 	}
 }
 
-// installStubs replaces the stubs of every proxy with the Mock lines given (grouped by service).
+// installStubs replaces the stubs of every proxy (grouped by service) and the Kafka mocks with the Mock lines given.
 func (r *Runner) installStubs(steps []flowyard.Step) error {
+	var mocks []runtime.KafkaMock
 	want := map[string][]runtime.Stub{}
 	for _, st := range steps {
+		if st.Kind == flowyard.KafkaMock {
+			m := runtime.KafkaMock{Topic: st.Topic, Headers: st.Headers, ReplyTopic: st.Reply.Topic, ReplyHeaders: st.Reply.Headers}
+			if st.HasBody {
+				m.Match, _ = json.Marshal(st.Body)
+			}
+			m.Reply, _ = json.Marshal(st.Reply.Body)
+			mocks = append(mocks, m)
+			continue
+		}
 		if st.Kind != flowyard.HTTPMock {
 			continue
 		}
-		stub := runtime.Stub{Method: st.Method, Path: st.Path, Status: st.Status}
+		stub := runtime.Stub{Method: st.Method, Path: st.Path, Status: st.Status, Headers: st.Headers}
 		if st.HasBody {
 			stub.Body, _ = json.Marshal(st.Body)
 		}
@@ -188,12 +201,18 @@ func (r *Runner) installStubs(steps []flowyard.Step) error {
 			delete(r.stubbed, svc)
 		}
 	}
+	if len(mocks) > 0 || r.mocking {
+		if err := r.Agent.KafkaMocks(mocks); err != nil {
+			return fmt.Errorf("Mock on Kafka: %v", err)
+		}
+		r.mocking = len(mocks) > 0
+	}
 	return nil
 }
 
 func (r *Runner) hooks(name string, steps []flowyard.Step, timeout time.Duration) error {
 	for _, st := range steps {
-		if st.Kind == flowyard.HTTPMock {
+		if st.IsMock() {
 			continue // installed before the hooks run
 		}
 		res, err := r.act(st, timeout)
@@ -233,7 +252,7 @@ func (r *Runner) act(st flowyard.Step, timeout time.Duration) (*runtime.HTTPResu
 		if err != nil {
 			return nil, err
 		}
-		a := runtime.HTTPAction{Service: st.Target, Port: svc.Manifest.Port, Method: st.Method, Path: st.Path,
+		a := runtime.HTTPAction{Service: st.Target, Port: svc.Manifest.Port, Method: st.Method, Path: st.Path, Headers: st.Headers,
 			TimeoutMS: max(timeout, runtime.DefaultHTTPTimeout).Milliseconds()}
 		if st.HasBody {
 			b, _ := json.Marshal(st.Body)
@@ -243,7 +262,7 @@ func (r *Runner) act(st flowyard.Step, timeout time.Duration) (*runtime.HTTPResu
 		return &res, err
 	case flowyard.KafkaInput:
 		b, _ := json.Marshal(st.Body)
-		return nil, r.Agent.Produce(st.Topic, b)
+		return nil, r.Agent.Produce(runtime.ProduceAction{Topic: st.Topic, Headers: st.Headers, Value: b})
 	case flowyard.SQLExec:
 		url, err := r.databaseURL(st.Service)
 		if err != nil {
@@ -307,6 +326,15 @@ func (r *Runner) scenario(f *flowyard.File, s *flowyard.Scenario, topics []strin
 			pending[i] = "not checked"
 		}
 	}
+	vars := jsonmatch.Vars{}
+	owner := map[string]int{} // variable -> the Then that captures it: the first one that uses it
+	for i, st := range s.Thens {
+		for _, v := range st.Vars() {
+			if _, ok := owner[v]; !ok && !st.Negated {
+				owner[v] = i
+			}
+		}
+	}
 	violated := map[int]string{}
 	final := map[int]bool{} // failed checks that cannot change: the trigger's response is already known
 	deadline := triggered.Add(s.Timeout)
@@ -314,11 +342,20 @@ func (r *Runner) scenario(f *flowyard.File, s *flowyard.Scenario, topics []strin
 	for {
 		for i := range s.Thens {
 			st := s.Thens[i]
+			if v, o := missingVar(st, i, vars, owner); v != "" {
+				if !st.Negated && !final[i] {
+					pending[i] = fmt.Sprintf("not checked: it needs $%s, which line %d did not capture", v, s.Thens[o].Line)
+					if final[o] {
+						final[i] = true // it never will
+					}
+				}
+				continue
+			}
 			switch {
 			case whenErr != nil && st.Kind == flowyard.HTTPResponds:
 				pending[i] = fmt.Sprintf("[%s] did not respond", st.Service)
 			case watching[i]:
-				msg, err := r.check(st, resp)
+				msg, _, err := r.check(st, resp, vars)
 				if err != nil && whenErr != nil {
 					delete(watching, i) // the When's error is the one to report
 					continue
@@ -332,7 +369,7 @@ func (r *Runner) scenario(f *flowyard.File, s *flowyard.Scenario, topics []strin
 					r.progress(c, st.Line, "then", Failed, violated[i])
 				}
 			case pending[i] != "" && !final[i]:
-				msg, err := r.check(st, resp)
+				msg, captured, err := r.check(st, resp, vars)
 				if err != nil && whenErr != nil {
 					pending[i] = err.Error()
 					continue
@@ -341,6 +378,7 @@ func (r *Runner) scenario(f *flowyard.File, s *flowyard.Scenario, topics []strin
 					return []string{fmt.Sprintf("line %d: %v", st.Line, err)}
 				}
 				if msg == "" {
+					maps.Copy(vars, captured)
 					delete(pending, i)
 					r.progress(c, st.Line, "then", Passed, "")
 				} else {
@@ -383,11 +421,21 @@ func (r *Runner) scenario(f *flowyard.File, s *flowyard.Scenario, topics []strin
 		}
 		c.Steps = append(c.Steps, sr)
 	}
-	c.Events = r.trace(s, topics, triggered)
+	c.Events = r.trace(s, topics, triggered, vars)
 	if whenErr == nil && len(pending) > len(final) {
 		errs = append(errs, fmt.Sprintf("(waited %s; set @timeout('...') to wait longer)", s.Timeout))
 	}
 	return errs
+}
+
+// missingVar returns a variable the Then at index i has to wait for, and the index of the line that captures it.
+func missingVar(st flowyard.Step, i int, vars jsonmatch.Vars, owner map[string]int) (string, int) {
+	for _, v := range st.Vars() {
+		if _, ok := vars[v]; !ok && owner[v] != i {
+			return v, owner[v]
+		}
+	}
+	return "", 0
 }
 
 func (r *Runner) violation(st flowyard.Step) string {
@@ -400,22 +448,24 @@ func (r *Runner) violation(st flowyard.Step) string {
 }
 
 // check evaluates one Then as if it were positive: "" means what it describes happened.
+// Then it also returns the variables it captured.
 // The error is for infrastructure problems (agent unreachable, bad SQL), which fail the scenario at once.
-func (r *Runner) check(st flowyard.Step, resp *runtime.HTTPResult) (string, error) {
+func (r *Runner) check(st flowyard.Step, resp *runtime.HTTPResult, vars jsonmatch.Vars) (string, jsonmatch.Vars, error) {
 	switch st.Kind {
 	case flowyard.HTTPResponds:
 		if resp == nil {
-			return "the trigger was not an HTTP call", nil
+			return "the trigger was not an HTTP call", nil, nil
 		}
 		if resp.Status != st.Status {
-			return fmt.Sprintf("[%s] responded %d, expected %d: %s", st.Service, resp.Status, st.Status, short(resp.Body)), nil
+			return fmt.Sprintf("[%s] responded %d, expected %d: %s", st.Service, resp.Status, st.Status, short(resp.Body)), nil, nil
 		}
-		return bodyDiff(st, resp.Body, "response body"), nil
+		d, captured := diff(st, resp.Headers, resp.Body, "response", vars)
+		return d, captured, nil
 
 	case flowyard.HTTPRequest:
 		recs, err := r.Agent.Records(st.Target)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		var near []string
 		for _, rec := range recs {
@@ -426,54 +476,58 @@ func (r *Runner) check(st flowyard.Step, resp *runtime.HTTPResult) (string, erro
 				near = append(near, fmt.Sprintf("%s %s came from [%s], not [%s]", rec.Method, rec.Path, callerName(rec), st.Service))
 				continue
 			}
-			d := bodyDiff(st, rec.RequestBody, "request body")
+			d, captured := diff(st, rec.RequestHeaders, rec.RequestBody, "request", vars)
 			if d == "" {
-				return "", nil
+				return "", captured, nil
 			}
 			near = append(near, d)
 		}
 		msg := fmt.Sprintf("[%s] did not call [%s] with %s %s", st.Service, st.Target, st.Method, st.Path)
 		if len(near) > 0 {
-			return msg + "; closest:\n" + strings.Join(near, "\n"), nil
+			return msg + "; closest:\n" + strings.Join(near, "\n"), nil, nil
 		}
-		return msg + "; " + seen(recs), nil
+		return msg + "; " + seen(recs), nil, nil
 
 	case flowyard.KafkaOutput:
 		msgs, err := r.Agent.Messages(st.Topic)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		var near []string
 		for _, m := range msgs {
-			d := bodyDiff(st, m.Value, "message")
+			if m.Mocked {
+				continue // Envyard published it, not the service
+			}
+			d, captured := diff(st, m.Headers, m.Value, "message", vars)
 			if d == "" {
-				return "", nil
+				return "", captured, nil
 			}
 			near = append(near, d)
 		}
 		msg := fmt.Sprintf("no matching message on (%s)", st.Topic)
-		if len(msgs) == 0 {
-			return msg + "; nothing was published after the trigger", nil
+		if len(near) == 0 {
+			return msg + "; nothing was published after the trigger", nil, nil
 		}
-		return fmt.Sprintf("%s; %d message(s) seen, closest:\n%s", msg, len(msgs), near[0]), nil
+		return fmt.Sprintf("%s; %d message(s) seen, closest:\n%s", msg, len(near), near[0]), nil, nil
 
 	case flowyard.SQLQuery:
 		url, err := r.databaseURL(st.Service)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		res, err := r.Agent.SQL(runtime.SQLRequest{URL: url, SQL: st.SQL, Query: true})
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
-		return rowsDiff(st, res.Rows), nil
+		d, captured := rowsDiff(st, res.Rows, vars)
+		return d, captured, nil
 	}
-	return "", fmt.Errorf("cannot check this instruction")
+	return "", nil, fmt.Errorf("cannot check this instruction")
 }
 
 // rowsDiff compares query rows: [..] must match the rows in order; {..} must match one of them;
 // without 'with', at least one row is expected.
-func rowsDiff(st flowyard.Step, rows []map[string]any) string {
+func rowsDiff(st flowyard.Step, rows []map[string]any, vars jsonmatch.Vars) (string, jsonmatch.Vars) {
 	if rows == nil {
 		rows = []map[string]any{}
 	}
@@ -482,36 +536,33 @@ func rowsDiff(st flowyard.Step, rows []map[string]any) string {
 	got := short(string(b))
 	if !st.HasBody {
 		if len(rows) == 0 {
-			return "the query returned no rows"
+			return "the query returned no rows", nil
 		}
-		return ""
+		return "", nil
 	}
 	if _, one := st.Body.(map[string]any); one {
 		for _, row := range actual.([]any) {
-			if len(jsonmatch.Match(st.Body, row)) == 0 {
-				return ""
+			if d, captured := jsonmatch.MatchVars(st.Body, row, vars); len(d) == 0 {
+				return "", captured
 			}
 		}
-		return "no row matches; got " + got
+		return "no row matches; got " + got, nil
 	}
-	if d := jsonmatch.Match(st.Body, actual); len(d) > 0 {
-		return fmt.Sprintf("rows differ: %s (got %s)", strings.Join(d, "; "), got)
+	d, captured := jsonmatch.MatchVars(st.Body, actual, vars)
+	if len(d) > 0 {
+		return fmt.Sprintf("rows differ: %s (got %s)", strings.Join(d, "; "), got), nil
 	}
-	return ""
+	return "", captured
 }
 
-func bodyDiff(st flowyard.Step, actual, what string) string {
-	if !st.HasBody {
-		return ""
+// diff compares the headers and the JSON of a step with a request, response or message (what).
+func diff(st flowyard.Step, headers map[string]string, body, what string, vars jsonmatch.Vars) (string, jsonmatch.Vars) {
+	http := st.Kind != flowyard.KafkaOutput
+	d, captured := jsonmatch.MatchMessage(st.Headers, st.HasBody, st.Body, headers, body, "the body", http, vars)
+	if len(d) > 0 {
+		return fmt.Sprintf("%s differs: %s (got %s)", what, strings.Join(d, "; "), short(body)), nil
 	}
-	v, err := jsonmatch.Decode(actual)
-	if err != nil {
-		return fmt.Sprintf("%s is not JSON: %s", what, short(actual))
-	}
-	if d := jsonmatch.Match(st.Body, v); len(d) > 0 {
-		return fmt.Sprintf("%s differs: %s (got %s)", what, strings.Join(d, "; "), short(actual))
-	}
-	return ""
+	return "", captured
 }
 
 func samePath(expected, actual string) bool { return runtime.PathMatches(expected, actual) }
