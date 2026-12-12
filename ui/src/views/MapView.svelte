@@ -1,6 +1,6 @@
 <script>
-  // The workspace as a map: services, who calls whom (HTTP), what they publish (Kafka topics) and the infra they
-  // need. Choosing a flow paints the plan: what runs for real, what becomes a mock, what is left out.
+  // The workspace as a map: services, who calls whom (HTTP), what they publish and read (Kafka topics) and the
+  // infra they need. Choosing a flow paints the plan: what runs for real, what becomes a mock, what is left out.
   import { untrack } from 'svelte';
   import { SvelteFlow, Controls, Background, MiniMap, MarkerType } from '@xyflow/svelte';
   import dagre from '@dagrejs/dagre';
@@ -20,7 +20,10 @@
     const f = flow;
     plan = null; planError = '';
     if (!f) return;
-    get(`/api/plan?flow=${encodeURIComponent(f)}`).then((p) => { if (flow === f) plan = p; })
+    // services without a published image can only be built here
+    const participants = workspace.flows.find((x) => x.name === f)?.participants || [];
+    const local = workspace.services.filter((s) => !s.image && participants.includes(s.name)).map((s) => s.name);
+    get(`/api/plan?flow=${encodeURIComponent(f)}&local=${encodeURIComponent(local.join(','))}`).then((p) => { if (flow === f) plan = p; })
       .catch((e) => (planError = e.message));
   });
 
@@ -33,6 +36,7 @@
   }
 
   const dim = 'opacity: .2;';
+  const topicWidth = (name) => Math.max(170, 70 + 7 * name.length);
   function build(ws, plan) {
     const g = new dagre.graphlib.Graph();
     g.setGraph({ rankdir: 'LR', nodesep: 30, ranksep: 96 });
@@ -44,7 +48,8 @@
     const used = new Set();
     const arrow = { type: MarkerType.ArrowClosed, width: 14, height: 14, color: 'rgba(165,177,204,.45)' };
 
-    for (const s of ws.services) {
+    // topics make cycles (request and reply): the layout starts them at the first node, so APIs go before workers
+    for (const s of [...ws.services].sort((a, b) => !a.port - !b.port)) {
       add({ id: s.name, type: 'service', position: { x: 0, y: 0 },
         data: { ...s, ...modeOf(s.name), entry: plan?.entrypoint === s.name } }, 190, 58);
       for (const c of s.calls || []) {
@@ -52,12 +57,14 @@
         link({ id: `${s.name}->${c}`, source: s.name, target: c, label: 'HTTP', animated: !!live, markerEnd: arrow,
           style: plan && !live ? dim : '' });
       }
-      for (const t of s.publishes || []) {
-        if (!used.has('t:' + t)) {
-          used.add('t:' + t);
-          add({ id: 't:' + t, type: 'resource', position: { x: 0, y: 0 }, data: { kind: 'topic', name: t } }, 170, 28);
+      const topics = [...(s.publishes || []).map((t) => [t, true]), ...(s.consumes || []).map((t) => [t, false])];
+      for (const [t, publishes] of topics) {
+        const topic = 't:' + t;
+        if (!used.has(topic)) {
+          used.add(topic);
+          add({ id: topic, type: 'resource', position: { x: 0, y: 0 }, data: { kind: 'topic', name: t } }, topicWidth(t), 28);
         }
-        link({ id: `${s.name}=>${t}`, source: s.name, target: 't:' + t,
+        link({ id: `${s.name}${publishes ? '=>' : '<='}${t}`, source: publishes ? s.name : topic, target: publishes ? topic : s.name,
           markerEnd: { ...arrow, color: 'rgba(61,220,190,.6)' },
           style: `stroke-dasharray: 5 4; stroke: rgba(61,220,190,.5); ${plan && !inPlan(s.name) ? dim : ''}` });
       }
@@ -72,7 +79,11 @@
     }
     if (plan) {
       for (const n of nodes) {
-        if (n.type === 'resource' && n.data.kind === 'infra') n.data = { ...n.data, off: !plan.infra?.includes(n.data.name) };
+        if (n.type !== 'resource') continue;
+        const { kind, name } = n.data;
+        const off = kind === 'infra' ? !plan.infra?.includes(name)
+          : !ws.services.some((s) => inPlan(s.name) && (s.publishes.includes(name) || s.consumes.includes(name)));
+        n.data = { ...n.data, off };
       }
     }
     dagre.layout(g);
@@ -131,14 +142,15 @@
       <h2>{svc.name}</h2>
       <dl>
         <dt>Source</dt><dd class="mono">{svc.source}</dd>
-        {#if svc.image}<dt>Image</dt><dd class="mono">{svc.image}</dd>{/if}
+        {#if svc.image}<dt>Image</dt><dd class="mono">{svc.image}:{svc.tag}</dd>{/if}
         {#if svc.build}<dt>Build</dt><dd>{svc.build}</dd>{/if}
-        <dt>Port</dt><dd>{svc.port}</dd>
+        <dt>Port</dt><dd>{svc.port || 'none (worker)'}</dd>
         {#if svc.openapi}<dt>HTTP contract</dt><dd class="mono">{svc.openapi}</dd>{/if}
         <dt>Calls</dt><dd>{svc.calls.join(', ') || '—'}</dd>
         <dt>Publishes</dt><dd>{svc.publishes.join(', ') || '—'}</dd>
+        <dt>Reads</dt><dd>{svc.consumes.join(', ') || '—'}</dd>
         <dt>Infra</dt><dd>{svc.infra.join(', ') || '—'}</dd>
-        <dt>Mockable</dt><dd>{svc.mockable ? 'yes' : 'no (no contract)'}</dd>
+        {#if svc.port}<dt>Mockable</dt><dd>{svc.mockable ? 'yes' : 'no (no contract)'}</dd>{/if}
       </dl>
     {:else if flowInfo}
       <span class="label">Flow</span>

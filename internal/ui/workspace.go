@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"cmp"
 	"path/filepath"
 	"strings"
 
@@ -30,9 +31,11 @@ type serviceView struct {
 	Git       bool     `json:"git"`
 	Image     string   `json:"image"`
 	Build     string   `json:"build"`
-	Port      int      `json:"port"`
+	Tag       string   `json:"tag"`  // of the published image
+	Port      int      `json:"port"` // 0: a worker
 	OpenAPI   string   `json:"openapi"`
 	Publishes []string `json:"publishes"`
+	Consumes  []string `json:"consumes"`
 	Calls     []string `json:"calls"`
 	Infra     []string `json:"infra"`
 	Mockable  bool     `json:"mockable"`
@@ -84,7 +87,7 @@ func (s *Server) loadAll(opt load.Options) (*model.LoadedWorkspace, *flowyard.Ca
 	r := load.Validate(lw)
 	v.Warnings, v.Errors = nonNil(r.Warnings), nonNil(r.Errors)
 	for _, name := range lw.Names() {
-		v.Services = append(v.Services, viewOfService(lw.Services[name]))
+		v.Services = append(v.Services, viewOfService(lw, lw.Services[name]))
 	}
 	if !r.OK() {
 		return lw, nil, v, nil
@@ -115,19 +118,23 @@ func (s *Server) loadAll(opt load.Options) (*model.LoadedWorkspace, *flowyard.Ca
 	return lw, cat, v, nil
 }
 
-func viewOfService(s *model.LoadedService) serviceView {
+func viewOfService(lw *model.LoadedWorkspace, s *model.LoadedService) serviceView {
 	m := s.Manifest
 	v := serviceView{Name: s.Name, Source: s.Source, Git: !s.FromPath && strings.HasPrefix(s.Source, "git "),
-		Port: m.Port, OpenAPI: m.OpenAPIPath(), Mockable: m.Mockable(), Publishes: []string{},
+		Port: m.Port, OpenAPI: m.OpenAPIPath(), Mockable: m.Mockable(), Publishes: []string{}, Consumes: []string{},
 		Calls: model.SortedKeys(m.Requires.Services), Infra: model.SortedKeys(m.Requires.Infra)}
 	if m.Image != nil {
 		v.Image = m.Image.Repository
+		v.Tag = cmp.Or(lw.Workspace.Services[s.Name].Version, lw.Workspace.Defaults.ImageTag)
 		if m.Image.Build != nil {
 			v.Build = m.Image.Build.Type
 		}
 	}
 	for _, e := range m.Provides.Events {
 		v.Publishes = append(v.Publishes, e.Topic)
+	}
+	for _, c := range m.Consumes {
+		v.Consumes = append(v.Consumes, c.Topic)
 	}
 	return v
 }

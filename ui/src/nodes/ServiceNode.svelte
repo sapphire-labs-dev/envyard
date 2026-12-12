@@ -13,7 +13,7 @@
     {#if data.modeLabel}<span class="mode">{data.modeLabel}</span>{/if}
     {#if data.git}<span title={data.source}>git</span>{/if}
     {#if data.build}<span>{data.build}</span>{/if}
-    <span>:{data.port}</span>
+    <span>{data.port ? `:${data.port}` : 'worker'}</span>
   </div>
   <Handle type="source" position={Position.Right} />
 </div>

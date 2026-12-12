@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/sapphire-labs-dev/envyard/internal/load"
 )
 
 func server(t *testing.T) http.Handler {
@@ -91,6 +93,17 @@ func TestWorkspaceAndPlan(t *testing.T) {
 }
 
 // The browser iterates these lists: they must be [] in JSON, never null.
+func TestWorkersAndTheTopicsTheyRead(t *testing.T) {
+	lw, err := load.Workspace(filepath.Join("..", "..", "examples", "request-reply", "envyard-workspace.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stock := viewOfService(lw, lw.MustService("stock"))
+	if stock.Port != 0 || strings.Join(stock.Consumes, ",") != "order-requested" || strings.Join(stock.Publishes, ",") != "stock-reserved" {
+		t.Errorf("stock = %+v", stock)
+	}
+}
+
 func TestListsAreNeverNull(t *testing.T) {
 	w := do(server(t), "GET", "/api/workspace", "", nil)
 	if strings.Contains(w.Body.String(), "null") {
