@@ -30,6 +30,9 @@ type Agent interface {
 	Stubs(service string, stubs []runtime.Stub) error
 	SQL(runtime.SQLRequest) (runtime.SQLResult, error)
 	Mongo(runtime.MongoRequest) (runtime.MongoResult, error)
+	PutObject(runtime.PutObject) error
+	MarkBuckets(buckets []string) error
+	Objects(bucket, key string) ([]runtime.Object, error)
 	Reset(runtime.ResetRequest) error
 }
 
@@ -111,7 +114,7 @@ func (r *Runner) RunFlow(fl *flowyard.Flow) Result {
 	}
 	r.stubbed = map[string]bool{}
 	var res Result
-	topics := fl.Topics()
+	topics, buckets := fl.Topics(), fl.Buckets()
 	for _, f := range fl.Files {
 		fmt.Fprintf(r.Out, "\n%s\n", f.Path)
 		hookErr := r.installStubs(f.BeforeFlow)
@@ -126,7 +129,7 @@ func (r *Runner) RunFlow(fl *flowyard.Flow) Result {
 			if hookErr != nil {
 				c.Failures = []string{"Before Flow failed: " + hookErr.Error()}
 			} else {
-				c.Failures = r.scenario(f, s, topics, &c)
+				c.Failures = r.scenario(f, s, topics, buckets, &c)
 			}
 			c.Duration = time.Since(start)
 			errs := c.Failures
@@ -285,6 +288,10 @@ func (r *Runner) act(st flowyard.Step, timeout time.Duration) (*runtime.HTTPResu
 			return nil, err
 		}
 		return nil, r.Agent.Produce(runtime.ProduceAction{Topic: st.Topic, Headers: st.Headers, Value: b, Schema: schema})
+	case flowyard.S3Input:
+		text, contentType := runtime.ObjectText(st.Body)
+		return nil, r.Agent.PutObject(runtime.PutObject{Bucket: st.Bucket, Key: st.Key, Body: text,
+			ContentType: contentType, Headers: st.Headers})
 	case flowyard.MongoExec:
 		url, err := r.databaseURL(st.Service, infra.Mongo)
 		if err != nil {
@@ -304,7 +311,7 @@ func (r *Runner) act(st flowyard.Step, timeout time.Duration) (*runtime.HTTPResu
 }
 
 // scenario runs reset, stubs, hooks, the trigger and the checks; it returns the failures.
-func (r *Runner) scenario(f *flowyard.File, s *flowyard.Scenario, topics []string, c *Case) []string {
+func (r *Runner) scenario(f *flowyard.File, s *flowyard.Scenario, topics, buckets []string, c *Case) []string {
 	if s.Reset || r.ResetAll {
 		if err := r.Agent.Reset(r.Reset); err != nil {
 			return []string{"reset: " + err.Error()}
@@ -326,6 +333,12 @@ func (r *Runner) scenario(f *flowyard.File, s *flowyard.Scenario, topics []strin
 	}
 	if len(topics) > 0 {
 		if err := r.Agent.Mark(topics); err != nil {
+			return []string{err.Error()}
+		}
+	}
+
+	if len(buckets) > 0 {
+		if err := r.Agent.MarkBuckets(buckets); err != nil {
 			return []string{err.Error()}
 		}
 	}
@@ -450,7 +463,7 @@ func (r *Runner) scenario(f *flowyard.File, s *flowyard.Scenario, topics []strin
 		}
 		c.Steps = append(c.Steps, sr)
 	}
-	c.Events = r.trace(s, topics, triggered, vars)
+	c.Events = r.trace(s, topics, buckets, triggered, vars)
 	if whenErr == nil && len(pending) > len(final) {
 		errs = append(errs, fmt.Sprintf("(waited %s; set @timeout('...') to wait longer)", s.Timeout))
 	}
@@ -471,6 +484,8 @@ func (r *Runner) violation(st flowyard.Step) string {
 	switch st.Kind {
 	case flowyard.HTTPRequest:
 		return fmt.Sprintf("[%s] called [%s] with %s %s, but the scenario says it must not", st.Service, st.Target, st.Method, st.Path)
+	case flowyard.S3Output:
+		return fmt.Sprintf("[%s] wrote (%s/%s), but the scenario says it must not", st.Service, st.Bucket, st.Key)
 	default:
 		return fmt.Sprintf("[%s] published to (%s), but the scenario says it must not", st.Service, st.Topic)
 	}
@@ -543,6 +558,32 @@ func (r *Runner) check(st flowyard.Step, resp *runtime.HTTPResult, vars jsonmatc
 		}
 		return fmt.Sprintf("%s; %d message(s) seen, closest:\n%s", msg, len(near), near[0]), nil, nil
 
+	case flowyard.S3Output:
+		objects, err := r.Agent.Objects(st.Bucket, st.Key)
+		if err != nil {
+			return "", nil, err
+		}
+		var near []string
+		for _, o := range objects {
+			if o.Mine {
+				continue // Envyard wrote it, not the service
+			}
+			if o.Error != "" && st.HasBody {
+				near = append(near, o.Key+" cannot be compared: "+o.Error)
+				continue
+			}
+			d, captured := objectDiff(st, o.Headers, o.Body, vars)
+			if d == "" {
+				return "", captured, nil
+			}
+			near = append(near, o.Key+" "+d)
+		}
+		msg := fmt.Sprintf("no matching object on (%s/%s)", st.Bucket, st.Key)
+		if len(near) == 0 {
+			return msg + "; nothing was written there after the trigger", nil, nil
+		}
+		return fmt.Sprintf("%s; %d object(s) seen, closest:\n%s", msg, len(near), near[0]), nil, nil
+
 	case flowyard.MongoQuery:
 		url, err := r.databaseURL(st.Service, infra.Mongo)
 		if err != nil {
@@ -607,6 +648,20 @@ func diff(st flowyard.Step, headers map[string]string, body, what string, vars j
 	d, captured := jsonmatch.MatchMessage(st.Headers, st.HasBody, st.Body, headers, body, "the body", http, vars)
 	if len(d) > 0 {
 		return fmt.Sprintf("%s differs: %s (got %s)", what, strings.Join(d, "; "), short(body)), nil
+	}
+	return "", captured
+}
+
+// objectDiff is diff for S3 objects. When the step expects text, the content is compared as text.
+func objectDiff(st flowyard.Step, headers map[string]string, body string, vars jsonmatch.Vars) (string, jsonmatch.Vars) {
+	content := body
+	if _, text := st.Body.(string); text {
+		b, _ := json.Marshal(body)
+		content = string(b)
+	}
+	d, captured := jsonmatch.MatchMessage(st.Headers, st.HasBody, st.Body, headers, content, "the content", true, vars)
+	if len(d) > 0 {
+		return fmt.Sprintf("differs: %s (got %s)", strings.Join(d, "; "), short(body)), nil
 	}
 	return "", captured
 }

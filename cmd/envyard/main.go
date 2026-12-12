@@ -26,7 +26,7 @@ func main() {
 
 You describe how services talk to each other in .flowyard files. Envyard runs for real only
 the services your scenarios observe, mocks the rest from their contracts (OpenAPI/AsyncAPI),
-adds the infra they need (Postgres, MySQL, MongoDB, Kafka, Redis), then triggers each scenario and verifies
+adds the infra they need (Postgres, MySQL, MongoDB, Kafka, Redis, S3), then triggers each scenario and verifies
 every interaction.
 
 Getting started (in the folder of envyard-workspace.yaml):

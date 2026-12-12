@@ -10,6 +10,9 @@ image:
 
 port: 8080
 health: /health
+env:
+  BUCKET: review-files
+
 resources: { memory: 128Mi }
 
 provides:
@@ -21,3 +24,10 @@ requires:
     mongodb:
       env:
         MONGODB_URL: "{{url}}"
+    s3:
+      buckets: [review-files]
+      env:
+        AWS_ENDPOINT_URL_S3: "{{url}}"
+        AWS_REGION: "{{region}}"
+        AWS_ACCESS_KEY_ID: "{{accessKey}}"
+        AWS_SECRET_ACCESS_KEY: "{{secretKey}}"

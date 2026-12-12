@@ -199,9 +199,46 @@ type MongoResult struct {
 	Documents []json.RawMessage `json:"documents"`
 }
 
+// BucketsRequest names S3 buckets: to create them, or to remember what they have (later reads only return what
+// changed after that).
+type BucketsRequest struct {
+	Buckets []string `json:"buckets"`
+}
+
+// PutObject writes an object.
+type PutObject struct {
+	Bucket      string            `json:"bucket"`
+	Key         string            `json:"key"`
+	Body        string            `json:"body"` // see ObjectText
+	ContentType string            `json:"contentType"`
+	Headers     map[string]string `json:"headers,omitempty"` // Content-Type and x-amz-meta-*
+}
+
+// ObjectsRequest asks for the objects written since the mark. Key may have * for any text.
+type ObjectsRequest struct {
+	Bucket string `json:"bucket"`
+	Key    string `json:"key"`
+}
+
+// ObjectsResult holds the objects found, oldest first.
+type ObjectsResult struct {
+	Objects []Object `json:"objects"`
+}
+
+// Object is an S3 object as the agent read it.
+type Object struct {
+	Key     string            `json:"key"`
+	Body    string            `json:"body"`            // text, or base64:... when it is not
+	Error   string            `json:"error,omitempty"` // why Body was not read
+	Headers map[string]string `json:"headers"`         // Content-Type and x-amz-meta-*
+	Mine    bool              `json:"mine,omitempty"`  // Envyard wrote it, not a service
+	Time    time.Time         `json:"time"`
+}
+
 // ResetRequest cleans state without recreating anything.
 type ResetRequest struct {
 	Databases []string `json:"databases,omitempty"` // URLs: every table or collection is emptied
+	S3        bool     `json:"s3,omitempty"`        // delete every object
 	Redis     string   `json:"redis,omitempty"`     // host:port: FLUSHALL
 	Kafka     bool     `json:"kafka"`               // wait until every consumer group has no lag
 }

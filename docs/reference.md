@@ -178,6 +178,24 @@ In Protobuf, the JSON is its [standard mapping](https://protobuf.dev/programming
 The schema files have to be self-contained (a `.proto` may import `google/protobuf/*`); messages of services may use
 schema references. JSON Schema messages are read too. Protobuf without a Schema Registry is not supported. See [examples/ledger](../examples/ledger).
 
+### S3 buckets
+
+```yaml
+requires:
+  infra:
+    s3:
+      buckets: [review-files]         # created before the services start
+      env:
+        AWS_ENDPOINT_URL_S3: "{{url}}"
+        AWS_REGION: "{{region}}"
+        AWS_ACCESS_KEY_ID: "{{accessKey}}"
+        AWS_SECRET_ACCESS_KEY: "{{secretKey}}"
+```
+
+Recent AWS SDKs read these variables. The client has to use **path-style** addresses (`forcePathStyle`,
+`pathStyleAccessEnabled`...), because `<bucket>.s3` is not a host in the cluster. Services that declare the same bucket
+share it. See [examples/reviews](../examples/reviews).
+
 ### Template outputs
 
 | Dependency | Outputs |
@@ -187,6 +205,7 @@ schema references. JSON Schema messages are read too. Protobuf without a Schema 
 | `infra.mysql` | the same; `jdbcUrl` is `jdbc:mysql://...`, `url` is `mysql://...` |
 | `infra.mongodb` | `host`, `port`, `database`, `url` (`mongodb://host:port/database?replicaSet=rs0`) |
 | `infra.kafka` | `bootstrapServers`, `host`, `port`, `schemaRegistryUrl` (`http://...`) |
+| `infra.s3` | `url` (`http://s3:9000`), `host`, `port`, `accessKey`, `secretKey`, `region` |
 | `infra.redis` | `host`, `port`, `url` (`redis://...`) |
 
 A template with an unknown output is a validation error. `requires.infra.postgres`,
@@ -241,6 +260,7 @@ comment   := "#" to the end of the line
 |---|---|
 | `[HTTP] <METHOD> <path> inputs [svc] with <json>` | Envyard sends this request to `svc` |
 | `[KAFKA_MESSAGE] inputs to (<topic>) with <json>` | Envyard publishes this message to the topic |
+| `[S3] inputs to (<bucket>/<key>) with <json or "text">` | Envyard writes this object |
 | `[SQL] executes "<sql>" on [svc]` | Envyard runs the statement on the database of `svc` |
 | `[MONGO] executes <json> on [svc]` | Envyard runs the [command](https://www.mongodb.com/docs/manual/reference/command/) on the MongoDB database of `svc` |
 
@@ -257,14 +277,20 @@ comment   := "#" to the end of the line
 |---|---|
 | `[from] [HTTP] <METHOD> <path> inputs [to] with <json>` | `to` received this request from `from` |
 | `[svc] [KAFKA_MESSAGE] outputs to (<topic>) with <json>` | `svc` published this message to the topic |
+| `[svc] [S3] outputs to (<bucket>/<key>) [with <json or "text">]` | this object was written after the trigger |
 | `[svc] [HTTP] responds <status> [with <json>]` | the response to the trigger (`svc` is the target of the `When`) |
 | `[svc] [SQL] query "<select>" [with <json>]` | the result of the query on the database of `svc` |
 | `[svc] [MONGO] query (<collection>) [<filter>] [with <json>]` | the documents of the collection that match the filter |
 | `not [from] [HTTP] <METHOD> <path> inputs [to] [with <json>]` | `to` did **not** receive this from `from` |
 | `not [svc] [KAFKA_MESSAGE] outputs to (<topic>) [with <json>]` | `svc` did **not** publish this |
+| `not [svc] [S3] outputs to (<bucket>/<key>) [with <json or "text">]` | this object was **not** written after the trigger |
 
 - `query` without `with` expects at least one row; `with [ {...}, ... ]` compares the rows in order
   (same count); `with { ... }` expects one of the rows to match. The same goes for documents.
+- S3 objects: `*` in a checked key is any text (`exports/*.csv`). A string is compared with the content as text
+  (`"a,b\n1,2\n"`; `"base64:..."` when it is binary), anything else as JSON. `headers` are `Content-Type` and
+  `x-amz-meta-*`. S3 does not tell who wrote an object, only that it was not Envyard, and an object deleted right after
+  it was written may not be seen. Only objects up to 1 MB can be compared.
 - SQL goes between double quotes (single quotes inside are fine; `\"` escapes a double quote).
 - MongoDB commands and filters are Extended JSON: `{ "$oid": "..." }`, `{ "$date": "2026-12-12T10:00:00Z" }`. The
   documents in the results are plain JSON: an ObjectId is its text, dates are RFC 3339, every number is a number.
@@ -346,7 +372,7 @@ Mock on (order-requested) with { "correlationId": "$id" } outputs to (order-resu
 
 - `Before Flow:` runs once, before the first scenario of the file.
 - `Before Scenario:` runs before each scenario.
-- Both accept the same actions as `When` (HTTP, Kafka, SQL, MongoDB) and `Mock` lines.
+- Both accept the same actions as `When` (HTTP, Kafka, SQL, MongoDB, S3) and `Mock` lines.
 
 ### Reuse and reset
 
@@ -358,6 +384,7 @@ Mock on (order-requested) with { "correlationId": "$id" } outputs to (order-resu
   - Postgres and MySQL: `TRUNCATE` (`RESTART IDENTITY CASCADE` on Postgres) on every table of every database of the flow,
     except migration history (Flyway, Liquibase, `schema_migrations`);
   - MongoDB: deletes every document of every collection, except those of Mongock. Indexes stay;
+  - S3: deletes every object. Buckets stay;
   - Redis: `FLUSHALL`;
   - Kafka: waits until **every consumer group has no lag**, so messages of the previous scenario do
     not leak into the next one. Topics and groups are kept. Lag that nobody is consuming does not block the
@@ -416,6 +443,7 @@ entrypoint   = target of the first HTTP When; exposed on the host (hostPort) for
 | a variable is captured before it is used | error |
 | `[SQL]`: the service declares `postgres` or `mysql` in `requires.infra` | error |
 | `[MONGO]`: the service declares `mongodb`, and the command or filter is valid | error |
+| `[S3]`: the service (any service, for `inputs`) declares the bucket in `requires.infra.s3.buckets` | error |
 | `Then not` only with HTTP calls and Kafka messages; `Mock` only before the `When` | error |
 
 The contract is the source of truth: when the `payments` OpenAPI changes, scenarios that fell out of
@@ -436,6 +464,7 @@ date fail before anything runs.
 | `postgres` | `postgres:16-alpine` | user and password `envyard`; one database per service |
 | `mysql` | `mysql:8.4` | user and password `envyard`; one database per service. `BOOLEAN` columns are `0`/`1` |
 | `mongodb` | `mongo:8.0` | a replica set of one member, so transactions and change streams work; no authentication |
+| `s3` | [RustFS](https://github.com/rustfs/rustfs) | S3 API; MinIO no longer publishes images |
 | `kafka` | Redpanda (dev-container mode) | Kafka API and Schema Registry, light; topics are created on first use |
 | `redis` | `redis:7-alpine` | |
 

@@ -27,3 +27,21 @@ Scenario: a second review of the same customer changes nothing
 Scenario: the rating is the average of the reviews
   When [HTTP] GET /products/keyboard/rating inputs [reviews]
   Then [reviews] [HTTP] responds 200 with { "average": 2, "count": 1 }
+
+# S3: 'inputs' writes an object and 'outputs' checks what the service wrote after the When. The content is JSON or,
+# as here, text; * in a key is anything.
+Scenario: the reviews of a product are exported to a file
+  When [HTTP] POST /products/keyboard/export inputs [reviews]
+  Then [reviews] [HTTP] responds 201 with { "key": "*" }
+  Then [reviews] [S3] outputs to (review-files/exports/keyboard/*.csv)
+    headers { "Content-Type": "text/csv", "x-amz-meta-product": "keyboard" }
+    with "customer,stars\nbia,2\n"
+
+Scenario: a file left in the bucket is imported
+  When [S3] inputs to (review-files/imports/december.json) with [
+    { "productId": "mouse", "customerId": "caio", "stars": 4 },
+    { "productId": "mouse", "customerId": "duda", "stars": 1 }
+  ]
+  Then [reviews] [MONGO] query (ratings) { "_id": "mouse" } with [ { "total": 5, "count": 2 } ]
+  Then [reviews] [S3] outputs to (review-files/imported/december.json) with [ { "customerId": "caio" }, { "customerId": "duda" } ]
+  Then not [reviews] [S3] outputs to (review-files/exports/*)

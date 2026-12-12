@@ -38,7 +38,8 @@ func Render(lw *model.LoadedWorkspace, p *plan.Plan, opt Options) ([]k8s.Object,
 	out := []k8s.Object{k8s.NamespaceObject(p.Flow)}
 	if opt.RuntimeImage != "" {
 		_, kafka := p.Infra["kafka"]
-		out = append(out, agent(opt.RuntimeImage, kafka)...)
+		_, s3 := p.Infra["s3"]
+		out = append(out, agent(opt.RuntimeImage, kafka, s3)...)
 	}
 
 	for _, name := range model.SortedKeys(p.Infra) {
@@ -266,11 +267,17 @@ func withProxy(objs []k8s.Object, s *model.LoadedService, image string, nodePort
 }
 
 // agent is the in-cluster helper of `envyard test`, allowed to list pods to identify callers.
-func agent(image string, kafka bool) []k8s.Object {
+func agent(image string, kafka, s3 bool) []k8s.Object {
 	env := map[string]string{"NAMESPACE": k8s.Namespace}
 	if kafka {
 		env["KAFKA"] = infra.KafkaBootstrap
 		env["SCHEMA_REGISTRY"] = infra.SchemaRegistryURL
+	}
+	if s3 {
+		env["S3_ENDPOINT"] = infra.S3Address
+		env["S3_ACCESS_KEY"] = infra.S3AccessKey
+		env["S3_SECRET_KEY"] = infra.S3SecretKey
+		env["S3_REGION"] = infra.S3Region
 	}
 	c := k8s.Object{
 		"name":            "agent",

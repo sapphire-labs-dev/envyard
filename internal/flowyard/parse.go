@@ -38,6 +38,8 @@ const (
 	SQLQuery                 // [svc] [SQL] query "select" with [rows]
 	MongoExec                // [MONGO] executes {command} on [svc]
 	MongoQuery               // [svc] [MONGO] query (collection) {filter} with [documents]
+	S3Input                  // [S3] inputs to (bucket/key) with content
+	S3Output                 // [svc] [S3] outputs to (bucket/key) with content
 	KafkaMock                // Mock on (topic) with json outputs to (topic) with json
 )
 
@@ -69,7 +71,9 @@ type Step struct {
 	// order of its fields matters.
 	Collection string
 	Document   string
-	Negated    bool // Then not ...
+	Bucket     string // S3
+	Key        string // S3: in an output, * is any text
+	Negated    bool   // Then not ...
 	HasBody    bool
 	Body       any // decoded JSON (numbers as json.Number)
 	Headers    map[string]string
@@ -172,6 +176,7 @@ var (
 	sqlQueryRe   = regexp.MustCompile(`(?s)^` + svc + `\s+\[SQL\]\s+query\s+` + sqlString + `(?:\s+with\s+(.*))?$`)
 	mongoExecRe  = regexp.MustCompile(`(?s)^\[MONGO\]\s+executes\s+(\{.*\})\s+on\s+` + svc + `$`)
 	mongoQueryRe = regexp.MustCompile(`(?s)^` + svc + `\s+\[MONGO\]\s+query\s+\(([^)]+)\)(?:\s+(\{.*\}))?$`)
+	s3Re         = regexp.MustCompile(`(?s)^(?:` + svc + `\s+)?\[S3\]\s+(inputs|outputs)\s+to\s+\(\s*([^/()\s]+)/([^()]+)\)(?:\s+with\s+(.*))?$`)
 	kafkaRe      = regexp.MustCompile(`(?s)^(?:` + svc + `\s+)?\[KAFKA_MESSAGE\]\s+(inputs|outputs)\s+to\s+\(([^)]+)\)(?:\s+with\s+(.*))?$`)
 	methods      = []string{"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
 )
@@ -346,8 +351,8 @@ func Parse(path, content string) (*File, []Diagnostic) {
 					continue
 				}
 				if negated {
-					if st.Kind != HTTPRequest && st.Kind != KafkaOutput {
-						errAt(lineNo, "'Then not' works with HTTP calls and Kafka outputs only")
+					if st.Kind != HTTPRequest && st.Kind != KafkaOutput && st.Kind != S3Output {
+						errAt(lineNo, "'Then not' works with HTTP calls, Kafka outputs and S3 outputs only")
 						continue
 					}
 					st.Negated = true
@@ -550,6 +555,27 @@ func parseInstruction(text string, role Role, line int) (Step, string) {
 		if role == Expectation && st.Service == "" {
 			return st, "a Then HTTP check needs the caller: Then [caller] [HTTP] METHOD /path inputs [target]"
 		}
+	case s3Re.MatchString(text):
+		m := s3Re.FindStringSubmatch(text)
+		st.Service, st.Bucket, st.Key, body = m[1], m[3], strings.TrimSpace(m[4]), m[5]
+		st.Kind = S3Output
+		if m[2] == "inputs" {
+			st.Kind = S3Input
+		}
+		switch {
+		case st.Kind == S3Input && role == Expectation:
+			return st, "a Then S3 check uses 'outputs': Then [svc] [S3] outputs to (bucket/key) with ..."
+		case st.Kind == S3Output && role == Action:
+			return st, "'outputs' is a check: use it with Then (to write an object, use [S3] inputs to (bucket/key) with ...)"
+		case st.Kind == S3Input && st.Service != "":
+			return st, fmt.Sprintf("an action is performed by Envyard; drop the service [%s]", st.Service)
+		case st.Kind == S3Output && st.Service == "":
+			return st, "an S3 output check needs the service: Then [svc] [S3] outputs to (bucket/key)"
+		case st.Kind == S3Input && strings.TrimSpace(body) == "":
+			return st, "writing an S3 object needs 'with' and its content: {...} or \"text\""
+		case st.Kind == S3Input && strings.Contains(st.Key, "*"):
+			return st, "the key of an object to write cannot have *"
+		}
 	case kafkaRe.MatchString(text):
 		m := kafkaRe.FindStringSubmatch(text)
 		st.Service, st.Topic, body = m[1], strings.TrimSpace(m[3]), m[4]
@@ -577,7 +603,8 @@ func parseInstruction(text string, role Role, line int) (Step, string) {
 		return st, "cannot understand instruction: " + short(text) +
 			" (expected [HTTP] ... inputs [svc], [svc] [HTTP] responds NNN, [KAFKA_MESSAGE] inputs|outputs to (topic), " +
 			"Mock [svc] [HTTP] ... responds NNN, Mock on (topic) ... outputs to (topic), [SQL] executes \"...\" on [svc], [svc] [SQL] query \"...\", " +
-			"[MONGO] executes {...} on [svc] or [svc] [MONGO] query (collection) {...})"
+			"[MONGO] executes {...} on [svc], [svc] [MONGO] query (collection) {...}, " +
+			"[S3] inputs to (bucket/key) or [svc] [S3] outputs to (bucket/key))"
 	}
 
 	if strings.TrimSpace(body) != "" {
@@ -626,7 +653,7 @@ func joinJSON(text string, rest []string) (string, int) {
 	return buf.String(), n
 }
 
-var continuationRe = regexp.MustCompile(`^\s*(headers\s+\{|with\s+[\[{]|outputs\s+to\s+\()`)
+var continuationRe = regexp.MustCompile(`^\s*(headers\s+\{|with\s+[\[{"]|outputs\s+to\s+\()`)
 
 // firstWord returns where the first of the words starts, outside JSON and quoted strings, or -1.
 func firstWord(s string, words ...string) int {
@@ -827,7 +854,7 @@ func (f *File) Participants() []string {
 			if !st.Negated { // "not called" is observed through the proxy, even in front of a mock
 				add(st.Target)
 			}
-		case HTTPResponds, KafkaOutput, SQLExec, SQLQuery, MongoExec, MongoQuery:
+		case HTTPResponds, KafkaOutput, SQLExec, SQLQuery, MongoExec, MongoQuery, S3Output:
 			add(st.Service) // a database only exists for real services
 		}
 	}

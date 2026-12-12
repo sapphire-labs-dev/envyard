@@ -108,7 +108,7 @@ func (e *Engine) done(flow, name string, err error) {
 func PlanFor(lw *model.LoadedWorkspace, fl *flowyard.Flow, opt plan.Options) (*plan.Plan, error) {
 	return plan.Make(lw, plan.Source{
 		Flow: fl.Name, Origin: fl.Origin(), Participants: fl.Participants(),
-		Topics: fl.Topics(), Sent: fl.Sent(),
+		Topics: fl.Topics(), Buckets: fl.Buckets(), Sent: fl.Sent(),
 		MockedOn: fl.MockedOn(), MockedTo: fl.MockedTo(), Entrypoint: fl.Entrypoint(), Observed: fl.Observed(),
 	}, opt)
 }
@@ -230,8 +230,9 @@ func (e *Engine) apply(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan
 	if err != nil {
 		return "", nil, err
 	}
-	if len(p.Topics) > 0 {
-		// before the services: one that gets there first would create its topics with the broker's defaults
+	if len(p.Topics) > 0 || len(p.Infra["s3"]) > 0 {
+		// before the services: one that gets there first would create its topics with the broker's defaults, and
+		// would not find its buckets
 		base := render.Base(objs)
 		if err := applyTo(cl, filepath.Join(work, "base.yaml"), base); err != nil {
 			return "", nil, err
@@ -239,7 +240,7 @@ func (e *Engine) apply(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan
 		if err := e.rollouts(cl, base, timeout); err != nil {
 			return "", nil, err
 		}
-		if err := e.topics(cl, p.Topics); err != nil {
+		if err := e.prepare(cl, p); err != nil {
 			return "", nil, err
 		}
 	}
@@ -258,18 +259,31 @@ func applyTo(cl execx.Cluster, file string, objs []k8s.Object) error {
 	return cl.Apply(file)
 }
 
-func (e *Engine) topics(cl execx.Cluster, topics map[string]int) error {
+// prepare creates the topics and buckets.
+func (e *Engine) prepare(cl execx.Cluster, p *plan.Plan) error {
 	base, stop, err := runner.PortForward(cl.Context())
 	if err != nil {
 		return err
 	}
 	defer stop()
-	warnings, err := runner.NewAgentClient(base).CreateTopics(topics)
+	agent := runner.NewAgentClient(base)
+	if buckets := p.Infra["s3"]; len(buckets) > 0 {
+		if err := agent.CreateBuckets(buckets); err != nil {
+			return err
+		}
+		for _, b := range buckets {
+			fmt.Fprintf(e.out(), "  bucket %s\n", b)
+		}
+	}
+	if len(p.Topics) == 0 {
+		return nil
+	}
+	warnings, err := agent.CreateTopics(p.Topics)
 	if err != nil {
 		return err
 	}
-	for _, t := range model.SortedKeys(topics) {
-		fmt.Fprintf(e.out(), "  topic %s (%d partition(s))\n", t, topics[t])
+	for _, t := range model.SortedKeys(p.Topics) {
+		fmt.Fprintf(e.out(), "  topic %s (%d partition(s))\n", t, p.Topics[t])
 	}
 	for _, w := range warnings {
 		fmt.Fprintln(e.out(), "  warning:", w)
@@ -474,7 +488,7 @@ func (e *Engine) run(lw *model.LoadedWorkspace, fl *flowyard.Flow, p *plan.Plan,
 	return res, nil
 }
 
-// ResetFor lists what a reset cleans in this plan: every database, Redis, and the Kafka consumers' lag.
+// ResetFor lists what a reset cleans in this plan: every database, S3, Redis, and the Kafka consumers' lag.
 func ResetFor(p *plan.Plan) runtime.ResetRequest {
 	var req runtime.ResetRequest
 	for _, name := range infra.Databases(infra.AnyLanguage) {
@@ -487,6 +501,7 @@ func ResetFor(p *plan.Plan) runtime.ResetRequest {
 		req.Redis = infra.RedisAddress
 	}
 	_, req.Kafka = p.Infra["kafka"]
+	_, req.S3 = p.Infra["s3"]
 	return req
 }
 

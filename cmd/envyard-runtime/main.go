@@ -41,6 +41,8 @@ func main() {
 		}
 		a := runtime.NewAgent(env("NAMESPACE", "envyard"), kafka)
 		a.Registry = os.Getenv("SCHEMA_REGISTRY")
+		a.S3 = runtime.S3Config{Endpoint: os.Getenv("S3_ENDPOINT"), AccessKey: os.Getenv("S3_ACCESS_KEY"),
+			SecretKey: os.Getenv("S3_SECRET_KEY"), Region: os.Getenv("S3_REGION")}
 		listen := env("LISTEN", fmt.Sprintf(":%d", runtime.AgentPort))
 		log.Printf("agent on %s (kafka: %v)", listen, kafka)
 		log.Fatal(http.ListenAndServe(listen, a.Handler()))

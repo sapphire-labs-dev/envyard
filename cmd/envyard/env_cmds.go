@@ -182,7 +182,11 @@ func printPlan(lw *model.LoadedWorkspace, p *plan.Plan) {
 		for _, cap := range model.SortedKeys(p.Infra) {
 			dbs := ""
 			if len(p.Infra[cap]) > 0 {
-				dbs = "  (databases: " + strings.Join(p.Infra[cap], ", ") + ")"
+				what := "databases"
+				if cap == "s3" {
+					what = "buckets"
+				}
+				dbs = "  (" + what + ": " + strings.Join(p.Infra[cap], ", ") + ")"
 			}
 			fmt.Printf("    - %s%s\n", cap, dbs)
 		}

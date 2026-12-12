@@ -51,7 +51,7 @@ type Plan struct {
 	Entrypoint string
 	Services   []Service           // real first (scenario order), then mocks
 	Skipped    []string            // in catalog but not needed
-	Infra      map[string][]string // capability -> logical databases
+	Infra      map[string][]string // capability -> logical databases, or buckets
 	Topics     map[string]int      // Kafka topics to create before the services start -> partitions
 	Consumers  []Consumer          // what real services read
 	Warnings   []string
@@ -79,6 +79,7 @@ type Source struct {
 	Origin       string   // human description (files)
 	Participants []string // services that must run for real
 	Topics       []string // Kafka topics used by the scenarios
+	Buckets      []string // S3 buckets used by the scenarios
 	Sent         []string // those of Topics that Envyard itself publishes to
 	MockedOn     []string // topics the Kafka mocks listen to
 	MockedTo     []string // topics the Kafka mocks answer on
@@ -100,7 +101,7 @@ type Options struct {
 //	real    = participants ∪ with − mock
 //	mocked  = deps of real services that are not real
 //	skipped = catalog − real − mocked
-//	infra   = ∪ requires.infra of real services (+ kafka when scenarios use Kafka)
+//	infra   = ∪ requires.infra of real services (+ kafka and s3 when scenarios use them)
 func Make(lw *model.LoadedWorkspace, src Source, opt Options) (*Plan, error) {
 	for _, s := range concat(src.Participants, opt.With, opt.Mock, without(opt.Local, "all")) {
 		if _, err := lw.Service(s); err != nil {
@@ -203,7 +204,7 @@ func Make(lw *model.LoadedWorkspace, src Source, opt Options) (*Plan, error) {
 		}
 	}
 
-	// 5. infra: real services' requirements, plus Kafka when the scenarios publish or read messages
+	// 5. infra: real services' requirements, plus Kafka and S3 when the scenarios use them
 	for _, s := range real {
 		reqs := lw.MustService(s).Manifest.Requires.Infra
 		for _, cap := range model.SortedKeys(reqs) {
@@ -215,7 +216,19 @@ func Make(lw *model.LoadedWorkspace, src Source, opt Options) (*Plan, error) {
 					sort.Strings(dbs)
 				}
 			}
+			for _, b := range reqs[cap].Buckets {
+				if !slices.Contains(dbs, b) {
+					dbs = append(dbs, b)
+					sort.Strings(dbs)
+				}
+			}
 			p.Infra[cap] = dbs
+		}
+	}
+	for _, b := range src.Buckets {
+		if !slices.Contains(p.Infra["s3"], b) {
+			p.Infra["s3"] = append(p.Infra["s3"], b)
+			sort.Strings(p.Infra["s3"])
 		}
 	}
 	if _, ok := p.Infra["kafka"]; !ok && len(src.Topics) > 0 {

@@ -34,6 +34,20 @@ paths:
                 required: [error]
                 properties:
                   error: { type: string }
+  /products/{productId}/export:
+    post:
+      parameters:
+        - { name: productId, in: path, required: true, schema: { type: string } }
+      responses:
+        "201":
+          description: a CSV with the reviews of the product was written to the bucket
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [key]
+                properties:
+                  key: { type: string }
   /products/{productId}/rating:
     get:
       parameters:

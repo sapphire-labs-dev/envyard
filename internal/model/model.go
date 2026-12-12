@@ -4,6 +4,7 @@ package model
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 )
 
@@ -146,6 +147,7 @@ type Requires struct {
 // InfraRequirement asks for a piece of infrastructure and maps its outputs to env vars.
 type InfraRequirement struct {
 	Database string            `yaml:"database"`
+	Buckets  []string          `yaml:"buckets"` // s3: created before the services start
 	Env      map[string]string `yaml:"env"`
 }
 
@@ -208,6 +210,17 @@ func (lw *LoadedWorkspace) Publisher(topic string) (*LoadedService, Event, bool)
 		}
 	}
 	return nil, Event{}, false
+}
+
+// BucketOwners lists the services that declare an S3 bucket.
+func (lw *LoadedWorkspace) BucketOwners(bucket string) []string {
+	var out []string
+	for _, name := range lw.Names() {
+		if slices.Contains(lw.Services[name].Manifest.Requires.Infra["s3"].Buckets, bucket) {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // LoadedService is a manifest plus the directory that holds it.

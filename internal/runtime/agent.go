@@ -25,7 +25,10 @@ type Agent struct {
 	Kafka     []string // bootstrap servers; empty when the flow has no Kafka
 	Registry  string   // Schema Registry URL; empty when there is none
 
+	S3 S3Config
+
 	schemas schemaCache
+	objects s3State
 
 	http    *http.Client // proxies' admin API
 	actions *http.Client // scenario actions: each one has its own timeout
@@ -66,6 +69,10 @@ func (a *Agent) Handler() http.Handler {
 	mux.HandleFunc("POST /stubs", a.handleStubs)
 	mux.HandleFunc("POST /sql", a.handleSQL)
 	mux.HandleFunc("POST /mongo", a.handleMongo)
+	mux.HandleFunc("POST /s3/buckets", s3Call(a, time.Minute, a.createBuckets))
+	mux.HandleFunc("POST /s3/mark", s3Call(a, 15*time.Second, a.markBuckets))
+	mux.HandleFunc("POST /s3/put", s3Call(a, 15*time.Second, a.putObject))
+	mux.HandleFunc("POST /s3/objects", s3Call(a, 15*time.Second, a.changedObjects))
 	mux.HandleFunc("POST /reset", a.handleReset)
 	return mux
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -91,6 +92,8 @@ func (c *checker) step(st Step, sc *Scenario) {
 		c.sql(st)
 	case MongoExec, MongoQuery:
 		c.mongo(st)
+	case S3Input, S3Output:
+		c.s3(st)
 	}
 }
 
@@ -132,6 +135,27 @@ func (c *checker) mongo(st Step) {
 	}
 	if _, err := mongojson.Parse([]byte(st.Document)); err != nil {
 		c.err(st.Line, "invalid MongoDB document: %v", err)
+	}
+}
+
+func (c *checker) s3(st Step) {
+	owners := c.lw.BucketOwners(st.Bucket)
+	if st.Kind == S3Output {
+		if c.service(st.Line, st.Service) == nil {
+			return
+		}
+		if !slices.Contains(owners, st.Service) {
+			c.err(st.Line, "[%s] does not declare bucket '%s' in requires.infra.s3.buckets", st.Service, st.Bucket)
+		}
+		return
+	}
+	if len(owners) == 0 {
+		c.err(st.Line, "no service declares bucket '%s' in requires.infra.s3.buckets", st.Bucket)
+	}
+	for k := range st.Headers {
+		if l := strings.ToLower(k); l != "content-type" && !strings.HasPrefix(l, "x-amz-meta-") {
+			c.err(st.Line, "header '%s' is not one an object keeps: use Content-Type or x-amz-meta-...", k)
+		}
 	}
 }
 

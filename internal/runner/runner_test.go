@@ -28,6 +28,7 @@ type fakeAgent struct {
 	rows     map[string][]map[string]any // SQL -> rows
 	calls    []string
 
+	objects   map[string][]runtime.Object  // S3 bucket -> objects
 	documents map[string][]json.RawMessage // MongoDB collection -> documents
 }
 
@@ -46,6 +47,23 @@ func (f *fakeAgent) SQL(req runtime.SQLRequest) (runtime.SQLResult, error) {
 func (f *fakeAgent) Mongo(req runtime.MongoRequest) (runtime.MongoResult, error) {
 	f.calls = append(f.calls, "mongo "+req.URL+" ("+req.Collection+") "+req.Document)
 	return runtime.MongoResult{Documents: f.documents[req.Collection]}, nil
+}
+func (f *fakeAgent) PutObject(o runtime.PutObject) error {
+	f.calls = append(f.calls, fmt.Sprintf("put %s/%s %s %v %s", o.Bucket, o.Key, o.ContentType, o.Headers, o.Body))
+	return nil
+}
+func (f *fakeAgent) MarkBuckets(buckets []string) error {
+	f.calls = append(f.calls, "mark buckets "+strings.Join(buckets, ","))
+	return nil
+}
+func (f *fakeAgent) Objects(bucket, key string) ([]runtime.Object, error) {
+	var out []runtime.Object
+	for _, o := range f.objects[bucket] {
+		if runtime.KeyMatches(key, o.Key) {
+			out = append(out, o)
+		}
+	}
+	return out, nil
 }
 func (f *fakeAgent) Reset(req runtime.ResetRequest) error {
 	f.calls = append(f.calls, fmt.Sprintf("reset pg=%d redis=%s kafka=%v", len(req.Databases), req.Redis, req.Kafka))
@@ -506,5 +524,60 @@ Scenario: bad
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in %s", want, got)
 		}
+	}
+}
+
+func TestS3Instructions(t *testing.T) {
+	lw, err := load.Workspace(filepath.Join("..", "..", "examples", "reviews", "envyard-workspace.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &fakeAgent{
+		objects: map[string][]runtime.Object{"review-files": {
+			{Key: "in/1", Body: `[1]`, Mine: true},
+			{Key: "out/1.json", Body: `{"id":"a","n":2}`, Headers: map[string]string{"Content-Type": "application/json"}},
+			{Key: "out/2.csv", Body: "a,b\n", Headers: map[string]string{"Content-Type": "text/csv"}},
+			{Key: "out/big", Error: "it has 9 bytes"},
+		}},
+	}
+	res, out := runWith(t, a, `@flow('reviews')
+
+Scenario: ok
+  When [S3] inputs to (review-files/in/1) headers { "x-amz-meta-a": "b" } with [1]
+  Then [reviews] [S3] outputs to (review-files/out/*) headers { "content-type": "application/json" } with { "id": "$id" }
+  Then [reviews] [S3] outputs to (review-files/*.csv) with "a,b\n"
+  Then [reviews] [S3] outputs to (review-files/out/big)
+  Then not [reviews] [S3] outputs to (review-files/in/*)
+
+Scenario: bad
+  When [S3] inputs to (review-files/in/1) with "text"
+  Then [reviews] [S3] outputs to (review-files/out/1.json) with { "n": 3 }
+  Then [reviews] [S3] outputs to (review-files/out/big) with "x"
+  Then [reviews] [S3] outputs to (review-files/in/1)
+  Then not [reviews] [S3] outputs to (review-files/out/*.csv)
+`, func(r *Runner) { r.LW, r.Recorded = lw, []string{"reviews"} })
+	if res.Passed != 1 || res.Failed != 1 {
+		t.Fatalf("result %+v\n%s", res, out)
+	}
+	calls := strings.Join(a.calls, "|")
+	for _, want := range []string{"mark buckets review-files|put review-files/in/1 application/json map[x-amz-meta-a:b] [1]",
+		"put review-files/in/1 text/plain; charset=utf-8 map[] text"} {
+		if !strings.Contains(calls, want) {
+			t.Errorf("missing %q in %s", want, calls)
+		}
+	}
+	got := strings.Join(res.Cases[1].Failures, "\n")
+	for _, want := range []string{"out/1.json differs: $.n: expected 3, got 2", "out/big cannot be compared: it has 9 bytes",
+		"(review-files/in/1); nothing was written there", "[reviews] wrote (review-files/out/*.csv), but"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in %s", want, got)
+		}
+	}
+	var verdicts []string
+	for _, e := range res.Cases[0].Events {
+		verdicts = append(verdicts, e.From+" "+e.Path+" "+string(e.Verdict))
+	}
+	if v := strings.Join(verdicts, "|"); v != "envyard in/1 trigger|reviews out/1.json verified|reviews out/2.csv verified|reviews out/big verified" {
+		t.Errorf("events = %s", v)
 	}
 }

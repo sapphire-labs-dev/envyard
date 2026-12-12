@@ -76,6 +76,7 @@ var all = map[string]Capability{
 	"mongodb":  mongodb{},
 	"kafka":    kafka{},
 	"redis":    redis{},
+	"s3":       s3{},
 }
 
 // Find returns a capability by name.
@@ -375,5 +376,45 @@ func (redis) Resources([]string) []k8s.Object {
 	return []k8s.Object{
 		k8s.Deployment(redisHost, "infra", redisHost, c, nil, nil),
 		k8s.Service(redisHost, "infra", redisHost, redisPort, redisPort, 0),
+	}
+}
+
+type s3 struct{}
+
+const s3Host = "s3"
+
+// What the agent and the services use to reach the S3 capability.
+const (
+	S3Address   = "s3:9000"
+	S3AccessKey = "envyard"
+	S3SecretKey = "envyard-secret"
+	S3Region    = "us-east-1"
+	s3Port      = 9000
+)
+
+func (s3) Name() string { return "s3" }
+
+func (s3) OutputNames() []string {
+	return []string{"accessKey", "host", "port", "region", "secretKey", "url"}
+}
+
+func (s3) Outputs(string, string) map[string]string {
+	return map[string]string{
+		"host":      s3Host,
+		"port":      fmt.Sprint(s3Port),
+		"url":       "http://" + S3Address,
+		"accessKey": S3AccessKey,
+		"secretKey": S3SecretKey,
+		"region":    S3Region,
+	}
+}
+
+// Resources run RustFS. The agent creates the buckets.
+func (s3) Resources([]string) []k8s.Object {
+	c := container(s3Host, "rustfs/rustfs:1.0.7", s3Port,
+		map[string]string{"RUSTFS_ACCESS_KEY": S3AccessKey, "RUSTFS_SECRET_KEY": S3SecretKey}, nil, "256Mi")
+	return []k8s.Object{
+		k8s.Deployment(s3Host, "infra", s3Host, c, nil, nil),
+		k8s.Service(s3Host, "infra", s3Host, s3Port, s3Port, 0),
 	}
 }

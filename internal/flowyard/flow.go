@@ -50,6 +50,26 @@ func (fl *Flow) Topics() []string {
 	return out
 }
 
+// Buckets is the union of the S3 buckets the scenarios write to or check.
+func (fl *Flow) Buckets() []string {
+	var out []string
+	for _, f := range fl.Files {
+		steps := slices.Concat(f.BeforeFlow, f.BeforeScenario)
+		for _, s := range f.Scenarios {
+			if s.When != nil {
+				steps = append(steps, *s.When)
+			}
+			steps = append(steps, s.Thens...)
+		}
+		for _, st := range steps {
+			if st.Bucket != "" && !slices.Contains(out, st.Bucket) {
+				out = append(out, st.Bucket)
+			}
+		}
+	}
+	return out
+}
+
 // Sent is the union of the Kafka topics Envyard itself publishes to in When lines and hooks.
 func (fl *Flow) Sent() []string {
 	return fl.topics(func(st Step) string {
@@ -119,7 +139,7 @@ func (fl *Flow) Observed() []string {
 	for _, f := range fl.Files {
 		for _, s := range f.Scenarios {
 			for _, st := range s.Thens {
-				if (st.Kind == HTTPRequest || st.Kind == KafkaOutput) && !slices.Contains(out, st.Service) {
+				if (st.Kind == HTTPRequest || st.Kind == KafkaOutput || st.Kind == S3Output) && !slices.Contains(out, st.Service) {
 					out = append(out, st.Service)
 				}
 			}

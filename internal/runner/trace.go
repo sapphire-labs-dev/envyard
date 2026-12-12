@@ -30,13 +30,13 @@ const (
 	Unverified Verdict = "unverified" // it happened, but no line checks it
 )
 
-// Event is something that happened after the trigger: an HTTP call seen by a proxy or a Kafka message.
+// Event is something that happened after the trigger: an HTTP call seen by a proxy, a Kafka message or an S3 object.
 type Event struct {
 	Time     time.Time
-	Kind     string // "http" or "kafka"
-	From, To string // services; To is "(topic)" for messages; From is "envyard" for the trigger
+	Kind     string // "http", "kafka" or "s3"
+	From, To string // services; To is "(topic)" for messages and "(bucket)" for objects; From is "envyard" for the trigger
 	Method   string
-	Path     string
+	Path     string // for objects, the key
 	Status   int
 	Headers  map[string]string // of the request or message
 	Request  string
@@ -53,7 +53,7 @@ const Envyard = "envyard"
 
 // trace collects every recorded call and message after the trigger and relates them to the scenario's lines.
 // It is best effort: a report must not fail a scenario.
-func (r *Runner) trace(s *flowyard.Scenario, topics []string, since time.Time, vars jsonmatch.Vars) []Event {
+func (r *Runner) trace(s *flowyard.Scenario, topics, buckets []string, since time.Time, vars jsonmatch.Vars) []Event {
 	var evs []Event
 	for _, svc := range r.Recorded {
 		recs, err := r.Agent.Records(svc)
@@ -85,6 +85,20 @@ func (r *Runner) trace(s *flowyard.Scenario, topics []string, since time.Time, v
 			}
 			evs = append(evs, Event{Time: m.Time, Kind: "kafka", From: from, To: "(" + t + ")",
 				Topic: t, Headers: m.Headers, Request: m.Value, Error: m.Error, Stubbed: m.Mocked})
+		}
+	}
+	for _, b := range buckets {
+		objects, err := r.Agent.Objects(b, "*")
+		if err != nil {
+			continue
+		}
+		for _, o := range objects {
+			from := r.writer(s, b, o.Key)
+			if o.Mine {
+				from = Envyard
+			}
+			evs = append(evs, Event{Time: o.Time, Kind: "s3", From: from, To: "(" + b + ")", Path: o.Key,
+				Headers: o.Headers, Request: o.Body, Error: o.Error})
 		}
 	}
 	if s.When != nil && s.When.Kind == flowyard.KafkaInput {
@@ -135,12 +149,34 @@ func (r *Runner) publisher(s *flowyard.Scenario, topic string) string {
 	return "?"
 }
 
+// writer returns who wrote an object, which S3 does not tell: the service a Then names, else the only one of the
+// flow that declares the bucket.
+func (r *Runner) writer(s *flowyard.Scenario, bucket, key string) string {
+	for _, st := range s.Thens {
+		if st.Kind == flowyard.S3Output && st.Bucket == bucket && runtime.KeyMatches(st.Key, key) {
+			return st.Service
+		}
+	}
+	var real []string
+	for _, name := range r.LW.BucketOwners(bucket) {
+		if slices.Contains(r.Recorded, name) || slices.Contains(r.Workers, name) {
+			real = append(real, name)
+		}
+	}
+	if len(real) == 1 {
+		return real[0]
+	}
+	return "?"
+}
+
 func isTrigger(w flowyard.Step, e Event) bool {
 	switch w.Kind {
 	case flowyard.HTTPRequest:
 		return e.Kind == "http" && e.From == Envyard && e.To == w.Target && e.Method == w.Method && samePath(w.Path, e.Path)
 	case flowyard.KafkaInput:
 		return e.Kind == "kafka" && e.From == Envyard && e.Topic == w.Topic && !e.Stubbed
+	case flowyard.S3Input:
+		return e.Kind == "s3" && e.From == Envyard && e.To == "("+w.Bucket+")" && e.Path == w.Key
 	}
 	return false
 }
@@ -157,6 +193,12 @@ func describes(st flowyard.Step, e Event, vars jsonmatch.Vars) bool {
 			samePath(st.Path, e.Path) && matches()
 	case flowyard.KafkaOutput:
 		return e.Kind == "kafka" && e.Topic == st.Topic && !e.Stubbed && matches()
+	case flowyard.S3Output:
+		if e.Kind != "s3" || e.From == Envyard || e.To != "("+st.Bucket+")" || !runtime.KeyMatches(st.Key, e.Path) {
+			return false
+		}
+		d, _ := objectDiff(st, e.Headers, e.Request, vars)
+		return d == ""
 	}
 	return false
 }

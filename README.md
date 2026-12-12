@@ -7,7 +7,7 @@
 Ephemeral environments on **kind** (local Kubernetes), derived from your **test scenarios**.
 
 You describe how services talk to each other in **`.flowyard`** files. Envyard works out who takes
-part, runs those services **for real**, adds the **infra** they ask for (Postgres, MySQL, MongoDB, Kafka, Redis) and
+part, runs those services **for real**, adds the **infra** they ask for (Postgres, MySQL, MongoDB, Kafka, Redis, S3) and
 **mocks generated from the contracts** for everything else. Then it triggers each scenario and
 verifies every interaction. It works with any language: it only sees containers, environment
 variables, HTTP, Kafka and contracts (OpenAPI/AsyncAPI).
@@ -248,5 +248,5 @@ internal/execx       kind, kubectl, docker, image builds
 examples/acme        5 Spring Boot services + flows/checkout.flowyard and flows/orders.flowyard
 examples/request-reply  HTTP request that waits for a reply over Kafka, with port-less workers (Go)
 examples/ledger      Avro and Protobuf with a Schema Registry, and MySQL (Go, Spring and Python)
-examples/reviews     HTTP service with MongoDB (Node.js)
+examples/reviews     HTTP service with MongoDB and S3 (Node.js)
 ```

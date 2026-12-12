@@ -403,7 +403,7 @@ func TestMongoInstructionsAreChecked(t *testing.T) {
 		`Then [reviews] [MONGO] query (c) { a: 1 }`:                                    "invalid JSON in the filter",
 		`Then [reviews] [MONGO] query (c) with 5`:                                      "is a list of documents",
 		`Then [MONGO] executes { "ping": 1 } on [reviews]`:                             "'executes' is an action",
-		`Then not [reviews] [MONGO] query (c)`:                                         "'Then not' works with HTTP calls and Kafka outputs only",
+		`Then not [reviews] [MONGO] query (c)`:                                         "'Then not' works with HTTP calls, Kafka outputs and S3 outputs only",
 		`Then [reviews] [SQL] query "SELECT 1"`:                                        "no database for [SQL]: it does not declare mysql or postgres",
 		`Then [reviews] [MONGO] query (c) headers { "a": "b" }`:                        "database instructions have no headers",
 	} {
@@ -415,6 +415,38 @@ func TestMongoInstructionsAreChecked(t *testing.T) {
 		}
 		if (want == "" && len(diags) > 0) || !strings.Contains(all.String(), want) {
 			t.Errorf("%s\n  got: %s  want: %s", line, all.String(), want)
+		}
+	}
+}
+
+func TestS3InstructionsAreChecked(t *testing.T) {
+	lw, err := load.Workspace(filepath.Join("..", "..", "examples", "reviews", "envyard-workspace.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const get = "When [HTTP] GET /products/a/rating inputs [reviews]\n  "
+	for src, want := range map[string]string{
+		get + `Then [reviews] [S3] outputs to (review-files/a/*.csv)`:                                    "",
+		get + "Then [reviews] [S3] outputs to (review-files/a/b)\n headers {\"x\": \"*\"}\n with \"$c\"": "",
+		get + `Then not [reviews] [S3] outputs to (review-files/a b/*)`:                                  "",
+		`When [S3] inputs to (review-files/a) with "text"`:                                               "",
+		`When [S3] inputs to (review-files/a) headers { "X-Amz-Meta-A": "1" } with [1]`:                  "",
+		`When [S3] inputs to (review-files/a) headers { "Trace": "1" } with [1]`:                         "header 'Trace' is not one an object keeps",
+		`When [S3] inputs to (other-files/a) with [1]`:                                                   "no service declares bucket 'other-files'",
+		`When [S3] inputs to (review-files/*) with [1]`:                                                  "cannot have *",
+		`When [S3] inputs to (review-files/a)`:                                                           "needs 'with' and its content",
+		`When [S3] inputs to (review-files) with [1]`:                                                    "cannot understand",
+		get + `Then [reviews] [S3] outputs to (other-files/a)`:                                           "[reviews] does not declare bucket 'other-files'",
+		get + `Then [S3] outputs to (review-files/a)`:                                                    "needs the service",
+	} {
+		f, diags := flowyard.Parse("t.flowyard", "@flow('x')\n\nScenario: s\n  "+src+"\n")
+		diags = append(diags, flowyard.Check(lw, f)...)
+		var all strings.Builder
+		for _, d := range diags {
+			all.WriteString(d.String() + "\n")
+		}
+		if (want == "" && len(diags) > 0) || !strings.Contains(all.String(), want) {
+			t.Errorf("%s\n  got: %s  want: %s", src, all.String(), want)
 		}
 	}
 }

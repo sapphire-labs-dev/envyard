@@ -146,6 +146,16 @@ func (a *Agent) handleReset(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.S3 {
+		cl, err := a.s3()
+		if err == nil {
+			err = emptyBuckets(ctx, cl)
+		}
+		if err != nil {
+			fail(w, http.StatusBadGateway, fmt.Errorf("reset s3: %w", err))
+			return
+		}
+	}
 	if req.Redis != "" {
 		if err := flushRedis(ctx, req.Redis); err != nil {
 			fail(w, http.StatusBadGateway, fmt.Errorf("reset redis: %w", err))

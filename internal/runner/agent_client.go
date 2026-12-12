@@ -231,6 +231,28 @@ func (c *AgentClient) Mongo(req runtime.MongoRequest) (runtime.MongoResult, erro
 	return r, err
 }
 
+// CreateBuckets creates S3 buckets that do not exist yet.
+func (c *AgentClient) CreateBuckets(buckets []string) error {
+	return c.do(http.MethodPost, "/s3/buckets", runtime.BucketsRequest{Buckets: buckets}, nil)
+}
+
+// MarkBuckets makes Objects return only what is written from now on.
+func (c *AgentClient) MarkBuckets(buckets []string) error {
+	return c.do(http.MethodPost, "/s3/mark", runtime.BucketsRequest{Buckets: buckets}, nil)
+}
+
+// PutObject writes an S3 object.
+func (c *AgentClient) PutObject(o runtime.PutObject) error {
+	return c.do(http.MethodPost, "/s3/put", o, nil)
+}
+
+// Objects returns the objects written since the mark; key may have * for any text.
+func (c *AgentClient) Objects(bucket, key string) ([]runtime.Object, error) {
+	var r runtime.ObjectsResult
+	err := c.do(http.MethodPost, "/s3/objects", runtime.ObjectsRequest{Bucket: bucket, Key: key}, &r)
+	return r.Objects, err
+}
+
 // Reset cleans databases, Redis and Kafka consumer lag.
 func (c *AgentClient) Reset(req runtime.ResetRequest) error {
 	return c.do(http.MethodPost, "/reset", req, nil)

@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -137,6 +138,8 @@ type Result struct {
 // OK reports whether there are no errors.
 func (r Result) OK() bool { return len(r.Errors) == 0 }
 
+var bucketName = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
+
 // Validate runs static checks over the manifests.
 func Validate(lw *model.LoadedWorkspace) Result {
 	var r Result
@@ -201,6 +204,15 @@ func Validate(lw *model.LoadedWorkspace) Result {
 			if !ok {
 				errf("%srequires.infra.%s: unknown capability (supported: %s)", p, cap, strings.Join(infra.Names(), ", "))
 				continue
+			}
+			buckets := m.Requires.Infra[cap].Buckets
+			if len(buckets) > 0 && cap != "s3" {
+				errf("%srequires.infra.%s: buckets are only for s3", p, cap)
+			}
+			for _, b := range buckets {
+				if !bucketName.MatchString(b) {
+					errf("%srequires.infra.s3: invalid bucket name '%s' (3 to 63 lowercase letters, digits, dots and hyphens)", p, b)
+				}
 			}
 			checkTemplates(&r, p+"requires.infra."+cap, m.Requires.Infra[cap].Env, c.OutputNames())
 		}

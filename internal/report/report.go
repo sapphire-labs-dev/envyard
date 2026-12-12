@@ -187,7 +187,7 @@ func diagram(caseID string, evs []runner.Event, modes map[string]string) templat
 		}
 	}
 	for _, e := range evs {
-		if e.Kind == "kafka" {
+		if e.Kind != "http" {
 			add(e.To)
 		}
 	}
@@ -241,6 +241,9 @@ func diagram(caseID string, evs []runner.Event, modes map[string]string) templat
 				label += " (mock)"
 			}
 		}
+		if e.Kind == "s3" {
+			label = fmt.Sprintf("%d. object %s", i+1, e.Path)
+		}
 		// the status goes after the label, colored when it is an error
 		status := ""
 		if e.Kind == "http" {
@@ -261,7 +264,7 @@ func diagram(caseID string, evs []runner.Event, modes map[string]string) templat
 			fmt.Fprintf(&b, `<text x="%d" y="%d" class="label" text-anchor="start">%s%s</text>`, x1+selfW+6, y, esc(clip(label, maxText)), status)
 		} else {
 			dash := ""
-			if e.Kind == "kafka" {
+			if e.Kind != "http" {
 				dash = ` stroke-dasharray="6 4"`
 			}
 			fmt.Fprintf(&b, `<line x1="%d" y1="%d" x2="%d" y2="%d" class="arrow %s"%s marker-end="url(#%s-%s)"/>`, x1, y, x2, y, v, dash, caseID, v)
