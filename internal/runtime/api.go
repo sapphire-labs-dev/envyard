@@ -110,6 +110,12 @@ type MarkRequest struct {
 	Topics []string `json:"topics"`
 }
 
+// SchemaRequest adds the schema of a topic's messages to the Schema Registry.
+type SchemaRequest struct {
+	Topic  string `json:"topic"`
+	Schema Schema `json:"schema"`
+}
+
 // TopicsRequest creates topics (topic -> partitions). Existing ones get the partitions they lack.
 type TopicsRequest struct {
 	Topics map[string]int `json:"topics"`

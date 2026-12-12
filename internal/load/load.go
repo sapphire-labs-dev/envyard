@@ -13,6 +13,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/sapphire-labs-dev/envyard/internal/fetch"
 	"github.com/sapphire-labs-dev/envyard/internal/gitcache"
 	"github.com/sapphire-labs-dev/envyard/internal/infra"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
@@ -57,6 +58,10 @@ func WorkspaceWith(file string, opt Options) (*model.LoadedWorkspace, error) {
 			return nil, model.Errorf("'%s' is not in the workspace catalog (known: %s)", k, strings.Join(model.SortedKeys(ws.Services), ", "))
 		}
 	}
+	var get func(id string) (string, error)
+	if ws.Contracts.Fetch != "" {
+		get = func(id string) (string, error) { return fetch.Get(lw.Root(), ws.Contracts.Fetch, id) }
+	}
 	for _, name := range model.SortedKeys(ws.Services) {
 		ref := ws.Services[name]
 		dir, source, fromPath, err := serviceDir(lw, name, ref, opt)
@@ -75,7 +80,7 @@ func WorkspaceWith(file string, opt Options) (*model.LoadedWorkspace, error) {
 		if m.Name != "" && m.Name != name {
 			return nil, model.Errorf("%s: name '%s' does not match catalog key '%s'", f, m.Name, name)
 		}
-		lw.Services[name] = &model.LoadedService{Name: name, Dir: dir, Manifest: &m, Source: source, FromPath: fromPath}
+		lw.Services[name] = &model.LoadedService{Name: name, Dir: dir, Manifest: &m, Source: source, FromPath: fromPath, Fetch: get}
 	}
 	return lw, nil
 }
@@ -156,6 +161,9 @@ func Validate(lw *model.LoadedWorkspace) Result {
 
 	if t := lw.Workspace.Defaults.ImageTag; !imageTag.MatchString(t) {
 		errf("defaults.imageTag: '%s' is not a valid image tag", t)
+	}
+	if f := lw.Workspace.Contracts.Fetch; f != "" && (!strings.Contains(f, fetch.ID) || !strings.Contains(f, fetch.File)) {
+		errf("contracts.fetch must use %s (which contract) and %s (where to write it)", fetch.ID, fetch.File)
 	}
 	for _, name := range lw.Names() {
 		s := lw.Services[name]
@@ -247,8 +255,22 @@ func Validate(lw *model.LoadedWorkspace) Result {
 			checkTemplates(&r, p+"requires.services."+dep, m.Requires.Services[dep].Env, infra.ServiceOutputNames)
 		}
 
-		if f := m.OpenAPIPath(); f != "" && !isFile(s.Resolve(f)) {
-			errf("%sprovides.http.openapi file not found: %s", p, f)
+		// checkContract does not fetch anything: that happens when a scenario or a mock needs the contract
+		checkContract := func(field, ref string) {
+			id, fetched := strings.CutPrefix(ref, model.ContractPrefix)
+			switch {
+			case !fetched && !isFile(s.Resolve(ref)):
+				errf("%s%s file not found: %s", p, field, ref)
+			case fetched && s.Fetch == nil:
+				errf("%s%s is %s, but the workspace has no contracts.fetch", p, field, ref)
+			case fetched:
+				if err := fetch.CheckID(id); err != nil {
+					errf("%s%s: %v", p, field, err)
+				}
+			}
+		}
+		if f := m.OpenAPIPath(); f != "" {
+			checkContract("provides.http.openapi", f)
 		}
 		for _, e := range m.Provides.Events {
 			if e.Topic == "" {
@@ -260,9 +282,7 @@ func Validate(lw *model.LoadedWorkspace) Result {
 					continue
 				}
 				contracts++
-				if !isFile(s.Resolve(c.file)) {
-					errf("%sprovides.events[%s].%s file not found: %s", p, e.Topic, c.field, c.file)
-				}
+				checkContract(fmt.Sprintf("provides.events[%s].%s", e.Topic, c.field), c.file)
 			}
 			if contracts > 1 {
 				errf("%sprovides.events[%s]: only one of asyncapi, avro and proto", p, e.Topic)

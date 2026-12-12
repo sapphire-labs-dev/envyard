@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/hamba/avro/v2"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -154,6 +155,36 @@ func (a *Agent) register(ctx context.Context, topic string, schema *Schema) (uin
 	}
 	a.schemas.registered[key] = registered{res.ID, c}
 	return res.ID, c, nil
+}
+
+// handleSchema registers a schema before the services run.
+func (a *Agent) handleSchema(w http.ResponseWriter, r *http.Request) {
+	var req SchemaRequest
+	if err := decode(r, &req); err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	// the registry just started, like Kafka in handleTopics
+	for a.Registry != "" {
+		var subjects []string
+		err := a.registry(ctx, http.MethodGet, "/subjects", nil, &subjects)
+		if err == nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			fail(w, http.StatusBadGateway, err)
+			return
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	if _, _, err := a.register(ctx, req.Topic, &req.Schema); err != nil {
+		fail(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct{}{})
 }
 
 type registrySchema struct {

@@ -49,6 +49,36 @@ services:                 # name -> where its envyard.yaml lives
 
 Flows are not listed in the workspace: they come from the `@flow('name')` of the `.flowyard` files.
 
+### Contracts outside the services
+
+A contract is a file in the service's repository or, if the company keeps contracts somewhere else, `contract:<id>`, in
+any of `openapi`, `asyncapi`, `avro` and `proto`. The workspace says once how to get one:
+
+```yaml
+# envyard-workspace.yaml
+contracts:
+  fetch: curl -sS -f -o {{file}} "https://schemas.acme.com/subjects/{{id}}/versions/latest/schema"
+```
+```yaml
+# envyard.yaml of payments
+provides:
+  http: { openapi: contract:payments-api }
+  events:
+    - topic: payment-approved
+      avro: contract:payment-approved-value
+```
+
+Envyard knows contract formats, not the products that store them: `fetch` is any command that writes the contract `{{id}}`
+to `{{file}}` (curl, `gh`, a script...). It runs with the shell of your system, in the folder of the workspace.
+
+- It runs once per contract, only for those that the scenarios, the mocks or the topics of the flow need.
+- Without network, the last copy is used, with a warning. Make the command fail when there is no contract (`curl -f`).
+- Passwords go in environment variables or in a script, not in the workspace.
+- The id may have letters, digits and `. _ / : @ = + -`; a version can be part of it.
+- The contract must be a single file, without references to others.
+
+Workspaces without `contracts:` and contracts inside the services work as always, and both can be mixed.
+
 ### Published images and the local registry
 
 A real service that is not built with `--local` runs its published image,
@@ -175,8 +205,10 @@ requires:
         SPRING_KAFKA_PROPERTIES_SCHEMA_REGISTRY_URL: "{{schemaRegistryUrl}}"
 ```
 
-Scenarios stay in JSON. `check` validates them against the schema, and Envyard encodes what it publishes (the
-schema is registered as `<topic>-value`) and decodes what it reads with the schema each message says it has. In Avro:
+Before the services start, Envyard registers the schemas of the topics of the flow as `<topic>-value`, for services that
+expect to find them there (`auto.register.schemas: false`; Java ones usually need `use.latest.version: true` too).
+
+Scenarios stay in JSON. `check` validates them against the schema, and Envyard encodes what it publishes and decodes what it reads with the schema each message says it has. In Avro:
 
 - decimals are numbers (`39.80`), `timestamp-*` is RFC 3339 (`"2026-12-12T10:00:00Z"`), `date` is `"2026-12-12"`;
 - unions have no wrapper: `"note": "x"`, not `"note": { "string": "x" }`;

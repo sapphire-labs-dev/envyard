@@ -1,0 +1,122 @@
+// Package fetch gets the contracts that are not in the service repositories, with a command of the workspace. It knows
+// nothing about where they are: a schema registry, a git server, a bucket...
+package fetch
+
+import (
+	"context"
+	"crypto/sha256"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/sapphire-labs-dev/envyard/internal/execx"
+	"github.com/sapphire-labs-dev/envyard/internal/model"
+)
+
+// Placeholders of the command.
+const (
+	ID   = "{{id}}"
+	File = "{{file}}"
+)
+
+const timeout = time.Minute
+
+var (
+	mu   sync.Mutex
+	done = map[string]result{} // by file: each contract is fetched once per run
+
+	// Warnings receives non-fatal problems (offline: using the last copy).
+	Warnings io.Writer = os.Stderr
+
+	// validID keeps ids, which come from the repositories of other teams, from adding anything to the command.
+	validID = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._/:@=+-]*$`)
+)
+
+type result struct {
+	path string
+	err  error
+}
+
+// NewRun makes the next Get of each contract fetch it again (see gitcache.NewRun).
+func NewRun() {
+	mu.Lock()
+	defer mu.Unlock()
+	done = map[string]result{}
+}
+
+// CheckID tells whether an id can go in the command.
+func CheckID(id string) error {
+	if !validID.MatchString(id) || strings.Contains(id, "..") {
+		return model.Errorf("invalid contract id '%s' (letters, digits and . _ / : @ = + -)", id)
+	}
+	return nil
+}
+
+// Get runs the command for a contract, in the folder of the workspace, and returns the file with it. If the command
+// fails, it returns the copy of an earlier run, if there is one.
+func Get(root, command, id string) (string, error) {
+	if err := CheckID(id); err != nil {
+		return "", err
+	}
+	// the name depends on the command, so that another source does not reuse these copies
+	sum := sha256.Sum256([]byte(command + "\n" + id))
+	name := fmt.Sprintf("%.60s-%x", strings.NewReplacer("/", "_", ":", "_").Replace(id), sum[:6])
+	path := filepath.Join(root, ".envyard", "contracts", name)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if r, ok := done[path]; ok {
+		return r.path, r.err
+	}
+	r := result{path: path}
+	if err := run(root, command, id, name); err != nil {
+		if _, missing := os.Stat(path); missing != nil {
+			r = result{err: err}
+		} else {
+			fmt.Fprintf(Warnings, "warning: %v; using the last copy\n", err)
+		}
+	}
+	done[path] = r
+	return r.path, r.err
+}
+
+func run(root, command, id, name string) error {
+	dir := filepath.Join(root, ".envyard", "contracts")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, name+".new")
+	defer os.Remove(tmp)
+	_ = os.Remove(tmp) // of a run that was interrupted
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	// relative, so that a workspace in a folder with spaces needs no quotes
+	line := strings.NewReplacer(ID, id, File, ".envyard/contracts/"+name+".new").Replace(command)
+	cmd := execx.Shell(ctx, root, line)
+	cmd.WaitDelay = 2 * time.Second
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		err = fmt.Errorf("no answer after %s", timeout)
+	}
+	if err != nil {
+		return model.Errorf("cannot fetch contract:%s: %v %s", id, err, short(string(out)))
+	}
+	if st, err := os.Stat(tmp); err != nil || st.Size() == 0 {
+		return model.Errorf("cannot fetch contract:%s: the command worked but wrote nothing to %s", id, File)
+	}
+	return os.Rename(tmp, filepath.Join(dir, name))
+}
+
+func short(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > 300 {
+		s = s[:300] + "..."
+	}
+	return s
+}

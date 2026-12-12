@@ -252,6 +252,16 @@ func (c *checker) httpResponds(st Step, sc *Scenario) {
 	}
 }
 
+// loadContract loads a contract of a service, fetching it first if it is not in its repository.
+func loadContract[T any](s *model.LoadedService, ref string, load func(path string) (T, error)) (T, error) {
+	path, err := s.Contract(ref)
+	if err != nil {
+		var none T
+		return none, err
+	}
+	return load(path)
+}
+
 // operation finds the OpenAPI operation; line < 0 suppresses diagnostics.
 func (c *checker) operation(line int, s *model.LoadedService, method, path string) *contract.Operation {
 	spec := s.Manifest.OpenAPIPath()
@@ -261,7 +271,7 @@ func (c *checker) operation(line int, s *model.LoadedService, method, path strin
 		}
 		return nil
 	}
-	doc, err := contract.LoadOpenAPI(s.Resolve(spec))
+	doc, err := loadContract(s, spec, contract.LoadOpenAPI)
 	if err != nil {
 		if line >= 0 {
 			c.err(line, "%v", err)
@@ -321,10 +331,12 @@ func (c *checker) message(line int, topic string, body any, m contract.Mode) {
 func (c *checker) validateMessage(line int, topic string, body any, s *model.LoadedService, ev model.Event, m contract.Mode) {
 	if ev.Avro != "" || ev.Proto != "" {
 		kind := "Avro"
-		load := func() (*openapi3.Schema, error) { return contract.LoadAvro(s.Resolve(ev.Avro)) }
+		load := func() (*openapi3.Schema, error) { return loadContract(s, ev.Avro, contract.LoadAvro) }
 		if ev.Proto != "" {
 			kind = "Protobuf"
-			load = func() (*openapi3.Schema, error) { return contract.LoadProto(s.Resolve(ev.Proto), ev.Message) }
+			load = func() (*openapi3.Schema, error) {
+				return loadContract(s, ev.Proto, func(path string) (*openapi3.Schema, error) { return contract.LoadProto(path, ev.Message) })
+			}
 		}
 		schema, err := load()
 		if err != nil {
@@ -340,7 +352,7 @@ func (c *checker) validateMessage(line int, topic string, body any, s *model.Loa
 		c.warn(line, "[%s] declares (%s) without asyncapi, avro or proto; the message cannot be validated", s.Name, topic)
 		return
 	}
-	doc, err := contract.LoadAsyncAPI(s.Resolve(ev.AsyncAPI))
+	doc, err := loadContract(s, ev.AsyncAPI, contract.LoadAsyncAPI)
 	if err != nil {
 		c.err(line, "%v", err)
 		return

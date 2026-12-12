@@ -61,6 +61,7 @@ func (a *Agent) Handler() http.Handler {
 	mux.HandleFunc("POST /kafka/produce", a.handleProduce)
 	mux.HandleFunc("POST /kafka/mark", a.handleMark)
 	mux.HandleFunc("POST /kafka/topics", a.handleTopics)
+	mux.HandleFunc("POST /kafka/schema", a.handleSchema)
 	mux.HandleFunc("POST /kafka/mocks", a.handleKafkaMocks)
 	mux.HandleFunc("POST /kafka/consumers", a.handleConsumers)
 	mux.HandleFunc("GET /kafka/messages", a.handleMessages)

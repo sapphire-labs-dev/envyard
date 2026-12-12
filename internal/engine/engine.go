@@ -236,9 +236,10 @@ func (e *Engine) apply(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan
 	if err := e.logins(cl, p, work); err != nil {
 		return "", nil, err
 	}
-	if len(p.Topics) > 0 || len(p.Infra["s3"]) > 0 {
+	_, kafka := p.Infra["kafka"]
+	if _, s3 := p.Infra["s3"]; kafka || s3 {
 		// before the services: one that gets there first would create its topics with the broker's defaults, and
-		// would not find its buckets
+		// would not find its buckets or schemas
 		base := render.Base(objs)
 		if err := applyTo(cl, filepath.Join(work, "base.yaml"), base); err != nil {
 			return "", nil, err
@@ -246,7 +247,7 @@ func (e *Engine) apply(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan
 		if err := e.rollouts(cl, base, timeout); err != nil {
 			return "", nil, err
 		}
-		if err := e.prepare(cl, p); err != nil {
+		if err := e.prepare(lw, cl, p); err != nil {
 			return "", nil, err
 		}
 	}
@@ -265,8 +266,38 @@ func applyTo(cl execx.Cluster, file string, objs []k8s.Object) error {
 	return cl.Apply(file)
 }
 
-// prepare creates the topics and buckets.
-func (e *Engine) prepare(cl execx.Cluster, p *plan.Plan) error {
+// schemas registers the contracts of the topics that the flow reads or writes: where the CI does that, services expect
+// to find them. One that the registry refuses is only a warning: the flow may not use it.
+func (e *Engine) schemas(lw *model.LoadedWorkspace, agent *runner.AgentClient, p *plan.Plan) {
+	topics := model.SortedKeys(p.Topics)
+	for _, s := range p.Services {
+		if s.Mode != plan.Local && s.Mode != plan.Image {
+			continue
+		}
+		for _, ev := range lw.MustService(s.Name).Manifest.Provides.Events {
+			if !slices.Contains(topics, ev.Topic) {
+				topics = append(topics, ev.Topic)
+			}
+		}
+	}
+	for _, t := range topics {
+		schema, err := runner.SchemaOf(lw, t)
+		if err == nil && schema == nil {
+			continue // its messages are JSON
+		}
+		if err == nil {
+			err = agent.RegisterSchema(t, *schema)
+		}
+		if err != nil {
+			fmt.Fprintf(e.out(), "  warning: the schema of %s was not registered: %v\n", t, err)
+			continue
+		}
+		fmt.Fprintf(e.out(), "  schema %s-value\n", t)
+	}
+}
+
+// prepare creates the topics and buckets, and registers the schemas.
+func (e *Engine) prepare(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan) error {
 	base, stop, err := runner.PortForward(cl.Context())
 	if err != nil {
 		return err
@@ -281,6 +312,10 @@ func (e *Engine) prepare(cl execx.Cluster, p *plan.Plan) error {
 			fmt.Fprintf(e.out(), "  bucket %s\n", b)
 		}
 	}
+	if _, ok := p.Infra["kafka"]; !ok {
+		return nil
+	}
+	e.schemas(lw, agent, p)
 	if len(p.Topics) == 0 {
 		return nil
 	}

@@ -235,9 +235,11 @@ func (r *Runner) hooks(name string, steps []flowyard.Step, timeout time.Duration
 	return nil
 }
 
-// schema is what messages of a topic are encoded with, or nil when they are JSON.
-func (r *Runner) schema(topic string) (*runtime.Schema, error) {
-	s, ev, _ := r.LW.Publisher(topic)
+func (r *Runner) schema(topic string) (*runtime.Schema, error) { return SchemaOf(r.LW, topic) }
+
+// SchemaOf is what messages of a topic are encoded with, or nil when they are JSON.
+func SchemaOf(lw *model.LoadedWorkspace, topic string) (*runtime.Schema, error) {
+	s, ev, _ := lw.Publisher(topic)
 	out := &runtime.Schema{Type: runtime.Avro, Message: ev.Message}
 	file := ev.Avro
 	if ev.Proto != "" {
@@ -246,7 +248,11 @@ func (r *Runner) schema(topic string) (*runtime.Schema, error) {
 	if file == "" {
 		return nil, nil
 	}
-	b, err := os.ReadFile(s.Resolve(file))
+	path, err := s.Contract(file)
+	if err != nil {
+		return nil, err
+	}
+	b, err := os.ReadFile(path)
 	out.Text = string(b)
 	return out, err
 }

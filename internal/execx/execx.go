@@ -3,6 +3,7 @@ package execx
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -57,10 +58,13 @@ func Capture(name string, args ...string) (string, bool) {
 
 // RunLine runs a free-form shell command line (image.build.type=command).
 func RunLine(dir, line string) error {
-	if Windows {
-		return Run(dir, "cmd", "/c", line)
+	fmt.Fprintf(Out, "  $ %s\n", line)
+	cmd := Shell(context.Background(), dir, line)
+	cmd.Stdout, cmd.Stderr = Out, Out
+	if err := cmd.Run(); err != nil {
+		return model.Errorf("command failed (%v): %s", err, line)
 	}
-	return Run(dir, "sh", "-c", line)
+	return nil
 }
 
 // Cluster is one kind cluster plus its kubectl context.

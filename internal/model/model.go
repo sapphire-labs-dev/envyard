@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 )
 
 // Error is a user-facing error: printed without a stack trace.
@@ -26,6 +27,7 @@ type Workspace struct {
 	Cluster    Cluster               `yaml:"cluster"`
 	Defaults   Defaults              `yaml:"defaults"`
 	Registry   Registry              `yaml:"registry"`
+	Contracts  Contracts             `yaml:"contracts"`
 	Services   map[string]ServiceRef `yaml:"services"`
 	// LegacyFlows is the v0.1 'flows:' list; only read to tell users to migrate.
 	LegacyFlows any `yaml:"flows"`
@@ -43,6 +45,16 @@ type Registry struct {
 	// hosts of the catalog (e.g. ghcr.io). It simulates the company registry without credentials.
 	Local bool `yaml:"local"`
 }
+
+// Contracts says where the contracts that are not in the service repositories come from.
+type Contracts struct {
+	// Fetch is a command line that writes the contract {{id}} to {{file}}. It runs in the folder of the workspace, once
+	// for each "contract:<id>" that is needed.
+	Fetch string `yaml:"fetch"`
+}
+
+// ContractPrefix marks, in the fields of a contract, an id for Contracts.Fetch instead of a file of the service.
+const ContractPrefix = "contract:"
 
 // Defaults apply to every service unless a command overrides them.
 type Defaults struct {
@@ -232,10 +244,24 @@ type LoadedService struct {
 	Manifest *Service
 	Source   string // where it came from: "services/orders", "git <url>@<ref> (<sha>)", "local ../orders"
 	FromPath bool   // Source is a plain workspace path (nothing to report)
+	// Fetch gets a contract that is not in the service, by its id, and returns the file.
+	Fetch func(id string) (string, error)
 }
 
 // Resolve returns an absolute path for a file referenced by the manifest.
 func (s *LoadedService) Resolve(rel string) string { return filepath.Join(s.Dir, rel) }
+
+// Contract returns the file of a contract named by the manifest: one of the service, or a fetched one.
+func (s *LoadedService) Contract(ref string) (string, error) {
+	id, fetched := strings.CutPrefix(ref, ContractPrefix)
+	if !fetched {
+		return s.Resolve(ref), nil
+	}
+	if s.Fetch == nil {
+		return "", Errorf("%s uses %s, but the workspace has no contracts.fetch", s.Name, ref)
+	}
+	return s.Fetch(id)
+}
 
 // LoadedWorkspace is a workspace plus every service manifest it references.
 type LoadedWorkspace struct {

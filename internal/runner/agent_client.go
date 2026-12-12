@@ -101,6 +101,11 @@ func (c *AgentClient) CreateTopics(topics map[string]int) ([]string, error) {
 	return r.Warnings, err
 }
 
+// RegisterSchema adds the schema of a topic's messages to the Schema Registry.
+func (c *AgentClient) RegisterSchema(topic string, s runtime.Schema) error {
+	return c.do(http.MethodPost, "/kafka/schema", runtime.SchemaRequest{Topic: topic, Schema: s}, nil)
+}
+
 // PendingConsumers returns which consumers are not reading their topic yet, with the reason.
 func (c *AgentClient) PendingConsumers(consumers []runtime.Consumer) ([]string, error) {
 	var r runtime.ConsumersResult

@@ -18,6 +18,7 @@ import (
 
 	"github.com/sapphire-labs-dev/envyard/internal/engine"
 	"github.com/sapphire-labs-dev/envyard/internal/execx"
+	"github.com/sapphire-labs-dev/envyard/internal/fetch"
 	"github.com/sapphire-labs-dev/envyard/internal/gitcache"
 	"github.com/sapphire-labs-dev/envyard/internal/load"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
@@ -291,9 +292,10 @@ func (s *Server) execute(run *Run) {
 		s.mu.Unlock()
 	}()
 	prevOut, prevWarn := execx.Out, gitcache.Warnings
-	execx.Out, gitcache.Warnings = run, run
-	defer func() { execx.Out, gitcache.Warnings = prevOut, prevWarn }()
+	execx.Out, gitcache.Warnings, fetch.Warnings = run, run, run
+	defer func() { execx.Out, gitcache.Warnings, fetch.Warnings = prevOut, prevWarn, prevWarn }()
 	gitcache.NewRun()
+	fetch.NewRun()
 
 	err := s.operate(run)
 	if err != nil {

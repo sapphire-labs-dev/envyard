@@ -347,12 +347,18 @@ func wiremock(s *model.LoadedService, nodePort int) ([]k8s.Object, error) {
 
 func prism(s *model.LoadedService, nodePort int) ([]k8s.Object, error) {
 	mockName := s.Name + "-mock"
-	spec := s.Resolve(s.Manifest.OpenAPIPath())
+	spec, err := s.Contract(s.Manifest.OpenAPIPath())
+	if err != nil {
+		return nil, err
+	}
 	data, err := os.ReadFile(spec)
 	if err != nil {
 		return nil, model.Errorf("cannot read %s: %v", spec, err)
 	}
 	fileName := filepath.Base(spec)
+	if filepath.Ext(s.Manifest.OpenAPIPath()) == "" || strings.HasPrefix(s.Manifest.OpenAPIPath(), model.ContractPrefix) {
+		fileName = "openapi.yaml" // Prism goes by the extension; JSON is YAML too
+	}
 	c := k8s.Object{
 		"name":            "prism",
 		"image":           PrismImage,
