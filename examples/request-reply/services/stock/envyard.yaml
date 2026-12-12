@@ -19,6 +19,9 @@ provides:
     - topic: stock-reserved
       asyncapi: api/asyncapi.yaml
 
+consumes:
+  - topic: order-requested
+
 requires:
   infra:
     kafka:

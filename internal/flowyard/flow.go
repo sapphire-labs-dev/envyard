@@ -50,6 +50,30 @@ func (fl *Flow) Topics() []string {
 	return out
 }
 
+// Sent is the union of the Kafka topics Envyard itself publishes to (in When lines and hooks).
+func (fl *Flow) Sent() []string {
+	var out []string
+	visit := func(st Step) {
+		if st.Kind == KafkaInput && !slices.Contains(out, st.Topic) {
+			out = append(out, st.Topic)
+		}
+	}
+	for _, f := range fl.Files {
+		for _, st := range f.BeforeFlow {
+			visit(st)
+		}
+		for _, st := range f.BeforeScenario {
+			visit(st)
+		}
+		for _, s := range f.Scenarios {
+			if s.When != nil {
+				visit(*s.When)
+			}
+		}
+	}
+	return out
+}
+
 // Entrypoint is the target of the first HTTP trigger: it gets exposed on the host for manual use.
 func (fl *Flow) Entrypoint() string {
 	for _, f := range fl.Files {

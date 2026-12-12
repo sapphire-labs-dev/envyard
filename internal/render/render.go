@@ -76,6 +76,21 @@ func Render(lw *model.LoadedWorkspace, p *plan.Plan, opt Options) ([]k8s.Object,
 	return out, nil
 }
 
+// Base returns what has to run before the services: the namespace, the agent and the infrastructure.
+func Base(objs []k8s.Object) []k8s.Object {
+	var out []k8s.Object
+	for _, o := range objs {
+		meta, _ := o["metadata"].(k8s.Object)
+		labels, _ := meta["labels"].(k8s.Object)
+		switch labels[k8s.LabelRole] {
+		case "service", "mock", "proxy":
+		default:
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
 // KindConfig maps the entrypoint node port to hostPort on the machine.
 // With registry, containerd reads per-host mirror settings from /etc/containerd/certs.d (filled by `up`).
 func KindConfig(hostPort int, registry bool) string {

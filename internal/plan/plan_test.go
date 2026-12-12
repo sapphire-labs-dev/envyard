@@ -195,3 +195,37 @@ func TestPerServiceTag(t *testing.T) {
 		t.Error("unknown service in --tag must fail")
 	}
 }
+
+func TestConsumersAndWhoFeedsThem(t *testing.T) {
+	lw, err := load.Workspace(filepath.Join("..", "..", "examples", "request-reply", "envyard-workspace.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := plan.Options{Local: []string{"all"}}
+	make := func(src plan.Source) *plan.Plan {
+		t.Helper()
+		p, err := plan.Make(lw, src, local)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	// only orders-api: it would wait forever for a reply that nobody sends
+	p := make(plan.Source{Flow: "order", Participants: []string{"orders-api"}})
+	if len(p.Warnings) != 1 || !strings.Contains(p.Warnings[0], "orders-api consumes (order-result)") ||
+		!strings.Contains(p.Warnings[0], "--with billing") {
+		t.Errorf("warnings = %v", p.Warnings)
+	}
+	if !reflect.DeepEqual(p.Topics, map[string]int{"order-result": 3}) ||
+		!reflect.DeepEqual(p.Consumers, []plan.Consumer{{Service: "orders-api", Topic: "order-result"}}) {
+		t.Errorf("topics = %v, consumers = %v", p.Topics, p.Consumers)
+	}
+
+	if p := make(plan.Source{Flow: "order", Participants: []string{"orders-api", "stock", "billing"}}); len(p.Warnings) != 0 {
+		t.Errorf("the whole chain runs, but: %v", p.Warnings)
+	}
+	if p := make(plan.Source{Flow: "order", Participants: []string{"stock"}, Sent: []string{"order-requested"}}); len(p.Warnings) != 0 {
+		t.Errorf("Envyard publishes the topic itself, but: %v", p.Warnings)
+	}
+}

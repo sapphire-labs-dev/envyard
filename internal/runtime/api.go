@@ -72,6 +72,32 @@ type MarkRequest struct {
 	Topics []string `json:"topics"`
 }
 
+// TopicsRequest creates topics (topic -> partitions). Existing ones get the partitions they lack.
+type TopicsRequest struct {
+	Topics map[string]int `json:"topics"`
+}
+
+// TopicsResult tells what could not be as requested.
+type TopicsResult struct {
+	Warnings []string `json:"warnings,omitempty"`
+}
+
+// Consumer is a topic a service reads.
+type Consumer struct {
+	Service string `json:"service"`
+	Topic   string `json:"topic"`
+}
+
+// ConsumersRequest asks which of these are not reading yet.
+type ConsumersRequest struct {
+	Consumers []Consumer `json:"consumers"`
+}
+
+// ConsumersResult lists the consumers that are not ready, with the reason.
+type ConsumersResult struct {
+	Pending []string `json:"pending,omitempty"`
+}
+
 // Message is a Kafka record read by the agent.
 type Message struct {
 	Topic     string    `json:"topic"`

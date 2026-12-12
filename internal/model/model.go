@@ -84,6 +84,7 @@ type Service struct {
 	Resources  Resources         `yaml:"resources"`
 	Env        map[string]string `yaml:"env"`
 	Provides   Provides          `yaml:"provides"`
+	Consumes   []Consumption     `yaml:"consumes"`
 	Requires   Requires          `yaml:"requires"`
 	Mock       Mock              `yaml:"mock"`
 }
@@ -123,6 +124,13 @@ type HTTP struct {
 type Event struct {
 	Topic    string `yaml:"topic"`
 	AsyncAPI string `yaml:"asyncapi"`
+}
+
+// Consumption is a topic this service reads. Envyard creates it before the services start and waits until the
+// service is reading it before running scenarios.
+type Consumption struct {
+	Topic      string `yaml:"topic"`
+	Partitions int    `yaml:"partitions"` // default 1
 }
 
 // Requires lists what a service needs: infrastructure and other services.

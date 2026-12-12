@@ -352,3 +352,16 @@ func mustLoad(t *testing.T) *model.LoadedWorkspace {
 	}
 	return lw
 }
+
+func TestWaitConsumers(t *testing.T) {
+	polls := 0
+	answers := [][]string{{"a"}, nil, {"a"}, nil, nil} // ready once is not enough: it may be rebalancing
+	left, err := WaitConsumers(func() ([]string, error) { polls++; return answers[polls-1], nil }, time.Minute, time.Millisecond)
+	if err != nil || left != nil || polls != 5 {
+		t.Errorf("left=%v err=%v polls=%d", left, err, polls)
+	}
+	left, err = WaitConsumers(func() ([]string, error) { return []string{"a"}, nil }, 5*time.Millisecond, time.Millisecond)
+	if err != nil || len(left) != 1 {
+		t.Errorf("left=%v err=%v", left, err)
+	}
+}

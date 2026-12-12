@@ -23,6 +23,10 @@ provides:
     - topic: order-requested
       asyncapi: api/asyncapi.yaml
 
+consumes:
+  - topic: order-result
+    partitions: 3
+
 requires:
   infra:
     kafka:

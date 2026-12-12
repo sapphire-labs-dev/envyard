@@ -52,7 +52,14 @@ type Plan struct {
 	Services   []Service           // real first (scenario order), then mocks
 	Skipped    []string            // in catalog but not needed
 	Infra      map[string][]string // capability -> logical databases
+	Topics     map[string]int      // Kafka topics to create before the services start -> partitions
+	Consumers  []Consumer          // what real services read
 	Warnings   []string
+}
+
+// Consumer is a topic a real service reads.
+type Consumer struct {
+	Service, Topic string
 }
 
 // Local returns the services built from their local folder.
@@ -72,6 +79,7 @@ type Source struct {
 	Origin       string   // human description (files)
 	Participants []string // services that must run for real
 	Topics       []string // Kafka topics used by the scenarios
+	Sent         []string // those of Topics that Envyard itself publishes to
 	Entrypoint   string   // exposed on the host; may be ""
 	Observed     []string // services whose behavior is checked (mocking them breaks checks)
 }
@@ -213,12 +221,60 @@ func Make(lw *model.LoadedWorkspace, src Source, opt Options) (*Plan, error) {
 		p.Infra["kafka"] = nil
 	}
 
+	p.consumers(lw, real, src.Sent)
+
 	for _, s := range lw.Names() {
 		if !p.has(s) {
 			p.Skipped = append(p.Skipped, s)
 		}
 	}
 	return p, nil
+}
+
+// consumers fills what the real services read. Kafka dependencies are not in requires.services, so a service
+// whose topic nobody feeds would just wait: that gets a warning. The opposite (a topic nobody reads) is normal.
+func (p *Plan) consumers(lw *model.LoadedWorkspace, real, sent []string) {
+	p.Topics = map[string]int{}
+	for _, s := range real {
+		var unfed, missing []string
+		for _, c := range lw.MustService(s).Manifest.Consumes {
+			p.Consumers = append(p.Consumers, Consumer{Service: s, Topic: c.Topic})
+			p.Topics[c.Topic] = partitions(lw, c.Topic)
+
+			var publishers []string
+			for _, name := range lw.Names() {
+				if _, ok := lw.Services[name].Manifest.PublishesTopic(c.Topic); ok {
+					publishers = append(publishers, name)
+				}
+			}
+			isReal := func(name string) bool { return slices.Contains(real, name) }
+			if !slices.ContainsFunc(publishers, isReal) && !slices.Contains(sent, c.Topic) {
+				unfed = append(unfed, c.Topic)
+				missing = concat(missing, publishers)
+			}
+		}
+		if len(unfed) == 0 {
+			continue
+		}
+		w := fmt.Sprintf("%s consumes (%s), but nothing in this flow publishes it", s, strings.Join(unfed, "), ("))
+		if len(missing) > 0 {
+			w += fmt.Sprintf("; if a scenario depends on it, add --with %s or check what it publishes in a Then",
+				strings.Join(missing, ","))
+		}
+		p.Warnings = append(p.Warnings, w)
+	}
+}
+
+// partitions is what the catalog says about a topic (Validate makes sure it agrees), or 1.
+func partitions(lw *model.LoadedWorkspace, topic string) int {
+	for _, name := range lw.Names() {
+		for _, c := range lw.Services[name].Manifest.Consumes {
+			if c.Topic == topic && c.Partitions > 0 {
+				return c.Partitions
+			}
+		}
+	}
+	return 1
 }
 
 func (p *Plan) has(name string) bool {

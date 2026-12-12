@@ -170,4 +170,12 @@ func TestWorkerRunsWithoutPortProbeOrProxy(t *testing.T) {
 		t.Errorf("deployment = %v", spec)
 	}
 	find(t, objs, "Deployment", "orders-api-proxy")
+
+	for _, o := range render.Base(objs) {
+		if strings.HasPrefix(k8s.Name(o), "stock") || strings.HasPrefix(k8s.Name(o), "orders-api") {
+			t.Errorf("%s/%s must wait for the infrastructure", k8s.Kind(o), k8s.Name(o))
+		}
+	}
+	find(t, render.Base(objs), "Deployment", "kafka")
+	find(t, render.Base(objs), "Deployment", "envyard-agent")
 }

@@ -52,6 +52,8 @@ func (a *Agent) Handler() http.Handler {
 	mux.HandleFunc("POST /http", a.handleHTTP)
 	mux.HandleFunc("POST /kafka/produce", a.handleProduce)
 	mux.HandleFunc("POST /kafka/mark", a.handleMark)
+	mux.HandleFunc("POST /kafka/topics", a.handleTopics)
+	mux.HandleFunc("POST /kafka/consumers", a.handleConsumers)
 	mux.HandleFunc("GET /kafka/messages", a.handleMessages)
 	mux.HandleFunc("GET /records", a.handleRecords)
 	mux.HandleFunc("POST /records/clear", a.handleClear)
@@ -246,13 +248,17 @@ func (a *Agent) handleRecords(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadGateway, fmt.Errorf("proxy of %s: %w", svc, err))
 		return
 	}
-	pods, err := a.podsByIP(r.Context())
+	pods, err := a.pods(r.Context())
 	if err != nil {
 		fail(w, http.StatusBadGateway, err)
 		return
 	}
+	byIP := map[string]string{}
+	for _, p := range pods {
+		byIP[p.ip] = p.service
+	}
 	for i := range recs {
-		recs[i].Caller = pods[recs[i].RemoteIP]
+		recs[i].Caller = byIP[recs[i].RemoteIP]
 	}
 	writeJSON(w, http.StatusOK, recs)
 }
@@ -276,8 +282,15 @@ func (a *Agent) handleClear(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// podsByIP maps pod IPs to the service name (label app.kubernetes.io/name) using the in-cluster API.
-func (a *Agent) podsByIP(ctx context.Context) (map[string]string, error) {
+// pod is a pod of the flow that has an IP.
+type pod struct {
+	ip, name string
+	service  string // label app.kubernetes.io/name
+	stopping bool
+}
+
+// pods lists the pods of the flow using the in-cluster API.
+func (a *Agent) pods(ctx context.Context) ([]pod, error) {
 	const sa = "/var/run/secrets/kubernetes.io/serviceaccount/"
 	token, err := os.ReadFile(sa + "token")
 	if err != nil {
@@ -305,7 +318,9 @@ func (a *Agent) podsByIP(ctx context.Context) (map[string]string, error) {
 	var list struct {
 		Items []struct {
 			Metadata struct {
-				Labels map[string]string `json:"labels"`
+				Name              string            `json:"name"`
+				Labels            map[string]string `json:"labels"`
+				DeletionTimestamp string            `json:"deletionTimestamp"`
 			} `json:"metadata"`
 			Status struct {
 				PodIP string `json:"podIP"`
@@ -315,10 +330,11 @@ func (a *Agent) podsByIP(ctx context.Context) (map[string]string, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
 		return nil, err
 	}
-	out := map[string]string{}
+	var out []pod
 	for _, p := range list.Items {
 		if p.Status.PodIP != "" {
-			out[p.Status.PodIP] = p.Metadata.Labels["app.kubernetes.io/name"]
+			out = append(out, pod{ip: p.Status.PodIP, name: p.Metadata.Name,
+				service: p.Metadata.Labels["app.kubernetes.io/name"], stopping: p.Metadata.DeletionTimestamp != ""})
 		}
 	}
 	return out, nil

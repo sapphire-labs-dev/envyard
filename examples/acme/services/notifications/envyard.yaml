@@ -19,6 +19,9 @@ provides:
   http:
     openapi: api/openapi.yaml
 
+consumes:
+  - topic: payment-processed
+
 requires:
   infra:
     kafka:

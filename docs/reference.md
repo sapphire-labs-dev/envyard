@@ -97,6 +97,10 @@ provides:
     - topic: payment-processed
       asyncapi: api/asyncapi.yaml       # validates the messages of the scenarios
 
+consumes:                               # topics THIS service reads
+  - topic: refund-requested
+    partitions: 3                       # default 1
+
 requires:
   infra:
     redis:
@@ -122,6 +126,18 @@ A service that only reads and writes messages may have no HTTP port. Say so with
 `port` and `health`: Envyard does not probe it (it is ready after staying up for 5s) and puts no proxy in
 front of it. A worker cannot be called, mocked or listed in `requires.services`; its messages are checked
 as usual. See [examples/request-reply](../examples/request-reply).
+
+### Consumers
+
+Declaring what a service `consumes` (it needs `kafka` in `requires.infra`) makes Envyard:
+
+- create the topic, with its `partitions`, before the services start. Services that consume the same topic must
+  agree on the number. An existing topic gets the partitions it lacks; it cannot lose any;
+- wait, before the scenarios, until the service is reading it. A service is ready for Kubernetes
+  seconds before that, and one that starts at the latest offset would lose the first messages. After 2 minutes it
+  goes on with a warning: a service that reads without a consumer group cannot be seen;
+- warn when planning if nothing in the flow publishes the topic: Kafka dependencies are not in
+  `requires.services`, so the publisher has to be added (`--with`, or a `Then` about it).
 
 ### Template outputs
 

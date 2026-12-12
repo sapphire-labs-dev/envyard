@@ -28,9 +28,13 @@ func TestWorkerHasNoPort(t *testing.T) {
 	}
 
 	lw.MustService("stock").Manifest.Port = 8080
+	lw.MustService("stock").Manifest.Consumes = []model.Consumption{{Topic: "order-result", Partitions: 2}, {}}
+	delete(lw.MustService("billing").Manifest.Requires.Infra, "kafka")
 	lw.MustService("orders-api").Manifest.Requires.Services["billing"] = model.ServiceRequirement{}
 	got := strings.Join(load.Validate(lw).Errors, "\n")
-	for _, want := range []string{"stock: a worker has no HTTP port", "orders-api: requires.services.billing: it is a worker"} {
+	for _, want := range []string{"stock: a worker has no HTTP port", "orders-api: requires.services.billing: it is a worker",
+		"stock: consumes[order-result].partitions is 2, but orders-api says 3",
+		"stock: consumes: 'topic' is required", "billing: consumes needs kafka"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in:\n%s", want, got)
 		}

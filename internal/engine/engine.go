@@ -107,7 +107,7 @@ func (e *Engine) done(flow, name string, err error) {
 func PlanFor(lw *model.LoadedWorkspace, fl *flowyard.Flow, opt plan.Options) (*plan.Plan, error) {
 	return plan.Make(lw, plan.Source{
 		Flow: fl.Name, Origin: fl.Origin(), Participants: fl.Participants(),
-		Topics: fl.Topics(), Entrypoint: fl.Entrypoint(), Observed: fl.Observed(),
+		Topics: fl.Topics(), Sent: fl.Sent(), Entrypoint: fl.Entrypoint(), Observed: fl.Observed(),
 	}, opt)
 }
 
@@ -126,7 +126,7 @@ func (e *Engine) Deploy(lw *model.LoadedWorkspace, p *plan.Plan, skipBuild bool,
 		{StageCluster, func() error { return e.cluster(lw, cl, p.Flow) }},
 		{StageImages, func() (err error) { runtimeImage, err = e.images(lw, cl, p, skipBuild); return err }},
 		{StageNamespace, func() error { return e.namespace(cl, p.Flow) }},
-		{StageApply, func() (err error) { resources, objs, err = e.apply(lw, cl, p, runtimeImage); return err }},
+		{StageApply, func() (err error) { resources, objs, err = e.apply(lw, cl, p, runtimeImage, timeout); return err }},
 		{StageRollout, func() error { return e.rollouts(cl, objs, timeout) }},
 	}
 	for i, s := range steps {
@@ -213,7 +213,7 @@ func (e *Engine) namespace(cl execx.Cluster, flow string) error {
 	return nil
 }
 
-func (e *Engine) apply(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan, runtimeImage string) (string, []k8s.Object, error) {
+func (e *Engine) apply(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan, runtimeImage, timeout string) (string, []k8s.Object, error) {
 	objs, err := render.Render(lw, p, render.Options{
 		BuildID:      strconv.FormatInt(time.Now().UnixMilli(), 10),
 		RuntimeImage: runtimeImage,
@@ -221,19 +221,85 @@ func (e *Engine) apply(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan
 	if err != nil {
 		return "", nil, err
 	}
-	y, err := k8s.ToYAML(objs)
-	if err != nil {
-		return "", nil, err
-	}
 	work, err := e.work(lw, p.Flow)
 	if err != nil {
 		return "", nil, err
 	}
-	resources := filepath.Join(work, "resources.yaml")
-	if err := os.WriteFile(resources, []byte(y), 0o644); err != nil {
-		return "", nil, err
+	if len(p.Topics) > 0 {
+		// before the services: one that gets there first would create its topics with the broker's defaults
+		base := render.Base(objs)
+		if err := applyTo(cl, filepath.Join(work, "base.yaml"), base); err != nil {
+			return "", nil, err
+		}
+		if err := e.rollouts(cl, base, timeout); err != nil {
+			return "", nil, err
+		}
+		if err := e.topics(cl, p.Topics); err != nil {
+			return "", nil, err
+		}
 	}
-	return resources, objs, cl.Apply(resources)
+	resources := filepath.Join(work, "resources.yaml")
+	return resources, objs, applyTo(cl, resources, objs)
+}
+
+func applyTo(cl execx.Cluster, file string, objs []k8s.Object) error {
+	y, err := k8s.ToYAML(objs)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(file, []byte(y), 0o644); err != nil {
+		return err
+	}
+	return cl.Apply(file)
+}
+
+func (e *Engine) topics(cl execx.Cluster, topics map[string]int) error {
+	base, stop, err := runner.PortForward(cl.Context())
+	if err != nil {
+		return err
+	}
+	defer stop()
+	warnings, err := runner.NewAgentClient(base).CreateTopics(topics)
+	if err != nil {
+		return err
+	}
+	for _, t := range model.SortedKeys(topics) {
+		fmt.Fprintf(e.out(), "  topic %s (%d partition(s))\n", t, topics[t])
+	}
+	for _, w := range warnings {
+		fmt.Fprintln(e.out(), "  warning:", w)
+	}
+	return nil
+}
+
+// consumersTimeout covers the session timeout of the usual Kafka clients (45s) plus the rebalances after it: that
+// is how long a partition may stay with a pod that stopped without leaving its group.
+const consumersTimeout = 2 * time.Minute
+
+// consumers waits until the services read the topics they declare. It only warns: a service may read without
+// a consumer group, which Kafka does not show.
+func (e *Engine) consumers(agent *runner.AgentClient, p *plan.Plan) error {
+	if len(p.Consumers) == 0 {
+		return nil
+	}
+	var want []runtime.Consumer
+	for _, c := range p.Consumers {
+		want = append(want, runtime.Consumer{Service: c.Service, Topic: c.Topic})
+	}
+	fmt.Fprintln(e.out(), "  waiting for the Kafka consumers")
+	start := time.Now()
+	left, err := runner.WaitConsumers(func() ([]string, error) { return agent.PendingConsumers(want) },
+		consumersTimeout, 500*time.Millisecond)
+	if err != nil {
+		return err
+	}
+	if len(left) == 0 {
+		fmt.Fprintf(e.out(), "  consumers ready after %.1fs\n", time.Since(start).Seconds())
+	}
+	for _, l := range left {
+		fmt.Fprintf(e.out(), "  warning: after %s, %s; the scenarios may lose messages\n", consumersTimeout, l)
+	}
+	return nil
 }
 
 func (e *Engine) rollouts(cl execx.Cluster, objs []k8s.Object, timeout string) error {
@@ -335,6 +401,11 @@ func (e *Engine) run(lw *model.LoadedWorkspace, fl *flowyard.Flow, p *plan.Plan,
 		return runner.Result{}, err
 	}
 	defer stop()
+	agent := runner.NewAgentClient(base)
+	if err := e.consumers(agent, p); err != nil {
+		e.done(fl.Name, StageRun, err)
+		return runner.Result{}, err
+	}
 	var recorded, workers []string
 	for _, s := range p.Services {
 		if lw.MustService(s.Name).Manifest.Worker {
@@ -343,7 +414,7 @@ func (e *Engine) run(lw *model.LoadedWorkspace, fl *flowyard.Flow, p *plan.Plan,
 			recorded = append(recorded, s.Name) // every other service, real or mock, is behind a proxy
 		}
 	}
-	r := &runner.Runner{LW: lw, Agent: runner.NewAgentClient(base), Out: e.out(),
+	r := &runner.Runner{LW: lw, Agent: agent, Out: e.out(),
 		Recorded: recorded, Workers: workers, ResetAll: reset, Reset: ResetFor(p),
 		Progress: func(pr runner.Progress) { e.emit(Event{Type: "progress", Flow: fl.Name, Progress: &pr}) }}
 	res := r.RunFlow(fl)

@@ -89,6 +89,46 @@ func (c *AgentClient) Mark(topics []string) error {
 	return c.do(http.MethodPost, "/kafka/mark", runtime.MarkRequest{Topics: topics}, nil)
 }
 
+// CreateTopics creates topics (topic -> partitions) and returns what could not be as requested.
+func (c *AgentClient) CreateTopics(topics map[string]int) ([]string, error) {
+	var r runtime.TopicsResult
+	err := c.do(http.MethodPost, "/kafka/topics", runtime.TopicsRequest{Topics: topics}, &r)
+	return r.Warnings, err
+}
+
+// PendingConsumers returns which consumers are not reading their topic yet, with the reason.
+func (c *AgentClient) PendingConsumers(consumers []runtime.Consumer) ([]string, error) {
+	var r runtime.ConsumersResult
+	err := c.do(http.MethodPost, "/kafka/consumers", runtime.ConsumersRequest{Consumers: consumers}, &r)
+	return r.Pending, err
+}
+
+// WaitConsumers waits until every consumer is reading its topic and returns those that are not by then.
+// Being ready for Kubernetes is not enough: a service joins its group seconds later, and one that starts at
+// the latest offset loses whatever is published before that.
+func WaitConsumers(pending func() ([]string, error), timeout, poll time.Duration) ([]string, error) {
+	deadline := time.Now().Add(timeout)
+	ready := 0
+	for {
+		left, err := pending()
+		if err != nil {
+			return nil, err
+		}
+		if len(left) == 0 {
+			// The client resolves its start offset right after the assignment: see it ready twice.
+			if ready++; ready == 2 {
+				return nil, nil
+			}
+		} else {
+			ready = 0
+			if time.Now().After(deadline) {
+				return left, nil
+			}
+		}
+		time.Sleep(poll)
+	}
+}
+
 // Messages returns the messages published to a topic since the last Mark.
 func (c *AgentClient) Messages(topic string) ([]runtime.Message, error) {
 	var m []runtime.Message

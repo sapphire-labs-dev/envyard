@@ -142,10 +142,42 @@ func Validate(lw *model.LoadedWorkspace) Result {
 	var r Result
 	errf := func(f string, a ...any) { r.Errors = append(r.Errors, fmt.Sprintf(f, a...)) }
 
+	type declared struct {
+		service    string
+		partitions int
+	}
+	partitions := map[string]declared{} // topic -> who first said how many partitions it has
+
 	for _, name := range lw.Names() {
 		s := lw.Services[name]
 		m := s.Manifest
 		p := name + ": "
+
+		seen := map[string]bool{}
+		for _, c := range m.Consumes {
+			switch {
+			case c.Topic == "":
+				errf("%sconsumes: 'topic' is required", p)
+				continue
+			case seen[c.Topic]:
+				errf("%sconsumes[%s]: listed twice", p, c.Topic)
+			case c.Partitions < 0:
+				errf("%sconsumes[%s].partitions must be at least 1 (got %d)", p, c.Topic, c.Partitions)
+			}
+			seen[c.Topic] = true
+			if c.Partitions <= 0 {
+				continue
+			}
+			if d, ok := partitions[c.Topic]; !ok {
+				partitions[c.Topic] = declared{name, c.Partitions}
+			} else if d.partitions != c.Partitions {
+				errf("%sconsumes[%s].partitions is %d, but %s says %d: a topic has one number of partitions",
+					p, c.Topic, c.Partitions, d.service, d.partitions)
+			}
+		}
+		if _, ok := m.Requires.Infra["kafka"]; len(m.Consumes) > 0 && !ok {
+			errf("%sconsumes needs kafka in requires.infra", p)
+		}
 
 		if m.Image == nil || (m.Image.Repository == "" && m.Image.Build == nil) {
 			errf("%simage.repository or image.build is required", p)
