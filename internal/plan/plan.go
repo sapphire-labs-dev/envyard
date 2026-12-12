@@ -208,9 +208,8 @@ func Make(lw *model.LoadedWorkspace, src Source, opt Options) (*Plan, error) {
 		reqs := lw.MustService(s).Manifest.Requires.Infra
 		for _, cap := range model.SortedKeys(reqs) {
 			dbs := p.Infra[cap]
-			if cap == "postgres" {
-				c, _ := infra.Get(cap)
-				db := c.Outputs(s, reqs[cap].Database)["database"]
+			if c, _ := infra.Find(cap); isDatabase(c) {
+				db := infra.DatabaseName(s, reqs[cap].Database)
 				if !slices.Contains(dbs, db) {
 					dbs = append(dbs, db)
 					sort.Strings(dbs)
@@ -289,6 +288,8 @@ func partitions(lw *model.LoadedWorkspace, topic string) int {
 	}
 	return 1
 }
+
+func isDatabase(c infra.Capability) bool { _, ok := c.(infra.Database); return ok }
 
 func (p *Plan) has(name string) bool {
 	for _, s := range p.Services {

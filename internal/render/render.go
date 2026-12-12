@@ -270,6 +270,7 @@ func agent(image string, kafka bool) []k8s.Object {
 	env := map[string]string{"NAMESPACE": k8s.Namespace}
 	if kafka {
 		env["KAFKA"] = infra.KafkaBootstrap
+		env["SCHEMA_REGISTRY"] = infra.SchemaRegistryURL
 	}
 	c := k8s.Object{
 		"name":            "agent",

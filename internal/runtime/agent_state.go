@@ -47,6 +47,15 @@ func (a *Agent) handleSQL(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
+	if strings.HasPrefix(req.URL, mysqlScheme) {
+		res, err := mysqlRun(ctx, req)
+		if err != nil {
+			fail(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+		return
+	}
 	conn, err := pgx.Connect(ctx, req.URL)
 	if err != nil {
 		fail(w, http.StatusBadGateway, err)
@@ -124,9 +133,13 @@ func (a *Agent) handleReset(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	for _, u := range req.Postgres {
-		if err := truncateAll(ctx, u); err != nil {
-			fail(w, http.StatusBadGateway, fmt.Errorf("reset postgres: %w", err))
+	for _, u := range req.Databases {
+		name, truncate := "postgres", truncateAll
+		if strings.HasPrefix(u, mysqlScheme) {
+			name, truncate = "mysql", mysqlTruncateAll
+		}
+		if err := truncate(ctx, u); err != nil {
+			fail(w, http.StatusBadGateway, fmt.Errorf("reset %s: %w", name, err))
 			return
 		}
 	}

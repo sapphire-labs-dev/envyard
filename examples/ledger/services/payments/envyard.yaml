@@ -1,0 +1,13 @@
+apiVersion: envyard.io/v1alpha1
+kind: Service
+name: payments
+
+image:
+  repository: ghcr.io/acme/payments
+
+worker: true
+
+provides:
+  events:
+    - topic: payment-approved
+      avro: avro/payment-approved.avsc

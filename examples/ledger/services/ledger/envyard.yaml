@@ -1,0 +1,31 @@
+apiVersion: envyard.io/v1alpha1
+kind: Service
+name: ledger
+
+image:
+  build:
+    type: dockerfile
+    context: app
+    dockerfile: app/Dockerfile
+
+worker: true # only Kafka and the database: no HTTP port
+resources: { memory: 64Mi }
+
+provides:
+  events:
+    - topic: entry-recorded
+      avro: avro/entry-recorded.avsc
+
+consumes:
+  - topic: payment-approved
+  - topic: entry-acknowledged
+
+requires:
+  infra:
+    mysql:
+      env:
+        DATABASE_DSN: "{{username}}:{{password}}@tcp({{host}}:{{port}})/{{database}}"
+    kafka:
+      env:
+        KAFKA_BROKERS: "{{bootstrapServers}}"
+        SCHEMA_REGISTRY_URL: "{{schemaRegistryUrl}}"

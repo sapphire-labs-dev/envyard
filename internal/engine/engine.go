@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -134,6 +135,9 @@ func (e *Engine) Deploy(lw *model.LoadedWorkspace, p *plan.Plan, skipBuild bool,
 		e.stage(p.Flow, s.name, i+1)
 		err := s.run()
 		e.done(p.Flow, s.name, err)
+		if err != nil && s.name == StageCluster {
+			err = clusterError{err}
+		}
 		if err != nil {
 			return cl, "", err
 		}
@@ -358,39 +362,82 @@ type TestOptions struct {
 	Reset      bool // reset before every scenario
 }
 
-// Test deploys each flow and runs its scenarios. Modes (flow -> service -> mode) feed the reports.
+// Test deploys each flow and runs its scenarios, one flow at a time. A flow that cannot be planned, deployed or
+// reached counts as failed (all its scenarios) and the next one runs; only a cluster that does not come up stops
+// everything. Modes (flow -> service -> mode) feed the reports.
 func (e *Engine) Test(lw *model.LoadedWorkspace, cat *flowyard.Catalog, flows []string, opt TestOptions) (runner.Result, map[string]map[string]string, error) {
 	total := runner.Result{}
 	modes := map[string]map[string]string{}
 	for _, name := range flows {
-		fl, err := cat.Get(name)
-		if err != nil {
+		fl, known := cat.Flows[name]
+		if !known {
+			_, err := cat.Get(name)
 			return total, modes, err
 		}
-		p, err := PlanFor(lw, fl, opt.Plan)
+		res, err := e.testFlow(lw, cat, name, opt, modes)
 		if err != nil {
-			return total, modes, err
+			fmt.Fprintf(e.out(), "\nerror: flow '%s' did not run: %v\n", name, err)
+			res = e.notRun(fl, err)
 		}
-		if e.OnPlan != nil {
-			e.OnPlan(lw, p)
-		}
-		e.emit(Event{Type: "plan", Flow: fl.Name, Plan: ViewOf(p)})
-		modes[fl.Name] = map[string]string{}
-		for _, s := range p.Services {
-			modes[fl.Name][s.Name] = strings.Replace(s.Mode.String(), " (OpenAPI)", "", 1)
-		}
-		if !opt.SkipDeploy {
-			if _, _, err := e.Deploy(lw, p, opt.SkipBuild, opt.Timeout); err != nil {
-				return total, modes, err
-			}
-		}
-		res, err := e.run(lw, fl, p, opt.Reset)
 		total.Add(res)
-		if err != nil {
+		var down clusterError
+		if errors.As(err, &down) {
 			return total, modes, err
 		}
 	}
 	return total, modes, nil
+}
+
+// clusterError is a cluster that does not come up: no flow can run.
+type clusterError struct{ error }
+
+func (c clusterError) Unwrap() error { return c.error }
+
+func (e *Engine) testFlow(lw *model.LoadedWorkspace, cat *flowyard.Catalog, name string, opt TestOptions,
+	modes map[string]map[string]string) (runner.Result, error) {
+	fl, err := cat.Get(name) // refuses flows with errors
+	if err != nil {
+		return runner.Result{}, err
+	}
+	p, err := PlanFor(lw, fl, opt.Plan)
+	if err != nil {
+		return runner.Result{}, err
+	}
+	if e.OnPlan != nil {
+		e.OnPlan(lw, p)
+	}
+	e.emit(Event{Type: "plan", Flow: fl.Name, Plan: ViewOf(p)})
+	modes[fl.Name] = map[string]string{}
+	for _, s := range p.Services {
+		modes[fl.Name][s.Name] = strings.Replace(s.Mode.String(), " (OpenAPI)", "", 1)
+	}
+	if !opt.SkipDeploy {
+		if _, _, err := e.Deploy(lw, p, opt.SkipBuild, opt.Timeout); err != nil {
+			return runner.Result{}, err
+		}
+	}
+	return e.run(lw, fl, p, opt.Reset)
+}
+
+// notRun is the result of a flow whose scenarios could not run: all of them failed, for the same reason.
+func (e *Engine) notRun(fl *flowyard.Flow, err error) runner.Result {
+	var res runner.Result
+	add := func(file, name string, line int) {
+		msg := "the flow did not run: " + err.Error()
+		res.Failed++
+		res.Cases = append(res.Cases, runner.Case{Flow: fl.Name, File: file, Name: name, Line: line, Failures: []string{msg}})
+		e.emit(Event{Type: "progress", Flow: fl.Name, Progress: &runner.Progress{Flow: fl.Name, File: file, Scenario: name,
+			Role: "scenario", Status: runner.Failed, Msg: msg}})
+	}
+	for _, f := range fl.Files {
+		for _, s := range f.Scenarios {
+			add(f.Path, s.Name, s.Line)
+		}
+	}
+	if len(res.Cases) == 0 { // a file with errors may have none, but it did not pass
+		add("", "(no scenario)", 0)
+	}
+	return res
 }
 
 func (e *Engine) run(lw *model.LoadedWorkspace, fl *flowyard.Flow, p *plan.Plan, reset bool) (runner.Result, error) {
@@ -430,10 +477,10 @@ func (e *Engine) run(lw *model.LoadedWorkspace, fl *flowyard.Flow, p *plan.Plan,
 // ResetFor lists what a reset cleans in this plan: every database, Redis, and the Kafka consumers' lag.
 func ResetFor(p *plan.Plan) runtime.ResetRequest {
 	var req runtime.ResetRequest
-	if dbs, ok := p.Infra["postgres"]; ok {
-		pg, _ := infra.Get("postgres")
-		for _, db := range dbs {
-			req.Postgres = append(req.Postgres, pg.Outputs("", db)["url"])
+	for _, name := range infra.Databases() {
+		c, _ := infra.Find(name)
+		for _, db := range p.Infra[name] {
+			req.Databases = append(req.Databases, c.(infra.Database).URL("", db))
 		}
 	}
 	if _, ok := p.Infra["redis"]; ok {

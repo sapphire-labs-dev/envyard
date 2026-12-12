@@ -64,6 +64,12 @@ func (a *Agent) handleKafkaMocks(w http.ResponseWriter, r *http.Request) {
 	for _, m := range req.Mocks {
 		topics = append(topics, m.Topic)
 	}
+	for _, m := range req.Mocks { // fails now, not when a message arrives
+		if _, _, err := a.codec(ctx, m.ReplyTopic, m.ReplyAvro); m.ReplyAvro != "" && err != nil {
+			fail(w, http.StatusBadRequest, fmt.Errorf("messages for %s: %w", m.ReplyTopic, err))
+			return
+		}
+	}
 	ends, err := a.endOffsets(ctx, topics)
 	if err != nil {
 		fail(w, http.StatusBadGateway, err)
@@ -92,15 +98,21 @@ func (a *Agent) handleKafkaMocks(w http.ResponseWriter, r *http.Request) {
 		defer close(done)
 		defer cl.Close()
 		for run.Err() == nil {
-			cl.PollFetches(run).EachRecord(func(rec *kgo.Record) { a.mocks.answer(run, cl, req.Mocks, rec) })
+			cl.PollFetches(run).EachRecord(func(rec *kgo.Record) { a.answer(run, cl, req.Mocks, rec) })
 		}
 	}()
 	a.mocks.stop = func() { stop(); <-done }
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (m *mockSet) answer(ctx context.Context, cl *kgo.Client, mocks []KafkaMock, rec *kgo.Record) {
-	for _, reply := range repliesTo(mocks, rec) {
+func (a *Agent) answer(ctx context.Context, cl *kgo.Client, mocks []KafkaMock, rec *kgo.Record) {
+	value, err := a.decode(ctx, rec.Value)
+	if err != nil {
+		log.Printf("mock: message on %s: %v", rec.Topic, err) // a mock without 'with' still answers it
+	}
+	m := &a.mocks
+	encode := func(m KafkaMock, body []byte) ([]byte, error) { return a.encode(ctx, m.ReplyTopic, m.ReplyAvro, body) }
+	for _, reply := range repliesTo(mocks, rec, value, encode) {
 		m.mu.Lock()
 		out, err := cl.ProduceSync(ctx, reply).First()
 		if err != nil {
@@ -116,8 +128,8 @@ func (m *mockSet) answer(ctx context.Context, cl *kgo.Client, mocks []KafkaMock,
 }
 
 // repliesTo returns what the mocks publish for a message: one reply per topic, from the last mock that matches
-// (like the HTTP ones). A reply keeps the key of the message.
-func repliesTo(mocks []KafkaMock, rec *kgo.Record) []*kgo.Record {
+// (like the HTTP ones). A reply keeps the key of the message. Value is the JSON of the message.
+func repliesTo(mocks []KafkaMock, rec *kgo.Record, value string, encode func(KafkaMock, []byte) ([]byte, error)) []*kgo.Record {
 	var out []*kgo.Record
 	var topics []string
 	for _, m := range slices.Backward(mocks) {
@@ -129,7 +141,7 @@ func repliesTo(mocks []KafkaMock, rec *kgo.Record) []*kgo.Record {
 			match, _ = jsonmatch.Decode(string(m.Match))
 		}
 		diffs, vars := jsonmatch.MatchMessage(m.Headers, len(m.Match) > 0, match, headersText(rec.Headers),
-			string(rec.Value), "the message", false, nil)
+			value, "the message", false, nil)
 		if len(diffs) > 0 {
 			continue
 		}
@@ -138,7 +150,10 @@ func repliesTo(mocks []KafkaMock, rec *kgo.Record) []*kgo.Record {
 			log.Printf("mock: invalid reply: %v", err)
 			continue
 		}
-		value, err := json.Marshal(jsonmatch.Fill(body, vars))
+		filled, err := json.Marshal(jsonmatch.Fill(body, vars))
+		if err == nil {
+			filled, err = encode(m, filled)
+		}
 		if err != nil {
 			log.Printf("mock: invalid reply: %v", err)
 			continue
@@ -148,7 +163,7 @@ func repliesTo(mocks []KafkaMock, rec *kgo.Record) []*kgo.Record {
 			headers[k] = jsonmatch.Text(jsonmatch.Fill(v, vars))
 		}
 		topics = append(topics, m.ReplyTopic)
-		out = append(out, &kgo.Record{Topic: m.ReplyTopic, Key: rec.Key, Headers: recordHeaders(headers), Value: value})
+		out = append(out, &kgo.Record{Topic: m.ReplyTopic, Key: rec.Key, Headers: recordHeaders(headers), Value: filled})
 	}
 	return out
 }

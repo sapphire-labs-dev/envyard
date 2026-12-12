@@ -84,7 +84,7 @@ func (r *Runner) trace(s *flowyard.Scenario, topics []string, since time.Time, v
 				from = Envyard
 			}
 			evs = append(evs, Event{Time: m.Time, Kind: "kafka", From: from, To: "(" + t + ")",
-				Topic: t, Headers: m.Headers, Request: m.Value, Stubbed: m.Mocked})
+				Topic: t, Headers: m.Headers, Request: m.Value, Error: m.Error, Stubbed: m.Mocked})
 		}
 	}
 	if s.When != nil && s.When.Kind == flowyard.KafkaInput {

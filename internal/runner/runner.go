@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -171,6 +172,10 @@ func (r *Runner) installStubs(steps []flowyard.Step) error {
 				m.Match, _ = json.Marshal(st.Body)
 			}
 			m.Reply, _ = json.Marshal(st.Reply.Body)
+			var err error
+			if m.ReplyAvro, err = r.avro(st.Reply.Topic); err != nil {
+				return err
+			}
 			mocks = append(mocks, m)
 			continue
 		}
@@ -226,21 +231,27 @@ func (r *Runner) hooks(name string, steps []flowyard.Step, timeout time.Duration
 	return nil
 }
 
+// avro is the Avro schema of a topic, or "" when its messages are JSON.
+func (r *Runner) avro(topic string) (string, error) {
+	file := r.LW.AvroOf(topic)
+	if file == "" {
+		return "", nil
+	}
+	b, err := os.ReadFile(file)
+	return string(b), err
+}
+
 // databaseURL is the connection URL of a service's database.
 func (r *Runner) databaseURL(service string) (string, error) {
 	svc, err := r.LW.Service(service)
 	if err != nil {
 		return "", err
 	}
-	req, ok := svc.Manifest.Requires.Infra["postgres"]
+	db, name, ok := infra.DatabaseOf(svc)
 	if !ok {
 		return "", fmt.Errorf("[%s] has no database", service)
 	}
-	pg, err := infra.Get("postgres")
-	if err != nil {
-		return "", err
-	}
-	return pg.Outputs(service, req.Database)["url"], nil
+	return db.URL(service, name), nil
 }
 
 // act performs an action (HTTP call, Kafka publish or SQL statement) through the agent. An HTTP call waits for
@@ -262,7 +273,11 @@ func (r *Runner) act(st flowyard.Step, timeout time.Duration) (*runtime.HTTPResu
 		return &res, err
 	case flowyard.KafkaInput:
 		b, _ := json.Marshal(st.Body)
-		return nil, r.Agent.Produce(runtime.ProduceAction{Topic: st.Topic, Headers: st.Headers, Value: b})
+		schema, err := r.avro(st.Topic)
+		if err != nil {
+			return nil, err
+		}
+		return nil, r.Agent.Produce(runtime.ProduceAction{Topic: st.Topic, Headers: st.Headers, Value: b, Avro: schema})
 	case flowyard.SQLExec:
 		url, err := r.databaseURL(st.Service)
 		if err != nil {
@@ -497,6 +512,10 @@ func (r *Runner) check(st flowyard.Step, resp *runtime.HTTPResult, vars jsonmatc
 		for _, m := range msgs {
 			if m.Mocked {
 				continue // Envyard published it, not the service
+			}
+			if m.Error != "" && st.HasBody {
+				near = append(near, "a message that cannot be read: "+m.Error)
+				continue
 			}
 			d, captured := diff(st, m.Headers, m.Value, "message", vars)
 			if d == "" {

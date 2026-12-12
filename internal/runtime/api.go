@@ -70,6 +70,8 @@ type ProduceAction struct {
 	Topic   string            `json:"topic"`
 	Headers map[string]string `json:"headers,omitempty"` // see headerText
 	Value   json.RawMessage   `json:"value"`
+	// Avro is the schema to encode Value with; empty: it is sent as JSON.
+	Avro string `json:"avro,omitempty"`
 }
 
 // KafkaMock answers messages of a topic on another one. Variables ($name) that Headers and Match capture can be
@@ -81,6 +83,8 @@ type KafkaMock struct {
 	ReplyTopic   string            `json:"replyTopic"`
 	ReplyHeaders map[string]string `json:"replyHeaders,omitempty"`
 	Reply        json.RawMessage   `json:"reply"`
+	// ReplyAvro is the schema to encode the reply with; empty: it is sent as JSON.
+	ReplyAvro string `json:"replyAvro,omitempty"`
 }
 
 // KafkaMocksRequest replaces the Kafka mocks (an empty list removes them).
@@ -125,7 +129,8 @@ type Message struct {
 	Partition int32             `json:"partition"`
 	Offset    int64             `json:"offset"`
 	Key       string            `json:"key,omitempty"`
-	Value     string            `json:"value"`
+	Value     string            `json:"value"`             // JSON, also when the message is Avro
+	Error     string            `json:"error,omitempty"`   // why Value could not be read
 	Headers   map[string]string `json:"headers,omitempty"` // see headerText
 	Mocked    bool              `json:"mocked,omitempty"`  // published by a Mock line
 	Time      time.Time         `json:"time"`
@@ -158,7 +163,7 @@ type StubsRequest struct {
 
 // SQLRequest runs a statement on a database; Query returns rows.
 type SQLRequest struct {
-	URL   string `json:"url"` // postgres://user:pass@host:port/db
+	URL   string `json:"url"` // postgres:// or mysql://user:pass@host:port/db
 	SQL   string `json:"sql"`
 	Query bool   `json:"query"`
 }
@@ -171,7 +176,7 @@ type SQLResult struct {
 
 // ResetRequest cleans state without recreating anything.
 type ResetRequest struct {
-	Postgres []string `json:"postgres,omitempty"` // database URLs: every table is truncated
-	Redis    string   `json:"redis,omitempty"`    // host:port: FLUSHALL
-	Kafka    bool     `json:"kafka"`              // wait until every consumer group has no lag
+	Databases []string `json:"databases,omitempty"` // URLs: every table is truncated
+	Redis     string   `json:"redis,omitempty"`     // host:port: FLUSHALL
+	Kafka     bool     `json:"kafka"`               // wait until every consumer group has no lag
 }

@@ -204,6 +204,15 @@ func Validate(lw *model.LoadedWorkspace) Result {
 			}
 			checkTemplates(&r, p+"requires.infra."+cap, m.Requires.Infra[cap].Env, c.OutputNames())
 		}
+		var dbs []string
+		for _, name := range infra.Databases() {
+			if _, ok := m.Requires.Infra[name]; ok {
+				dbs = append(dbs, name)
+			}
+		}
+		if len(dbs) > 1 {
+			errf("%srequires.infra: a service has one SQL database, not %s", p, strings.Join(dbs, " and "))
+		}
 		for _, dep := range model.SortedKeys(m.Requires.Services) {
 			if d, ok := lw.Services[dep]; !ok {
 				errf("%srequires.services.%s: not in the workspace catalog", p, dep)
@@ -222,6 +231,12 @@ func Validate(lw *model.LoadedWorkspace) Result {
 		for _, e := range m.Provides.Events {
 			if e.Topic == "" {
 				errf("%sprovides.events: 'topic' is required", p)
+			}
+			if e.AsyncAPI != "" && e.Avro != "" {
+				errf("%sprovides.events[%s]: asyncapi or avro, not both", p, e.Topic)
+			}
+			if e.Avro != "" && !isFile(s.Resolve(e.Avro)) {
+				errf("%sprovides.events[%s].avro file not found: %s", p, e.Topic, e.Avro)
 			}
 			if e.AsyncAPI != "" && !isFile(s.Resolve(e.AsyncAPI)) {
 				errf("%sprovides.events[%s].asyncapi file not found: %s", p, e.Topic, e.AsyncAPI)

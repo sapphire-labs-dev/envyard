@@ -40,3 +40,23 @@ func TestWorkerHasNoPort(t *testing.T) {
 		}
 	}
 }
+
+func TestAvroAndDatabases(t *testing.T) {
+	lw, err := load.Workspace(filepath.Join("..", "..", "examples", "ledger", "envyard-workspace.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := load.Validate(lw); !r.OK() || len(r.Warnings) > 0 {
+		t.Fatalf("errors=%v warnings=%v", r.Errors, r.Warnings)
+	}
+	m := lw.MustService("ledger").Manifest
+	m.Requires.Infra["postgres"] = model.InfraRequirement{}
+	m.Provides.Events[0].AsyncAPI = "x.yaml"
+	lw.MustService("payments").Manifest.Provides.Events[0].Avro = "nope.avsc"
+	got := strings.Join(load.Validate(lw).Errors, "\n")
+	for _, want := range []string{"one SQL database, not mysql and postgres", "asyncapi or avro, not both", "avro file not found: nope.avsc"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+}

@@ -1,0 +1,13 @@
+apiVersion: envyard.io/v1alpha1
+kind: Workspace
+name: ledger
+
+# Its own cluster: it does not replace the flow you have running from another workspace.
+cluster:
+  name: envyard-ledger
+  hostPort: 30082
+
+services:
+  ledger:   { path: services/ledger }
+  payments: { path: services/payments } # never runs here: only its contract is used
+  auditor:  { path: services/auditor }  # same

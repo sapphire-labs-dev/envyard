@@ -23,6 +23,9 @@ import (
 type Agent struct {
 	Namespace string
 	Kafka     []string // bootstrap servers; empty when the flow has no Kafka
+	Registry  string   // Schema Registry URL; empty when there is none
+
+	schemas schemaCache
 
 	http    *http.Client // proxies' admin API
 	actions *http.Client // scenario actions: each one has its own timeout
@@ -142,7 +145,12 @@ func (a *Agent) handleProduce(w http.ResponseWriter, r *http.Request) {
 	defer cl.Close()
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	if err := cl.ProduceSync(ctx, &kgo.Record{Topic: act.Topic, Headers: recordHeaders(act.Headers), Value: act.Value}).FirstErr(); err != nil {
+	value, err := a.encode(ctx, act.Topic, act.Avro, act.Value)
+	if err != nil {
+		fail(w, http.StatusBadRequest, fmt.Errorf("message for %s: %w", act.Topic, err))
+		return
+	}
+	if err := cl.ProduceSync(ctx, &kgo.Record{Topic: act.Topic, Headers: recordHeaders(act.Headers), Value: value}).FirstErr(); err != nil {
 		fail(w, http.StatusBadGateway, fmt.Errorf("produce to %s: %w", act.Topic, err))
 		return
 	}
@@ -234,8 +242,13 @@ func (a *Agent) handleMessages(w http.ResponseWriter, r *http.Request) {
 		fetches := cl.PollFetches(ctx)
 		fetches.EachRecord(func(rec *kgo.Record) {
 			if end, ok := remaining[rec.Partition]; ok && rec.Offset < end {
+				value, err := a.decode(ctx, rec.Value)
+				problem := ""
+				if err != nil {
+					problem = err.Error()
+				}
 				msgs = append(msgs, Message{Topic: rec.Topic, Partition: rec.Partition, Offset: rec.Offset,
-					Key: string(rec.Key), Value: string(rec.Value), Headers: headersText(rec.Headers), Time: rec.Timestamp})
+					Key: string(rec.Key), Value: value, Error: problem, Headers: headersText(rec.Headers), Time: rec.Timestamp})
 				if rec.Offset+1 >= end {
 					delete(remaining, rec.Partition)
 				}

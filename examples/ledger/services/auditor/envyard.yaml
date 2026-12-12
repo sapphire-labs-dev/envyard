@@ -1,0 +1,13 @@
+apiVersion: envyard.io/v1alpha1
+kind: Service
+name: auditor
+
+image:
+  repository: ghcr.io/acme/auditor
+
+worker: true
+
+provides:
+  events:
+    - topic: entry-acknowledged
+      avro: avro/entry-acknowledged.avsc

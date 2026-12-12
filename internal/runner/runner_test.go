@@ -41,7 +41,7 @@ func (f *fakeAgent) SQL(req runtime.SQLRequest) (runtime.SQLResult, error) {
 	return runtime.SQLResult{Rows: f.rows[req.SQL]}, nil
 }
 func (f *fakeAgent) Reset(req runtime.ResetRequest) error {
-	f.calls = append(f.calls, fmt.Sprintf("reset pg=%d redis=%s kafka=%v", len(req.Postgres), req.Redis, req.Kafka))
+	f.calls = append(f.calls, fmt.Sprintf("reset pg=%d redis=%s kafka=%v", len(req.Databases), req.Redis, req.Kafka))
 	return nil
 }
 
@@ -104,7 +104,7 @@ func runWith(t *testing.T, agent *fakeAgent, src string, setup func(*Runner)) (R
 	}
 	var out bytes.Buffer
 	r := &Runner{LW: lw, Agent: agent, Out: &out, Recorded: []string{"gateway", "orders", "payments", "inventory"},
-		Poll: 50 * time.Millisecond, Reset: runtime.ResetRequest{Postgres: []string{"pg"}, Redis: "redis:6379", Kafka: true}}
+		Poll: 50 * time.Millisecond, Reset: runtime.ResetRequest{Databases: []string{"pg"}, Redis: "redis:6379", Kafka: true}}
 	if setup != nil {
 		setup(r)
 	}

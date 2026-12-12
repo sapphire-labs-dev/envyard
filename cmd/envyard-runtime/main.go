@@ -40,6 +40,7 @@ func main() {
 			kafka = strings.Split(k, ",")
 		}
 		a := runtime.NewAgent(env("NAMESPACE", "envyard"), kafka)
+		a.Registry = os.Getenv("SCHEMA_REGISTRY")
 		listen := env("LISTEN", fmt.Sprintf(":%d", runtime.AgentPort))
 		log.Printf("agent on %s (kafka: %v)", listen, kafka)
 		log.Fatal(http.ListenAndServe(listen, a.Handler()))

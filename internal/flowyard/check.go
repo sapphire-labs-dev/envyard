@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/sapphire-labs-dev/envyard/internal/contract"
+	"github.com/sapphire-labs-dev/envyard/internal/infra"
 	"github.com/sapphire-labs-dev/envyard/internal/jsonmatch"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 )
@@ -117,8 +118,9 @@ func (c *checker) sql(st Step) {
 	if s == nil {
 		return
 	}
-	if _, ok := s.Manifest.Requires.Infra["postgres"]; !ok {
-		c.err(st.Line, "[%s] has no database: it does not declare postgres in requires.infra", st.Service)
+	if _, _, ok := infra.DatabaseOf(s); !ok {
+		c.err(st.Line, "[%s] has no database: it does not declare %s in requires.infra", st.Service,
+			strings.Join(infra.Databases(), " or "))
 	}
 	if strings.TrimSpace(st.SQL) == "" {
 		c.err(st.Line, "the SQL is empty")
@@ -276,8 +278,19 @@ func (c *checker) message(line int, topic string, body any, m contract.Mode) {
 }
 
 func (c *checker) validateMessage(line int, topic string, body any, s *model.LoadedService, ev model.Event, m contract.Mode) {
+	if ev.Avro != "" {
+		schema, err := contract.LoadAvro(s.Resolve(ev.Avro))
+		if err != nil {
+			c.err(line, "%v", err)
+			return
+		}
+		for _, e := range contract.Validate(schema, jsonmatch.Blank(body), m) {
+			c.err(line, "message does not match the Avro schema of [%s] (%s): %s", s.Name, topic, e)
+		}
+		return
+	}
 	if ev.AsyncAPI == "" {
-		c.warn(line, "[%s] declares (%s) without asyncapi; the message cannot be validated", s.Name, topic)
+		c.warn(line, "[%s] declares (%s) without asyncapi or avro; the message cannot be validated", s.Name, topic)
 		return
 	}
 	doc, err := contract.LoadAsyncAPI(s.Resolve(ev.AsyncAPI))

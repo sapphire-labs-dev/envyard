@@ -324,3 +324,31 @@ Scenario: s
 		t.Errorf("a variable fits any type:\n%s", all)
 	}
 }
+
+func TestAvroMessagesAreChecked(t *testing.T) {
+	lw, err := load.Workspace(filepath.Join("..", "..", "examples", "ledger", "envyard-workspace.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, diags := flowyard.Parse("t.flowyard", `@flow('x')
+
+Scenario: s
+  When [KAFKA_MESSAGE] inputs to (payment-approved) with { "amount": "39.80", "approvedAt": "2026-12-12T10:00:00Z", "note": 5 }
+  Then [ledger] [KAFKA_MESSAGE] outputs to (entry-recorded) with { "kind": "OTHER", "note": null, "entryId": "$e", "typo": 1 }
+  Then [ledger] [SQL] query "SELECT 1"
+`)
+	diags = append(diags, flowyard.Check(lw, f)...)
+	var all strings.Builder
+	for _, d := range diags {
+		all.WriteString(d.String() + "\n")
+	}
+	for _, want := range []string{"t.flowyard:4: error: message does not match the Avro schema of [payments]", "missing required field 'paymentId'",
+		"$.amount: expected number", "$.note: expected string", `"OTHER" is not one of`, "unknown field 'typo'"} {
+		if !strings.Contains(all.String(), want) {
+			t.Errorf("missing %q in:\n%s", want, all.String())
+		}
+	}
+	if strings.Contains(all.String(), "missing required field 'note'") || strings.Contains(all.String(), "[SQL]") || len(diags) != 5 {
+		t.Errorf("diagnostics:\n%s", all.String())
+	}
+}

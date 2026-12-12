@@ -1,0 +1,10 @@
+{
+  "type": "record", "name": "EntryRecorded", "namespace": "com.acme.ledger",
+  "fields": [
+    { "name": "entryId", "type": "string" },
+    { "name": "paymentId", "type": "string" },
+    { "name": "amount", "type": { "type": "bytes", "logicalType": "decimal", "precision": 12, "scale": 2 } },
+    { "name": "kind", "type": { "type": "enum", "name": "Kind", "symbols": ["CREDIT", "DEBIT"] } },
+    { "name": "note", "type": ["null", "string"], "default": null }
+  ]
+}

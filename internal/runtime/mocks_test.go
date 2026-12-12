@@ -19,7 +19,7 @@ func TestRepliesTo(t *testing.T) {
 		{Topic: "y", ReplyTopic: "z", Reply: []byte(`{"from": "y"}`)},
 		{Topic: "x", ReplyTopic: "w", Reply: []byte(`{"from": "w"}`)},
 	}
-	got := repliesTo(mocks, rec)
+	got := repliesTo(mocks, rec, string(rec.Value), func(_ KafkaMock, b []byte) ([]byte, error) { return b, nil })
 	if len(got) != 2 || got[0].Topic != "w" || got[1].Topic != "z" {
 		t.Fatalf("replies = %+v", got)
 	}

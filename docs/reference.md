@@ -95,7 +95,7 @@ provides:
     openapi: api/openapi.yaml           # validates scenarios and generates a mock (Prism)
   events:                               # topics THIS service publishes
     - topic: payment-processed
-      asyncapi: api/asyncapi.yaml       # validates the messages of the scenarios
+      asyncapi: api/asyncapi.yaml       # validates the messages of the scenarios (or avro: see Avro messages)
 
 consumes:                               # topics THIS service reads
   - topic: refund-requested
@@ -139,17 +139,48 @@ Declaring what a service `consumes` (it needs `kafka` in `requires.infra`) makes
 - warn when planning if nothing in the flow publishes the topic: Kafka dependencies are not in
   `requires.services`, so the publisher has to be added (`--with`, or a `Then` about it).
 
+### Avro messages
+
+For Avro with a Schema Registry (Confluent's wire format), declare the schema instead of an AsyncAPI, and give
+the service the registry that comes with `kafka`:
+
+```yaml
+provides:
+  events:
+    - topic: payment-approved
+      avro: avro/payment-approved.avsc
+requires:
+  infra:
+    kafka:
+      env:
+        SPRING_KAFKA_BOOTSTRAP_SERVERS: "{{bootstrapServers}}"
+        SPRING_KAFKA_PROPERTIES_SCHEMA_REGISTRY_URL: "{{schemaRegistryUrl}}"
+```
+
+Scenarios stay in JSON. `check` validates them against the `.avsc`, and Envyard encodes what it publishes (the
+schema is registered as `<topic>-value`) and decodes what it reads with the schema each message says it has:
+
+- decimals are numbers (`39.80`), `timestamp-*` is RFC 3339 (`"2026-12-12T10:00:00Z"`), `date` is `"2026-12-12"`;
+- unions have no wrapper: `"note": "x"`, not `"note": { "string": "x" }`;
+- fields with a default may be left out of what Envyard publishes;
+- bytes that are not text are `base64:<data>`.
+
+An `.avsc` has to be self-contained; messages of services may use schema references. JSON Schema messages are
+read too; Protobuf is not supported yet. See [examples/ledger](../examples/ledger).
+
 ### Template outputs
 
 | Dependency | Outputs |
 |---|---|
 | `services.<x>` | `url` (`http://x:port`), `host`, `port` |
 | `infra.postgres` | `host`, `port`, `database`, `username`, `password`, `jdbcUrl`, `url` (`postgres://...`) |
-| `infra.kafka` | `bootstrapServers`, `host`, `port` |
+| `infra.mysql` | the same; `jdbcUrl` is `jdbc:mysql://...`, `url` is `mysql://...` |
+| `infra.kafka` | `bootstrapServers`, `host`, `port`, `schemaRegistryUrl` (`http://...`) |
 | `infra.redis` | `host`, `port`, `url` (`redis://...`) |
 
-A template with an unknown output is a validation error. `requires.infra.postgres` also accepts
-`database: <name>` (default: the service name).
+A template with an unknown output is a validation error. `requires.infra.postgres` and
+`requires.infra.mysql` also accept `database: <name>` (default: the service name). A service has one SQL
+database, so `[SQL]` instructions do not say which.
 
 ## The `.flowyard` format
 
@@ -304,9 +335,11 @@ Mock on (order-requested) with { "correlationId": "$id" } outputs to (order-resu
 ### Reuse and reset
 
 - Every scenario of a `@flow` shares the same environment.
+- Flows and scenarios run one at a time. A failed scenario does not stop the next one, and a flow that cannot be
+  deployed (e.g. a service that does not build) counts as failed and the next flow runs.
 - `@reset` (on the file or a scenario) or `--reset` cleans state before the scenario, without
   recreating anything:
-  - Postgres: `TRUNCATE ... RESTART IDENTITY CASCADE` on every table of every database of the flow,
+  - Postgres and MySQL: `TRUNCATE` (`RESTART IDENTITY CASCADE` on Postgres) on every table of every database of the flow,
     except migration history (Flyway, Liquibase, `schema_migrations`);
   - Redis: `FLUSHALL`;
   - Kafka: waits until **every consumer group has no lag**, so messages of the previous scenario do
@@ -341,7 +374,7 @@ entrypoint   = target of the first HTTP When; exposed on the host (hostPort) for
 - `--mock` on an **observed** service (the caller of an HTTP `Then` or the publisher of a Kafka
   `Then`) prints a warning: those checks will fail against a mock.
 - Every mocked service needs `mock.wiremock` or `provides.http.openapi`.
-- Postgres runs **one instance** with **one database per service**.
+- Postgres and MySQL run **one instance** each, with **one database per service**.
 
 ## What `check` verifies
 
@@ -358,13 +391,13 @@ entrypoint   = target of the first HTTP When; exposed on the host (hostPort) for
 | `responds`: the status is declared for the trigger's operation and the JSON matches it | error |
 | `responds`: `[svc]` is the target of the `When` | error |
 | Kafka `outputs`: the topic is in the `provides.events` of `svc` | error |
-| Kafka: the message matches the channel payload in the AsyncAPI (2.x or 3.x) | error |
+| Kafka: the message matches the channel payload in the AsyncAPI (2.x or 3.x), or the Avro schema | error |
 | Kafka `inputs`: a topic unknown to the catalog | warning |
 | `[from] ... inputs [to]`: `from` declares `to` in `requires.services` | error |
 | `Mock`: the operation exists, the status is declared and the JSON is a **complete**, valid response | error |
 | `Mock on`: both messages match the AsyncAPI; the one sent has the `required` fields | error |
 | a variable is captured before it is used | error |
-| `[SQL]`: the service declares `postgres` in `requires.infra` | error |
+| `[SQL]`: the service declares `postgres` or `mysql` in `requires.infra` | error |
 | `Then not` only with HTTP calls and Kafka messages; `Mock` only before the `When` | error |
 
 The contract is the source of truth: when the `payments` OpenAPI changes, scenarios that fell out of
@@ -383,7 +416,8 @@ date fail before anything runs.
 | Capability | Image | Notes |
 |---|---|---|
 | `postgres` | `postgres:16-alpine` | user and password `envyard`; one database per service |
-| `kafka` | Redpanda (dev-container mode) | Kafka API, light; topics are created on first use |
+| `mysql` | `mysql:8.4` | user and password `envyard`; one database per service. `BOOLEAN` columns are `0`/`1` |
+| `kafka` | Redpanda (dev-container mode) | Kafka API and Schema Registry, light; topics are created on first use |
 | `redis` | `redis:7-alpine` | |
 
 ## How scenarios are observed

@@ -51,8 +51,17 @@ type Capability interface {
 	Resources(databases []string) []k8s.Object
 }
 
+// Database is a capability with one logical SQL database per service: the [SQL] instructions work on it and a
+// reset empties it.
+type Database interface {
+	Capability
+	// URL is the connection URL of a service's database, as the agent uses it.
+	URL(service, database string) string
+}
+
 var all = map[string]Capability{
 	"postgres": postgres{},
+	"mysql":    mysql{},
 	"kafka":    kafka{},
 	"redis":    redis{},
 }
@@ -69,6 +78,36 @@ func Get(name string) (Capability, error) {
 		return c, nil
 	}
 	return nil, model.Errorf("unknown infra capability '%s'. Supported: %s", name, strings.Join(Names(), ", "))
+}
+
+// DatabaseOf returns the SQL database a service requires and its logical name. A service has at most one
+// (Validate makes sure), so [SQL] instructions need not say which.
+func DatabaseOf(s *model.LoadedService) (Database, string, bool) {
+	for _, name := range model.SortedKeys(s.Manifest.Requires.Infra) {
+		if db, ok := all[name].(Database); ok {
+			return db, DatabaseName(s.Name, s.Manifest.Requires.Infra[name].Database), true
+		}
+	}
+	return nil, "", false
+}
+
+// DatabaseName is the logical database of a service: the one it asks for, or its own name.
+func DatabaseName(service, database string) string {
+	if database != "" {
+		return database
+	}
+	return nonIdent.ReplaceAllString(service, "_")
+}
+
+// Databases lists the capabilities with SQL databases.
+func Databases() []string {
+	var out []string
+	for _, name := range Names() {
+		if _, ok := all[name].(Database); ok {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // Names lists the supported capabilities.
@@ -122,10 +161,7 @@ func (postgres) OutputNames() []string {
 }
 
 func (postgres) Outputs(service, database string) map[string]string {
-	db := database
-	if db == "" {
-		db = nonIdent.ReplaceAllString(service, "_")
-	}
+	db := DatabaseName(service, database)
 	return map[string]string{
 		"host":     pgHost,
 		"port":     fmt.Sprint(pgPort),
@@ -136,6 +172,8 @@ func (postgres) Outputs(service, database string) map[string]string {
 		"url":      fmt.Sprintf("postgres://%s:%s@%s:%d/%s", pgUser, pgPassword, pgHost, pgPort, db),
 	}
 }
+
+func (p postgres) URL(service, database string) string { return p.Outputs(service, database)["url"] }
 
 func (postgres) Resources(databases []string) []k8s.Object {
 	dbs := append([]string(nil), databases...)
@@ -155,6 +193,58 @@ func (postgres) Resources(databases []string) []k8s.Object {
 	}
 }
 
+type mysql struct{}
+
+const (
+	myHost     = "mysql"
+	myPort     = 3306
+	myUser     = "envyard"
+	myPassword = "envyard"
+)
+
+func (mysql) Name() string { return "mysql" }
+
+func (mysql) OutputNames() []string {
+	return []string{"database", "host", "jdbcUrl", "password", "port", "url", "username"}
+}
+
+func (mysql) Outputs(service, database string) map[string]string {
+	db := DatabaseName(service, database)
+	return map[string]string{
+		"host":     myHost,
+		"port":     fmt.Sprint(myPort),
+		"database": db,
+		"username": myUser,
+		"password": myPassword,
+		// the driver needs allowPublicKeyRetrieval for MySQL 8 passwords without TLS
+		"jdbcUrl": fmt.Sprintf("jdbc:mysql://%s:%d/%s?allowPublicKeyRetrieval=true&useSSL=false", myHost, myPort, db),
+		"url":     fmt.Sprintf("mysql://%s:%s@%s:%d/%s", myUser, myPassword, myHost, myPort, db),
+	}
+}
+
+func (m mysql) URL(service, database string) string { return m.Outputs(service, database)["url"] }
+
+func (mysql) Resources(databases []string) []k8s.Object {
+	dbs := append([]string(nil), databases...)
+	sort.Strings(dbs)
+	var init strings.Builder
+	for _, db := range dbs {
+		fmt.Fprintf(&init, "CREATE DATABASE `%s`;\n", db)
+	}
+	fmt.Fprintf(&init, "GRANT ALL PRIVILEGES ON *.* TO '%s'@'%%';\n", myUser)
+	// While it runs the init scripts MySQL does not listen on TCP, so the probe waits for them.
+	c := container(myHost, "mysql:8.4", myPort,
+		map[string]string{"MYSQL_USER": myUser, "MYSQL_PASSWORD": myPassword, "MYSQL_ROOT_PASSWORD": myPassword},
+		[]string{"--performance-schema=OFF", "--skip-log-bin", "--innodb-buffer-pool-size=64M"}, "768Mi")
+	c["volumeMounts"] = []any{k8s.Object{"name": "init", "mountPath": "/docker-entrypoint-initdb.d"}}
+	return []k8s.Object{
+		k8s.ConfigMap("mysql-init", "infra", map[string]string{"00-databases.sql": init.String()}),
+		k8s.Deployment(myHost, "infra", myHost, c,
+			[]any{k8s.Object{"name": "init", "configMap": k8s.Object{"name": "mysql-init"}}}, nil),
+		k8s.Service(myHost, "infra", myHost, myPort, myPort, 0),
+	}
+}
+
 type kafka struct{}
 
 const (
@@ -163,16 +253,24 @@ const (
 
 	// KafkaBootstrap is the in-cluster address of the Kafka capability.
 	KafkaBootstrap = "kafka:9092"
+
+	registryPort = 8081
+
+	// SchemaRegistryURL is the in-cluster address of the Schema Registry that comes with the Kafka capability.
+	SchemaRegistryURL = "http://kafka:8081"
 )
 
-func (kafka) Name() string          { return "kafka" }
-func (kafka) OutputNames() []string { return []string{"bootstrapServers", "host", "port"} }
+func (kafka) Name() string { return "kafka" }
+func (kafka) OutputNames() []string {
+	return []string{"bootstrapServers", "host", "port", "schemaRegistryUrl"}
+}
 
 func (kafka) Outputs(string, string) map[string]string {
 	return map[string]string{
-		"bootstrapServers": fmt.Sprintf("%s:%d", kafkaHost, kafkaPort),
-		"host":             kafkaHost,
-		"port":             fmt.Sprint(kafkaPort),
+		"bootstrapServers":  fmt.Sprintf("%s:%d", kafkaHost, kafkaPort),
+		"host":              kafkaHost,
+		"port":              fmt.Sprint(kafkaPort),
+		"schemaRegistryUrl": SchemaRegistryURL,
 	}
 }
 
@@ -184,12 +282,14 @@ func (kafka) Resources([]string) []k8s.Object {
 		"--memory", "512M",
 		"--kafka-addr", fmt.Sprintf("PLAINTEXT://0.0.0.0:%d", kafkaPort),
 		"--advertise-kafka-addr", fmt.Sprintf("PLAINTEXT://%s:%d", kafkaHost, kafkaPort),
+		"--schema-registry-addr", fmt.Sprintf("0.0.0.0:%d", registryPort),
 	}
 	c := container(kafkaHost, "docker.redpanda.com/redpandadata/redpanda:v24.2.7", kafkaPort, nil, args, "768Mi")
-	return []k8s.Object{
-		k8s.Deployment(kafkaHost, "infra", kafkaHost, c, nil, nil),
-		k8s.Service(kafkaHost, "infra", kafkaHost, kafkaPort, kafkaPort, 0),
-	}
+	svc := k8s.Service(kafkaHost, "infra", kafkaHost, kafkaPort, kafkaPort, 0)
+	spec := svc["spec"].(k8s.Object)
+	spec["ports"] = append(spec["ports"].([]any),
+		k8s.Object{"name": "registry", "port": registryPort, "targetPort": registryPort})
+	return []k8s.Object{k8s.Deployment(kafkaHost, "infra", kafkaHost, c, nil, nil), svc}
 }
 
 type redis struct{}
