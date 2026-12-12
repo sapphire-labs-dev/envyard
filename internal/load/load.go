@@ -138,6 +138,9 @@ type Result struct {
 // OK reports whether there are no errors.
 func (r Result) OK() bool { return len(r.Errors) == 0 }
 
+// imageTag is what registries accept as a tag.
+var imageTag = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
+
 var bucketName = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
 
 // Validate runs static checks over the manifests.
@@ -151,10 +154,17 @@ func Validate(lw *model.LoadedWorkspace) Result {
 	}
 	partitions := map[string]declared{} // topic -> who first said how many partitions it has
 
+	if t := lw.Workspace.Defaults.ImageTag; !imageTag.MatchString(t) {
+		errf("defaults.imageTag: '%s' is not a valid image tag", t)
+	}
 	for _, name := range lw.Names() {
 		s := lw.Services[name]
 		m := s.Manifest
 		p := name + ": "
+
+		if v := lw.Workspace.Services[name].Version; v != "" && !imageTag.MatchString(v) {
+			errf("services.%s.version: '%s' is not a valid image tag (letters, digits, '.', '_' and '-'); a branch goes in 'ref'", name, v)
+		}
 
 		seen := map[string]bool{}
 		for _, c := range m.Consumes {

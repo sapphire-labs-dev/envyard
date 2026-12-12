@@ -350,8 +350,9 @@ func (s *Server) operate(run *Run) (err error) {
 		if len(names) == 0 {
 			names = lw.Names()
 		}
-		if tag == "" {
-			tag = lw.Workspace.Defaults.ImageTag
+		tag, err := engine.PublishTag(lw, tag)
+		if err != nil {
+			return err
 		}
 		return eng.Publish(lw, names, tag)
 	}

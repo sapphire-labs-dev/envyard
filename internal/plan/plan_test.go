@@ -196,6 +196,38 @@ func TestPerServiceTag(t *testing.T) {
 	}
 }
 
+func TestVersionOfTheWorkspace(t *testing.T) {
+	lw := loadAcme(t)
+	lw.Workspace.Defaults.ImageTag = ""
+	lw.Workspace.ApplyDefaults()
+	ref := lw.Workspace.Services["payments"]
+	ref.Version = "6.0.1-SNAPSHOT"
+	lw.Workspace.Services["payments"] = ref
+	src := plan.Source{Flow: "checkout", Participants: []string{"payments", "inventory"}}
+	for _, c := range []struct {
+		opt                 plan.Options
+		payments, inventory string
+	}{
+		{plan.Options{}, "6.0.1-SNAPSHOT", "latest"},
+		{plan.Options{ImageTag: "2.0.0"}, "2.0.0", "2.0.0"},
+		{plan.Options{ImageTag: "2.0.0", Tags: map[string]string{"payments": "3"}}, "3", "2.0.0"},
+		{plan.Options{Local: []string{"payments"}}, plan.LocalTag, "latest"},
+	} {
+		p, err := plan.Make(lw, src, c.opt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a, b := p.Services[0].Image, p.Services[1].Image; a != "ghcr.io/acme/payments:"+c.payments || b != "ghcr.io/acme/inventory:"+c.inventory {
+			t.Errorf("%+v: %s and %s", c.opt, a, b)
+		}
+	}
+	ref.Version = "feature/jira-12345"
+	lw.Workspace.Services["payments"] = ref
+	if r := load.Validate(lw); len(r.Errors) != 1 || !strings.Contains(r.Errors[0], "a branch goes in 'ref'") {
+		t.Errorf("errors = %v", r.Errors)
+	}
+}
+
 func TestConsumersAndWhoFeedsThem(t *testing.T) {
 	lw, err := load.Workspace(filepath.Join("..", "..", "examples", "request-reply", "envyard-workspace.yaml"))
 	if err != nil {

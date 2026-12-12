@@ -3,6 +3,7 @@
 package engine
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -575,6 +576,16 @@ func ResetFor(p *plan.Plan) runtime.ResetRequest {
 	_, req.Kafka = p.Infra["kafka"]
 	_, req.S3 = p.Infra["s3"]
 	return req
+}
+
+// PublishTag is the tag to publish with. A default is only fine for the local registry: in a real one it would
+// replace the image that everybody else runs.
+func PublishTag(lw *model.LoadedWorkspace, tag string) (string, error) {
+	if tag == "" && !lw.Workspace.Registry.Local {
+		return "", model.Errorf("choose the tag to publish: without registry.local, '%s' would replace the image in the real registry",
+			lw.Workspace.Defaults.ImageTag)
+	}
+	return cmp.Or(tag, lw.Workspace.Defaults.ImageTag), nil
 }
 
 // Publish builds services and pushes repository:tag (to the local registry when the workspace has one).

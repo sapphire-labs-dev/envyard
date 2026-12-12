@@ -23,7 +23,7 @@ cluster:
   hostPort: 30080         # host port of the flow's entrypoint, for manual calls
 
 defaults:
-  imageTag: main          # tag of published images (override with --tag)
+  imageTag: latest        # tag of published images without a version (this is the default)
 
 registry:
   local: true             # run a local registry that kind uses as a mirror (see below)
@@ -31,7 +31,7 @@ registry:
 services:                 # name -> where its envyard.yaml lives
   gateway:  { path: services/gateway }                       # folder, relative to this file
   orders:   { repo: git@github.com:acme/orders.git }         # git repository, default branch
-  payments: { repo: https://github.com/acme/pay.git, ref: release-3, dir: services/payments }
+  payments: { repo: https://github.com/acme/pay.git, ref: release-3, dir: services/payments, version: 3.1.0 }
 ```
 
 - `path`: a folder relative to the workspace file.
@@ -40,6 +40,8 @@ services:                 # name -> where its envyard.yaml lives
   tag or a commit; the default is the remote's default branch. `dir` is the service folder inside the
   repository (monorepos). The manifest, the contracts and, with `--local`, the build all come from
   that checkout.
+- `version`: the tag of the published image to run, e.g. `1.4.2` or `6.0.1-SNAPSHOT`. `ref` chooses the manifest and the
+  contracts and `version` the image; Envyard assumes they match, so change them together. A `--local` build ignores it.
 - `--ref service=ref`, on any command, reads a git service at another ref. Run with `check`, it tells
   you before deploying anything whether another team's branch breaks your scenarios.
 - `--local service=folder` reads a service from a folder, such as your working copy with uncommitted
@@ -50,10 +52,12 @@ Flows are not listed in the workspace: they come from the `@flow('name')` of the
 ### Published images and the local registry
 
 A real service that is not built with `--local` runs its published image,
-`image.repository:<tag>`, where the tag comes from `--tag` or `defaults.imageTag`. You only build what
+`image.repository:<tag>`. The tag is, in this order: `--tag service=tag`, `--tag tag` (all of them), the `version` of
+the service in the workspace, `defaults.imageTag`, `latest`. You only build what
 you are changing; everything else comes from the other teams' CI.
 
 - `envyard publish <service...> | --all --tag <tag>` builds and pushes images (what each team's CI does).
+  Without `registry.local`, `--tag` is required, so that nobody replaces `latest` in the real registry by accident.
 - With `registry.local: true`, Envyard runs a `registry:2` container (`kind-registry`) on
   `localhost:5001` and configures the kind nodes to use it as a **mirror** of the catalog's image
   hosts (e.g. `ghcr.io`). Manifests keep saying `ghcr.io/acme/orders`; `publish` pushes to

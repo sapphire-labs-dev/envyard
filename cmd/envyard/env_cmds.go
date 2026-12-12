@@ -32,7 +32,7 @@ const flowArgs = "[.flowyard files or directories...]"
 const localHelp = "build these services here instead of using published images: 'orders', 'all', or " +
 	"'orders=../orders' to use a working copy (repeatable)"
 
-const tagHelp = "image tag of published services: 'pr-42' for all, 'payments=pr-42' for one (repeatable; default: defaults.imageTag)"
+const tagHelp = "image tag of published services: 'pr-42' for all, 'payments=pr-42' for one (repeatable; default: the service's version in the workspace, then defaults.imageTag)"
 
 // options turns the flags into plan options; --tag accepts a default tag and svc=tag overrides.
 func (f *planFlags) options() plan.Options {
@@ -367,8 +367,8 @@ func publishCmd() *cobra.Command {
 			if len(args) == 0 {
 				return model.Errorf("name the services to publish, or use --all (known: %s)", strings.Join(lw.Names(), ", "))
 			}
-			if tag == "" {
-				tag = lw.Workspace.Defaults.ImageTag
+			if tag, err = engine.PublishTag(lw, tag); err != nil {
+				return err
 			}
 			if err := newEngine().Publish(lw, args, tag); err != nil {
 				return err
@@ -377,7 +377,7 @@ func publishCmd() *cobra.Command {
 			return nil
 		},
 	}
-	c.Flags().StringVar(&tag, "tag", "", "image tag (default: defaults.imageTag)")
+	c.Flags().StringVar(&tag, "tag", "", "image tag (required without registry.local; default: defaults.imageTag)")
 	c.Flags().BoolVar(&all, "all", false, "publish every service of the catalog")
 	return c
 }

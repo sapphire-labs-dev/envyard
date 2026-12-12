@@ -43,7 +43,7 @@
     if (kind === 'down' && !confirm(`Delete the cluster '${workspace.cluster}'? Everything in it will be lost.`)) return;
     try {
       const req = { kind, flow, local, reset, skipBuild, skipDeploy, tags: pairs(tag, ''), refs: pairs(refs) };
-      if (kind === 'publish') { req.services = local; req.tag = tag || workspace.imageTag; req.tags = {}; }
+      if (kind === 'publish') { req.services = local; req.tag = tag; req.tags = {}; }
       const run = await post('/api/runs', req);
       current = run.id;
       onchange?.();
@@ -86,7 +86,7 @@
         {#if kind !== 'publish'}<span class="hint">The others use their published images.</span>{/if}
       </div>
       <label class="field"><span class="label">{kind === 'publish' ? 'Tag' : 'Image tag'}</span>
-        <input class="input" bind:value={tag} placeholder={kind === 'publish' ? workspace.imageTag : `${workspace.imageTag}  or  payments=pr-42`} />
+        <input class="input" bind:value={tag} placeholder={kind !== 'publish' ? 'payments=1.4.2' : workspace.registry ? workspace.imageTag : 'required'} />
       </label>
     {/if}
 

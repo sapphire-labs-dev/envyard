@@ -2,6 +2,7 @@
 package plan
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"sort"
@@ -92,7 +93,7 @@ type Options struct {
 	Local    []string // may contain "all"
 	With     []string
 	Mock     []string
-	ImageTag string            // overrides workspace defaults.imageTag
+	ImageTag string            // overrides the versions of the workspace and its defaults.imageTag
 	Tags     map[string]string // per-service tag (e.g. payments=pr-42), wins over ImageTag
 }
 
@@ -155,20 +156,13 @@ func Make(lw *model.LoadedWorkspace, src Source, opt Options) (*Plan, error) {
 			return nil, model.Errorf("--tag %s=...: %v", name, err)
 		}
 	}
-	tag := lw.Workspace.Defaults.ImageTag
-	if opt.ImageTag != "" {
-		tag = opt.ImageTag
-	}
 	for _, s := range real {
 		mode := Image
 		if slices.Contains(local, s) {
 			mode = Local
 		}
-		t := tag
-		if st, ok := opt.Tags[s]; ok {
-			t = st
-		}
-		img, err := imageFor(s, lw.MustService(s).Manifest, mode, t)
+		tag := cmp.Or(opt.Tags[s], opt.ImageTag, lw.Workspace.Services[s].Version, lw.Workspace.Defaults.ImageTag)
+		img, err := imageFor(s, lw.MustService(s).Manifest, mode, tag)
 		if err != nil {
 			return nil, err
 		}

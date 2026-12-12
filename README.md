@@ -155,10 +155,10 @@ as a mirror of `ghcr.io`. Publish the images once (this simulates each team's CI
 the service you are working on:
 
 ```bash
-envyard publish --all --tag main                  # builds and publishes the 5 services
+envyard publish --all                             # builds and publishes the 5 services
 envyard test --local orders                       # orders from your folder; the rest from the registry
 envyard publish payments --tag pr-42              # "the payments team opened a pull request"
-envyard test --tag payments=pr-42 --local orders  # your orders against that PR's payments (rest: main)
+envyard test --tag payments=pr-42 --local orders  # your orders against that PR's payments (rest: latest)
 ```
 
 If an image is not published, Envyard says so before deploying and suggests `publish` or `--local`.

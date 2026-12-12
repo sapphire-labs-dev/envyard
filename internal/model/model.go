@@ -55,6 +55,8 @@ type ServiceRef struct {
 	Repo string `yaml:"repo"` // git URL (https, ssh or file://)
 	Ref  string `yaml:"ref"`  // branch, tag or commit; default: the remote's default branch
 	Dir  string `yaml:"dir"`  // folder inside the repo (monorepos); default: the root
+	// Version is the tag of the published image that runs; default: defaults.imageTag.
+	Version string `yaml:"version"`
 }
 
 // ApplyDefaults fills optional fields.
@@ -66,7 +68,7 @@ func (w *Workspace) ApplyDefaults() {
 		w.Cluster.HostPort = 30080
 	}
 	if w.Defaults.ImageTag == "" {
-		w.Defaults.ImageTag = "main"
+		w.Defaults.ImageTag = "latest"
 	}
 	if w.Services == nil {
 		w.Services = map[string]ServiceRef{}

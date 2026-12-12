@@ -7,7 +7,7 @@ cluster:
   hostPort: 30080
 
 defaults:
-  imageTag: main
+  imageTag: latest
 
 # Simulates the company registry: Envyard runs a local registry (localhost:5001) and kind uses it
 # as a mirror of the image hosts (ghcr.io). Publish with `envyard publish`.
