@@ -27,10 +27,19 @@ type AgentClient struct {
 
 // NewAgentClient points at base (e.g. http://127.0.0.1:54321).
 func NewAgentClient(base string) *AgentClient {
-	return &AgentClient{Base: strings.TrimRight(base, "/"), http: &http.Client{Timeout: 60 * time.Second}}
+	return &AgentClient{Base: strings.TrimRight(base, "/"), http: &http.Client{}}
 }
 
+// callTimeout is how long the agent has to answer, on top of what it was asked to wait for.
+const callTimeout = 60 * time.Second
+
 func (c *AgentClient) do(method, path string, in, out any) error {
+	return c.doFor(callTimeout, method, path, in, out)
+}
+
+func (c *AgentClient) doFor(timeout time.Duration, method, path string, in, out any) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
@@ -39,7 +48,7 @@ func (c *AgentClient) do(method, path string, in, out any) error {
 		}
 		body = bytes.NewReader(b)
 	}
-	req, err := http.NewRequest(method, c.Base+path, body)
+	req, err := http.NewRequestWithContext(ctx, method, c.Base+path, body)
 	if err != nil {
 		return err
 	}
@@ -66,7 +75,7 @@ func (c *AgentClient) do(method, path string, in, out any) error {
 // HTTP makes the agent call a service inside the cluster.
 func (c *AgentClient) HTTP(a runtime.HTTPAction) (runtime.HTTPResult, error) {
 	var r runtime.HTTPResult
-	err := c.do(http.MethodPost, "/http", a, &r)
+	err := c.doFor(a.Timeout()+callTimeout, http.MethodPost, "/http", a, &r)
 	return r, err
 }
 

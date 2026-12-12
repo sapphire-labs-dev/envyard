@@ -80,6 +80,7 @@ type Service struct {
 	Image      *Image            `yaml:"image"`
 	Port       int               `yaml:"port"`
 	Health     string            `yaml:"health"`
+	Worker     bool              `yaml:"worker"` // no HTTP port: it only talks to its infrastructure (e.g. Kafka)
 	Resources  Resources         `yaml:"resources"`
 	Env        map[string]string `yaml:"env"`
 	Provides   Provides          `yaml:"provides"`
@@ -148,7 +149,7 @@ type Mock struct {
 
 // ApplyDefaults fills optional fields.
 func (s *Service) ApplyDefaults() {
-	if s.Port == 0 {
+	if s.Port == 0 && !s.Worker {
 		s.Port = 8080
 	}
 	if s.Resources.Memory == "" {

@@ -40,6 +40,19 @@ type HTTPAction struct {
 	Method  string          `json:"method"`
 	Path    string          `json:"path"`
 	Body    json.RawMessage `json:"body,omitempty"`
+	// TimeoutMS is how long to wait for the response; 0 means DefaultHTTPTimeout.
+	TimeoutMS int64 `json:"timeoutMs,omitempty"`
+}
+
+// DefaultHTTPTimeout is how long an HTTPAction waits for the response unless it says otherwise.
+const DefaultHTTPTimeout = 30 * time.Second
+
+// Timeout is how long the action waits for the response.
+func (a HTTPAction) Timeout() time.Duration {
+	if a.TimeoutMS > 0 {
+		return time.Duration(a.TimeoutMS) * time.Millisecond
+	}
+	return DefaultHTTPTimeout
 }
 
 // HTTPResult is the response of an HTTPAction.

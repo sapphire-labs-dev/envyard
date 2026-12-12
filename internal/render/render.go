@@ -68,7 +68,7 @@ func Render(lw *model.LoadedWorkspace, p *plan.Plan, opt Options) ([]k8s.Object,
 		if err != nil {
 			return nil, err
 		}
-		if opt.RuntimeImage != "" {
+		if opt.RuntimeImage != "" && !s.Manifest.Worker {
 			objs = withProxy(objs, s, opt.RuntimeImage, nodePort)
 		}
 		out = append(out, objs...)
@@ -141,6 +141,9 @@ func ResolveEnv(lw *model.LoadedWorkspace, s *model.LoadedService) (map[string]s
 
 func realService(lw *model.LoadedWorkspace, s *model.LoadedService, ps plan.Service, nodePort int, opt Options) ([]k8s.Object, error) {
 	m := s.Manifest
+	if m.Worker {
+		return worker(lw, s, ps, opt)
+	}
 	probe := k8s.Object{"tcpSocket": k8s.Object{"port": m.Port}}
 	if m.Health != "" {
 		probe = k8s.Object{"httpGet": k8s.Object{"path": m.Health, "port": m.Port}}
@@ -164,14 +167,42 @@ func realService(lw *model.LoadedWorkspace, s *model.LoadedService, ps plan.Serv
 	if len(env) > 0 {
 		c["env"] = k8s.EnvList(env)
 	}
-	var ann map[string]string
-	if ps.Mode == plan.Local && opt.BuildID != "" {
-		ann = map[string]string{"envyard.io/build-id": opt.BuildID}
-	}
 	return []k8s.Object{
-		k8s.Deployment(s.Name, "service", s.Name, c, nil, ann),
+		k8s.Deployment(s.Name, "service", s.Name, c, nil, buildAnnotation(ps, opt)),
 		k8s.Service(s.Name, "service", s.Name, m.Port, m.Port, nodePort),
 	}, nil
+}
+
+// workerReadySeconds is how long a worker has to stay up to count as ready: without a port there is nothing
+// to probe, and one that crashes on startup must fail the rollout.
+const workerReadySeconds = 5
+
+// worker is a real service without an HTTP port: no probe, no Service and no proxy.
+func worker(lw *model.LoadedWorkspace, s *model.LoadedService, ps plan.Service, opt Options) ([]k8s.Object, error) {
+	env, err := ResolveEnv(lw, s)
+	if err != nil {
+		return nil, err
+	}
+	c := k8s.Object{
+		"name":            s.Name,
+		"image":           ps.Image,
+		"imagePullPolicy": pullPolicy(ps.Mode),
+		"resources":       k8s.Resources(s.Manifest.Resources.Memory, s.Manifest.Resources.CPU),
+	}
+	if len(env) > 0 {
+		c["env"] = k8s.EnvList(env)
+	}
+	d := k8s.Deployment(s.Name, "service", s.Name, c, nil, buildAnnotation(ps, opt))
+	d["spec"].(k8s.Object)["minReadySeconds"] = workerReadySeconds
+	return []k8s.Object{d}, nil
+}
+
+// buildAnnotation makes a new local build roll the pods.
+func buildAnnotation(ps plan.Service, opt Options) map[string]string {
+	if ps.Mode == plan.Local && opt.BuildID != "" {
+		return map[string]string{"envyard.io/build-id": opt.BuildID}
+	}
+	return nil
 }
 
 // pullPolicy keeps local builds, which are loaded into the nodes, and pulls published tags again on every

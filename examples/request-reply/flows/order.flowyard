@@ -1,0 +1,18 @@
+# Request-reply over Kafka. orders-api holds the HTTP request until its reply comes back:
+#   orders-api -> (order-requested) -> stock -> (stock-reserved) -> billing -> (order-result) -> orders-api
+# The Then lines about stock and billing are also what makes them run for real.
+@flow('order')
+@timeout('15s')
+
+Scenario: confirmed order
+  When [HTTP] POST /orders inputs [orders-api] with { "sku": "SKU-1", "quantity": 2 }
+  Then [orders-api] [KAFKA_MESSAGE] outputs to (order-requested) with { "sku": "SKU-1", "correlationId": "*" }
+  Then [stock] [KAFKA_MESSAGE] outputs to (stock-reserved) with { "status": "RESERVED", "correlationId": "*" }
+  Then [billing] [KAFKA_MESSAGE] outputs to (order-result) with { "status": "CONFIRMED", "correlationId": "*" }
+  Then [orders-api] [HTTP] responds 200 with { "status": "CONFIRMED" }
+
+@reset
+Scenario: rejected order
+  When [HTTP] POST /orders inputs [orders-api] with { "sku": "SKU-1", "quantity": 500 }
+  Then [stock] [KAFKA_MESSAGE] outputs to (stock-reserved) with { "status": "OUT_OF_STOCK" }
+  Then [orders-api] [HTTP] responds 200 with { "status": "REJECTED" }

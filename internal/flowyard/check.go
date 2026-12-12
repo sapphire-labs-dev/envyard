@@ -60,6 +60,14 @@ func (c *checker) service(line int, name string) *model.LoadedService {
 	return s
 }
 
+// hasHTTP reports an HTTP line about a worker.
+func (c *checker) hasHTTP(line int, s *model.LoadedService) bool {
+	if s.Manifest.Worker {
+		c.err(line, "[%s] is a worker (worker: true): it has no HTTP port", s.Name)
+	}
+	return !s.Manifest.Worker
+}
+
 func (c *checker) step(st Step, sc *Scenario) {
 	switch st.Kind {
 	case HTTPRequest:
@@ -79,7 +87,7 @@ func (c *checker) step(st Step, sc *Scenario) {
 
 func (c *checker) httpMock(st Step) {
 	s := c.service(st.Line, st.Service)
-	if s == nil {
+	if s == nil || !c.hasHTTP(st.Line, s) {
 		return
 	}
 	op := c.operation(st.Line, s, st.Method, st.Path)
@@ -140,7 +148,7 @@ func (c *checker) httpRequest(st Step) {
 				"so it cannot call it in the environment", st.Service, st.Target)
 		}
 	}
-	if target == nil {
+	if target == nil || !c.hasHTTP(st.Line, target) {
 		return
 	}
 	op := c.operation(st.Line, target, st.Method, st.Path)

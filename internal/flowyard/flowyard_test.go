@@ -219,3 +219,19 @@ func TestDiscoverSkipsTestdataAndFindsExample(t *testing.T) {
 		t.Fatalf("files = %v", files)
 	}
 }
+
+func TestWorkerHasNoHTTP(t *testing.T) {
+	lw, err := load.Workspace(filepath.Join("..", "..", "examples", "request-reply", "envyard-workspace.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, diags := flowyard.Parse("t.flowyard", `@flow('x')
+
+Scenario: calls a worker
+  When [HTTP] POST /x inputs [stock]
+`)
+	diags = append(diags, flowyard.Check(lw, f)...)
+	if len(diags) != 1 || diags[0].Warning || !strings.Contains(diags[0].Msg, "[stock] is a worker") {
+		t.Fatalf("diags = %v", diags)
+	}
+}

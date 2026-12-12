@@ -335,12 +335,16 @@ func (e *Engine) run(lw *model.LoadedWorkspace, fl *flowyard.Flow, p *plan.Plan,
 		return runner.Result{}, err
 	}
 	defer stop()
-	var recorded []string
+	var recorded, workers []string
 	for _, s := range p.Services {
-		recorded = append(recorded, s.Name) // every service, real or mock, is behind a proxy
+		if lw.MustService(s.Name).Manifest.Worker {
+			workers = append(workers, s.Name)
+		} else {
+			recorded = append(recorded, s.Name) // every other service, real or mock, is behind a proxy
+		}
 	}
 	r := &runner.Runner{LW: lw, Agent: runner.NewAgentClient(base), Out: e.out(),
-		Recorded: recorded, ResetAll: reset, Reset: ResetFor(p),
+		Recorded: recorded, Workers: workers, ResetAll: reset, Reset: ResetFor(p),
 		Progress: func(pr runner.Progress) { e.emit(Event{Type: "progress", Flow: fl.Name, Progress: &pr}) }}
 	res := r.RunFlow(fl)
 	var failed error

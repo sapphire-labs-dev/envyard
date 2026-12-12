@@ -24,10 +24,14 @@ type Agent struct {
 	Namespace string
 	Kafka     []string // bootstrap servers; empty when the flow has no Kafka
 
-	http *http.Client
+	http    *http.Client // proxies' admin API
+	actions *http.Client // scenario actions: each one has its own timeout
 
 	mu    sync.Mutex
 	marks map[string]map[int32]int64 // topic -> partition -> offset at mark time
+
+	resetMu sync.Mutex // one reset at a time
+	lag     lagTracker
 }
 
 // NewAgent creates an agent.
@@ -36,6 +40,7 @@ func NewAgent(namespace string, kafka []string) *Agent {
 		Namespace: namespace,
 		Kafka:     kafka,
 		http:      &http.Client{Timeout: 30 * time.Second},
+		actions:   &http.Client{},
 		marks:     map[string]map[int32]int64{},
 	}
 }
@@ -75,7 +80,9 @@ func (a *Agent) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	if len(act.Body) > 0 {
 		body = bytes.NewReader(act.Body)
 	}
-	req, err := http.NewRequestWithContext(r.Context(), act.Method, url, body)
+	ctx, cancel := context.WithTimeout(r.Context(), act.Timeout())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, act.Method, url, body)
 	if err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return
@@ -84,13 +91,21 @@ func (a *Agent) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := a.http.Do(req)
+	resp, err := a.actions.Do(req)
+	if errors.Is(err, context.DeadlineExceeded) {
+		fail(w, http.StatusGatewayTimeout, fmt.Errorf("%s %s: no response after %s", act.Method, url, act.Timeout()))
+		return
+	}
 	if err != nil {
 		fail(w, http.StatusBadGateway, fmt.Errorf("%s %s: %w", act.Method, url, err))
 		return
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	if errors.Is(err, context.DeadlineExceeded) {
+		fail(w, http.StatusGatewayTimeout, fmt.Errorf("%s %s: the response did not end after %s", act.Method, url, act.Timeout()))
+		return
+	}
 	writeJSON(w, http.StatusOK, HTTPResult{Status: resp.StatusCode, Body: string(b)})
 }
 

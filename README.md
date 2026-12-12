@@ -234,4 +234,5 @@ internal/runner      runs the scenarios against a deployed flow
 internal/report      HTML and JUnit reports
 internal/execx       kind, kubectl, docker, image builds
 examples/acme        5 Spring Boot services + flows/checkout.flowyard and flows/orders.flowyard
+examples/request-reply  HTTP request that waits for a reply over Kafka, with port-less workers (Go)
 ```

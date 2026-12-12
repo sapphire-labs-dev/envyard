@@ -1,0 +1,26 @@
+apiVersion: envyard.io/v1alpha1
+kind: Service
+name: billing
+
+image:
+  build:
+    type: dockerfile
+    dockerfile: ../../app/Dockerfile
+    context: ../../app
+
+worker: true # only Kafka: no HTTP port
+resources: { memory: 64Mi }
+
+env:
+  ROLE: billing
+
+provides:
+  events:
+    - topic: order-result
+      asyncapi: api/asyncapi.yaml
+
+requires:
+  infra:
+    kafka:
+      env:
+        KAFKA_BROKERS: "{{bootstrapServers}}"

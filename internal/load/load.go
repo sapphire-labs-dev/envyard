@@ -160,6 +160,10 @@ func Validate(lw *model.LoadedWorkspace) Result {
 			}
 		}
 
+		if m.Worker && (m.Port != 0 || m.Health != "" || m.Provides.HTTP != nil || m.Mock.WireMock != "") {
+			errf("%sa worker has no HTTP port: remove port, health, provides.http and mock, or 'worker: true'", p)
+		}
+
 		for _, cap := range model.SortedKeys(m.Requires.Infra) {
 			c, ok := infra.Find(cap)
 			if !ok {
@@ -169,8 +173,10 @@ func Validate(lw *model.LoadedWorkspace) Result {
 			checkTemplates(&r, p+"requires.infra."+cap, m.Requires.Infra[cap].Env, c.OutputNames())
 		}
 		for _, dep := range model.SortedKeys(m.Requires.Services) {
-			if _, ok := lw.Services[dep]; !ok {
+			if d, ok := lw.Services[dep]; !ok {
 				errf("%srequires.services.%s: not in the workspace catalog", p, dep)
+			} else if d.Manifest.Worker {
+				errf("%srequires.services.%s: it is a worker, it has no HTTP port to call", p, dep)
 			}
 			if dep == name {
 				errf("%sa service cannot require itself", p)

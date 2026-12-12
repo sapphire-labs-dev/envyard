@@ -1,0 +1,26 @@
+apiVersion: envyard.io/v1alpha1
+kind: Service
+name: stock
+
+image:
+  build:
+    type: dockerfile
+    dockerfile: ../../app/Dockerfile
+    context: ../../app
+
+worker: true # only Kafka: no HTTP port
+resources: { memory: 64Mi }
+
+env:
+  ROLE: stock
+
+provides:
+  events:
+    - topic: stock-reserved
+      asyncapi: api/asyncapi.yaml
+
+requires:
+  infra:
+    kafka:
+      env:
+        KAFKA_BROKERS: "{{bootstrapServers}}"

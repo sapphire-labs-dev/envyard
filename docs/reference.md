@@ -84,6 +84,7 @@ image:
 
 port: 8080
 health: /actuator/health                # HTTP readiness probe (optional)
+# worker: true                          # no HTTP port at all (see Workers); replaces port and health
 resources: { memory: 512Mi, cpu: 500m } # limits; requests are half of them
 
 env:                                    # static environment variables
@@ -114,6 +115,13 @@ mock:
 ```
 
 Any language works: you say which environment variable receives which value.
+
+### Workers
+
+A service that only reads and writes messages may have no HTTP port. Say so with `worker: true`, instead of
+`port` and `health`: Envyard does not probe it (it is ready after staying up for 5s) and puts no proxy in
+front of it. A worker cannot be called, mocked or listed in `requires.services`; its messages are checked
+as usual. See [examples/request-reply](../examples/request-reply).
 
 ### Template outputs
 
@@ -211,7 +219,10 @@ comment   := "#" to the end of the line
 
 ### Execution and timing
 
-- The `When` is the **trigger**: it runs once.
+- The `When` is the **trigger**: it runs once. An HTTP trigger waits 30s for the response, or `@timeout` when
+  that is longer.
+- If the trigger fails (e.g. no response in time), every `Then` is checked once and the report still shows
+  what happened, so you can see where the flow stopped.
 - Every `Then` is a **check with a timeout** (default 10s; `@timeout('30s')` on the file or the
   scenario). The order of `Then` lines is only for reading: parallel calls pass.
 - At the trigger, Envyard notes the position of every Kafka topic and clears the proxies'
@@ -236,7 +247,9 @@ comment   := "#" to the end of the line
     except migration history (Flyway, Liquibase, `schema_migrations`);
   - Redis: `FLUSHALL`;
   - Kafka: waits until **every consumer group has no lag**, so messages of the previous scenario do
-    not leak into the next one. Topics and groups are kept.
+    not leak into the next one. Topics and groups are kept. Lag that nobody is consuming does not block the
+    reset: groups without members, and partitions where a group never committed (a consumer that starts at
+    the latest offset), are given up after 6s without progress.
 
 ## How a flow is planned
 

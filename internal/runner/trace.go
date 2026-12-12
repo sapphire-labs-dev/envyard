@@ -121,7 +121,8 @@ func (r *Runner) publisher(s *flowyard.Scenario, topic string) string {
 		}
 	}
 	for _, name := range r.LW.Names() {
-		if _, ok := r.LW.Services[name].Manifest.PublishesTopic(topic); ok && slices.Contains(r.Recorded, name) {
+		if _, ok := r.LW.Services[name].Manifest.PublishesTopic(topic); ok &&
+			(slices.Contains(r.Recorded, name) || slices.Contains(r.Workers, name)) {
 			return name
 		}
 	}

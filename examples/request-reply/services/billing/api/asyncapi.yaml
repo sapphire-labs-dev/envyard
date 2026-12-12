@@ -1,0 +1,17 @@
+asyncapi: 3.0.0
+info:
+  title: billing events
+  version: 0.0.1
+channels:
+  orderResult:
+    address: order-result
+    messages:
+      orderResult:
+        payload:
+          type: object
+          required: [correlationId, sku, quantity, status]
+          properties:
+            correlationId: { type: string }
+            sku: { type: string }
+            quantity: { type: integer }
+            status: { type: string, enum: [CONFIRMED, REJECTED] }

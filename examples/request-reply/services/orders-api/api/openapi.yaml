@@ -1,0 +1,37 @@
+openapi: 3.0.3
+info:
+  title: orders-api
+  version: 0.0.1
+paths:
+  /orders:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sku, quantity]
+              properties:
+                sku: { type: string }
+                quantity: { type: integer }
+      responses:
+        "200":
+          description: The order was handled by stock and billing
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  correlationId: { type: string }
+                  sku: { type: string }
+                  quantity: { type: integer }
+                  status: { type: string, enum: [CONFIRMED, REJECTED] }
+        "504":
+          description: No reply on order-result in time
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error: { type: string }

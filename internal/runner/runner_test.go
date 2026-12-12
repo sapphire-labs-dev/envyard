@@ -3,20 +3,25 @@ package runner
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/sapphire-labs-dev/envyard/internal/flowyard"
 	"github.com/sapphire-labs-dev/envyard/internal/load"
+	"github.com/sapphire-labs-dev/envyard/internal/model"
 	"github.com/sapphire-labs-dev/envyard/internal/runtime"
 )
 
 // fakeAgent simulates the cluster: the trigger produces some records/messages.
 type fakeAgent struct {
 	onHTTP   func(a runtime.HTTPAction) runtime.HTTPResult
+	httpErr  error // HTTP actions fail with it
+	actions  []runtime.HTTPAction
 	records  map[string][]runtime.Record
 	messages map[string][]runtime.Message
 	rows     map[string][]map[string]any // SQL -> rows
@@ -42,6 +47,10 @@ func (f *fakeAgent) Reset(req runtime.ResetRequest) error {
 
 func (f *fakeAgent) HTTP(a runtime.HTTPAction) (runtime.HTTPResult, error) {
 	f.calls = append(f.calls, "http "+a.Method+" "+a.Service+a.Path)
+	f.actions = append(f.actions, a)
+	if f.httpErr != nil {
+		return runtime.HTTPResult{}, f.httpErr
+	}
 	return f.onHTTP(a), nil
 }
 func (f *fakeAgent) Produce(topic string, _ json.RawMessage) error {
@@ -79,10 +88,7 @@ func run(t *testing.T, agent *fakeAgent, src string) (Result, string) {
 
 func runWith(t *testing.T, agent *fakeAgent, src string, setup func(*Runner)) (Result, string) {
 	t.Helper()
-	lw, err := load.Workspace(filepath.Join("..", "..", "examples", "acme", "envyard-workspace.yaml"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	lw := mustLoad(t)
 	f, diags := flowyard.Parse("t.flowyard", src)
 	if len(diags) > 0 {
 		t.Fatal(diags)
@@ -289,4 +295,60 @@ func TestProgressReportsEveryLine(t *testing.T) {
 	if len(lines) == 0 {
 		t.Error("no line updates")
 	}
+}
+
+// A trigger that never answers is when the trace matters most: it shows where the flow stopped.
+func TestFailedTriggerIsStillCheckedAndTraced(t *testing.T) {
+	a := happyAgent()
+	a.httpErr = errors.New("no response after 30s")
+	a.messages = map[string][]runtime.Message{} // payments never published
+	src := strings.Replace(flow, "Before Flow:\n  [HTTP] PUT /inventory/SKU-1 inputs [inventory] with { \"available\": 10, \"unitPrice\": 19.90 }\n", "", 1)
+	start := time.Now()
+	res, out := run(t, a, src)
+	if res.Failed != 1 {
+		t.Fatalf("result %+v\n%s", res, out)
+	}
+	if time.Since(start) > 250*time.Millisecond {
+		t.Errorf("the checks run once after a failed trigger, they must not wait for the timeout (%s)", time.Since(start))
+	}
+	c := res.Cases[0]
+	if !strings.Contains(c.Failures[0], "When (line 5): no response after 30s") {
+		t.Errorf("the trigger's error must come first: %v", c.Failures)
+	}
+	var ok []bool
+	for _, s := range c.Steps {
+		ok = append(ok, s.OK)
+	}
+	// When, gateway -> orders, orders -> payments, payments -> topic, gateway responds
+	if want := []bool{false, true, true, false, false}; !slices.Equal(ok, want) {
+		t.Errorf("steps = %v, want %v\n%s", ok, want, out)
+	}
+	if len(c.Events) != 2 {
+		t.Errorf("events = %+v", c.Events)
+	}
+	if !strings.Contains(out, "[gateway] did not respond") || strings.Contains(out, "waited") {
+		t.Errorf("output:\n%s", out)
+	}
+}
+
+func TestTriggerWaitsAsLongAsTheChecks(t *testing.T) {
+	for timeout, want := range map[time.Duration]time.Duration{10 * time.Second: 30 * time.Second, 45 * time.Second: 45 * time.Second} {
+		a := happyAgent()
+		r := &Runner{LW: mustLoad(t), Agent: a}
+		if _, err := r.act(flowyard.Step{Kind: flowyard.HTTPRequest, Target: "gateway"}, timeout); err != nil {
+			t.Fatal(err)
+		}
+		if got := a.actions[0].Timeout(); got != want {
+			t.Errorf("@timeout %s: the trigger waits %s, want %s", timeout, got, want)
+		}
+	}
+}
+
+func mustLoad(t *testing.T) *model.LoadedWorkspace {
+	t.Helper()
+	lw, err := load.Workspace(filepath.Join("..", "..", "examples", "acme", "envyard-workspace.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lw
 }

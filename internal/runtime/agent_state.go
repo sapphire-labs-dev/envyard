@@ -137,6 +137,8 @@ func (a *Agent) handleReset(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.Kafka && len(a.Kafka) > 0 {
+		a.resetMu.Lock()
+		defer a.resetMu.Unlock()
 		if err := a.waitNoLag(ctx); err != nil {
 			fail(w, http.StatusBadGateway, fmt.Errorf("reset kafka: %w", err))
 			return
@@ -185,8 +187,8 @@ func flushRedis(ctx context.Context, addr string) error {
 	return nil
 }
 
-// waitNoLag waits until every consumer group has consumed everything: messages of the previous scenario
-// must not leak into the next one. Groups are kept (deleting them would fail while services are connected).
+// waitNoLag waits until every consumer group has consumed everything it is going to (see lagTracker): messages
+// of the previous scenario must not leak into the next one. Groups are kept (deleting them would fail while services are connected).
 func (a *Agent) waitNoLag(ctx context.Context) error {
 	cl, err := a.client()
 	if err != nil {
@@ -203,12 +205,7 @@ func (a *Agent) waitNoLag(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		var behind []string
-		for _, g := range lags.Sorted() {
-			if g.Error() == nil && g.Lag.Total() > 0 {
-				behind = append(behind, fmt.Sprintf("%s (%d)", g.Group, g.Lag.Total()))
-			}
-		}
+		behind := a.lag.behind(lagParts(lags), time.Now())
 		if len(behind) == 0 {
 			return nil
 		}

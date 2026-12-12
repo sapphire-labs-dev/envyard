@@ -140,3 +140,34 @@ func find(t *testing.T, objs []k8s.Object, kind, name string) k8s.Object {
 	t.Fatalf("%s/%s not rendered", kind, name)
 	return nil
 }
+
+func TestWorkerRunsWithoutPortProbeOrProxy(t *testing.T) {
+	lw, err := load.Workspace(filepath.Join("..", "..", "examples", "request-reply", "envyard-workspace.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := plan.Make(lw, plan.Source{Flow: "order", Participants: []string{"orders-api", "stock"}, Entrypoint: "orders-api"},
+		plan.Options{Local: []string{"all"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	objs, err := render.Render(lw, p, render.Options{BuildID: "1", RuntimeImage: "runtime"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, o := range objs {
+		if strings.HasPrefix(k8s.Name(o), "stock") {
+			names = append(names, k8s.Kind(o)+"/"+k8s.Name(o))
+		}
+	}
+	if !reflect.DeepEqual(names, []string{"Deployment/stock"}) {
+		t.Fatalf("objects of the worker = %v", names)
+	}
+	spec := find(t, objs, "Deployment", "stock")["spec"].(k8s.Object)
+	c := spec["template"].(k8s.Object)["spec"].(k8s.Object)["containers"].([]any)[0].(k8s.Object)
+	if c["readinessProbe"] != nil || c["ports"] != nil || spec["minReadySeconds"] == nil {
+		t.Errorf("deployment = %v", spec)
+	}
+	find(t, objs, "Deployment", "orders-api-proxy")
+}

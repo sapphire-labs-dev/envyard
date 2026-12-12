@@ -34,7 +34,8 @@ type Runner struct {
 	LW       *model.LoadedWorkspace
 	Agent    Agent
 	Out      io.Writer
-	Recorded []string             // services behind proxies (every deployed service)
+	Recorded []string             // services behind proxies (every deployed service with an HTTP port)
+	Workers  []string             // deployed services without one
 	ResetAll bool                 // --reset: reset before every scenario
 	Reset    runtime.ResetRequest // what a reset cleans (from the plan's infra)
 	Poll     time.Duration        // between checks; default 500ms
@@ -110,7 +111,7 @@ func (r *Runner) RunFlow(fl *flowyard.Flow) Result {
 		fmt.Fprintf(r.Out, "\n%s\n", f.Path)
 		hookErr := r.installStubs(f.BeforeFlow)
 		if hookErr == nil {
-			hookErr = r.hooks("Before Flow", f.BeforeFlow)
+			hookErr = r.hooks("Before Flow", f.BeforeFlow, f.Timeout)
 		}
 		for i := range f.Scenarios {
 			s := &f.Scenarios[i]
@@ -190,12 +191,12 @@ func (r *Runner) installStubs(steps []flowyard.Step) error {
 	return nil
 }
 
-func (r *Runner) hooks(name string, steps []flowyard.Step) error {
+func (r *Runner) hooks(name string, steps []flowyard.Step, timeout time.Duration) error {
 	for _, st := range steps {
 		if st.Kind == flowyard.HTTPMock {
 			continue // installed before the hooks run
 		}
-		res, err := r.act(st)
+		res, err := r.act(st, timeout)
 		if err != nil {
 			return fmt.Errorf("%s line %d: %v", name, st.Line, err)
 		}
@@ -223,15 +224,17 @@ func (r *Runner) databaseURL(service string) (string, error) {
 	return pg.Outputs(service, req.Database)["url"], nil
 }
 
-// act performs an action (HTTP call, Kafka publish or SQL statement) through the agent.
-func (r *Runner) act(st flowyard.Step) (*runtime.HTTPResult, error) {
+// act performs an action (HTTP call, Kafka publish or SQL statement) through the agent. An HTTP call waits for
+// its response as long as the checks do, but never less than the default.
+func (r *Runner) act(st flowyard.Step, timeout time.Duration) (*runtime.HTTPResult, error) {
 	switch st.Kind {
 	case flowyard.HTTPRequest:
 		svc, err := r.LW.Service(st.Target)
 		if err != nil {
 			return nil, err
 		}
-		a := runtime.HTTPAction{Service: st.Target, Port: svc.Manifest.Port, Method: st.Method, Path: st.Path}
+		a := runtime.HTTPAction{Service: st.Target, Port: svc.Manifest.Port, Method: st.Method, Path: st.Path,
+			TimeoutMS: max(timeout, runtime.DefaultHTTPTimeout).Milliseconds()}
 		if st.HasBody {
 			b, _ := json.Marshal(st.Body)
 			a.Body = b
@@ -266,7 +269,7 @@ func (r *Runner) scenario(f *flowyard.File, s *flowyard.Scenario, topics []strin
 	for _, m := range s.Mocks {
 		r.progress(c, m.Line, "mock", Passed, "")
 	}
-	if err := r.hooks("Before Scenario", f.BeforeScenario); err != nil {
+	if err := r.hooks("Before Scenario", f.BeforeScenario, s.Timeout); err != nil {
 		return []string{"Before Scenario failed: " + err.Error()}
 	}
 	// only what happens after the trigger counts
@@ -281,12 +284,14 @@ func (r *Runner) scenario(f *flowyard.File, s *flowyard.Scenario, topics []strin
 
 	triggered := time.Now()
 	r.progress(c, s.When.Line, "when", Running, "")
-	resp, err := r.act(*s.When)
-	if err != nil {
-		r.progress(c, s.When.Line, "when", Failed, err.Error())
-		return []string{fmt.Sprintf("When (line %d): %v", s.When.Line, err)}
+	resp, whenErr := r.act(*s.When, s.Timeout)
+	if whenErr != nil {
+		// Whatever happened until then is still checked (once) and traced: it tells where the flow stopped.
+		resp = nil
+		r.progress(c, s.When.Line, "when", Failed, whenErr.Error())
+	} else {
+		r.progress(c, s.When.Line, "when", Passed, "")
 	}
-	r.progress(c, s.When.Line, "when", Passed, "")
 	for _, st := range s.Thens {
 		r.progress(c, st.Line, "then", Running, "")
 	}
@@ -310,8 +315,14 @@ func (r *Runner) scenario(f *flowyard.File, s *flowyard.Scenario, topics []strin
 		for i := range s.Thens {
 			st := s.Thens[i]
 			switch {
+			case whenErr != nil && st.Kind == flowyard.HTTPResponds:
+				pending[i] = fmt.Sprintf("[%s] did not respond", st.Service)
 			case watching[i]:
 				msg, err := r.check(st, resp)
+				if err != nil && whenErr != nil {
+					delete(watching, i) // the When's error is the one to report
+					continue
+				}
 				if err != nil {
 					return []string{fmt.Sprintf("line %d: %v", st.Line, err)}
 				}
@@ -322,6 +333,10 @@ func (r *Runner) scenario(f *flowyard.File, s *flowyard.Scenario, topics []strin
 				}
 			case pending[i] != "" && !final[i]:
 				msg, err := r.check(st, resp)
+				if err != nil && whenErr != nil {
+					pending[i] = err.Error()
+					continue
+				}
 				if err != nil {
 					return []string{fmt.Sprintf("line %d: %v", st.Line, err)}
 				}
@@ -338,7 +353,7 @@ func (r *Runner) scenario(f *flowyard.File, s *flowyard.Scenario, topics []strin
 		}
 		now := time.Now()
 		waiting := len(pending) - len(final)
-		if now.After(deadline) || (waiting == 0 && (len(watching) == 0 || now.After(settle))) {
+		if whenErr != nil || now.After(deadline) || (waiting == 0 && (len(watching) == 0 || now.After(settle))) {
 			break
 		}
 		time.Sleep(r.Poll)
@@ -349,7 +364,10 @@ func (r *Runner) scenario(f *flowyard.File, s *flowyard.Scenario, topics []strin
 		c.Steps = append(c.Steps, StepResult{Line: m.Line, Text: m.Text, Role: "mock", OK: true})
 	}
 	when := StepResult{Line: s.When.Line, Text: s.When.Text, Role: "when", OK: true}
-	if resp != nil {
+	if whenErr != nil {
+		when.OK, when.Msg = false, whenErr.Error()
+		errs = append(errs, fmt.Sprintf("When (line %d): %v", s.When.Line, whenErr))
+	} else if resp != nil {
 		when.Msg = fmt.Sprintf("answered %d", resp.Status)
 	}
 	c.Steps = append(c.Steps, when)
@@ -366,7 +384,7 @@ func (r *Runner) scenario(f *flowyard.File, s *flowyard.Scenario, topics []strin
 		c.Steps = append(c.Steps, sr)
 	}
 	c.Events = r.trace(s, topics, triggered)
-	if len(pending) > len(final) {
+	if whenErr == nil && len(pending) > len(final) {
 		errs = append(errs, fmt.Sprintf("(waited %s; set @timeout('...') to wait longer)", s.Timeout))
 	}
 	return errs

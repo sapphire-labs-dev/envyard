@@ -1,0 +1,30 @@
+apiVersion: envyard.io/v1alpha1
+kind: Service
+name: orders-api
+
+image:
+  build:
+    type: dockerfile
+    dockerfile: ../../app/Dockerfile
+    context: ../../app
+
+port: 8080
+health: /health
+resources: { memory: 64Mi }
+
+env:
+  ROLE: orders-api
+  REPLY_TIMEOUT: 10s # how long POST /orders waits for its message on order-result
+
+provides:
+  http:
+    openapi: api/openapi.yaml
+  events:
+    - topic: order-requested
+      asyncapi: api/asyncapi.yaml
+
+requires:
+  infra:
+    kafka:
+      env:
+        KAFKA_BROKERS: "{{bootstrapServers}}"
