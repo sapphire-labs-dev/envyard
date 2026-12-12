@@ -163,6 +163,9 @@ envyard test --tag payments=pr-42 --local orders  # your orders against that PR'
 
 If an image is not published, Envyard says so before deploying and suggests `publish` or `--local`.
 
+With a private registry, remove `registry.local` and run `docker login` once: Envyard gives that login to the kind
+cluster, so it can pull the images your CI published.
+
 ## 5. Catalog in git repositories (one per team)
 
 At a company each service lives in its team's repository. The workspace only points at them:

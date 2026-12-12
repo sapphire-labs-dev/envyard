@@ -59,11 +59,22 @@ you are changing; everything else comes from the other teams' CI.
   hosts (e.g. `ghcr.io`). Manifests keep saying `ghcr.io/acme/orders`; `publish` pushes to
   `localhost:5001/acme/orders:<tag>`. When the mirror does not have an image, the node falls back to
   the real host.
-- Before deploying, Envyard checks that every published image exists and, if one is missing, says
-  what to do (`publish` or `--local`).
+- Before deploying, Envyard checks that every published image exists and that you can read it, and otherwise says
+  what to do (`docker login`, `publish` or `--local`).
 - Published images are pulled on every rollout (tags like `main` and `pr-42` move); local builds are
   loaded straight into the nodes.
-- In a company setup, remove `registry.local` and give the nodes pull access to the real registry.
+
+### Private registries
+
+In a company setup, remove `registry.local` and log in to the registry as usual (`docker login ghcr.io`, the ECR
+helper...). There is nothing to configure in Envyard: on every deploy it reads the login docker has on this machine and
+puts it in the kind cluster, as the pull secret `envyard-registries`.
+
+- Only the logins of the registries that the flow pulls from are used, and only the kind cluster gets them.
+- They are never written to the generated manifests, the logs or the reports. They stay in the cluster until
+  `envyard down`; after a `docker logout`, the next deploy that pulls images removes them.
+- Many registries answer "denied" both for a missing login and for an image that does not exist: check the tag too.
+- Base images of your builds use docker's own login. The images of mocks and infrastructure are public.
 
 ## Service manifest
 

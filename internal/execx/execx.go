@@ -116,6 +116,17 @@ func (c Cluster) Apply(file string) error {
 	return Run("", "kubectl", "--context", c.Context(), "apply", "-f", file)
 }
 
+// ApplySecret applies a manifest with secrets, which only goes through the standard input: neither the command nor
+// its output is shown.
+func (c Cluster) ApplySecret(manifest []byte) error {
+	cmd := exec.Command("kubectl", "--context", c.Context(), "apply", "--server-side", "--force-conflicts", "-f", "-")
+	cmd.Stdin = bytes.NewReader(manifest)
+	if err := cmd.Run(); err != nil {
+		return model.Errorf("cannot give the registry logins to the cluster %s: kubectl apply failed (%v)", c.Name, err)
+	}
+	return nil
+}
+
 // WaitRollout waits until a deployment of the flow namespace is rolled out, or the timeout passes.
 func (c Cluster) WaitRollout(deployment, timeout string) error {
 	return Run("", "kubectl", "--context", c.Context(), "-n", k8s.Namespace,

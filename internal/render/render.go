@@ -184,7 +184,7 @@ func realService(lw *model.LoadedWorkspace, s *model.LoadedService, ps plan.Serv
 		c["env"] = k8s.EnvList(env)
 	}
 	return []k8s.Object{
-		k8s.Deployment(s.Name, "service", s.Name, c, nil, buildAnnotation(ps, opt)),
+		serviceDeployment(s, ps, c, opt),
 		k8s.Service(s.Name, "service", s.Name, m.Port, m.Port, nodePort),
 	}, nil
 }
@@ -208,9 +208,20 @@ func worker(lw *model.LoadedWorkspace, s *model.LoadedService, ps plan.Service, 
 	if len(env) > 0 {
 		c["env"] = k8s.EnvList(env)
 	}
-	d := k8s.Deployment(s.Name, "service", s.Name, c, nil, buildAnnotation(ps, opt))
+	d := serviceDeployment(s, ps, c, opt)
 	d["spec"].(k8s.Object)["minReadySeconds"] = workerReadySeconds
 	return []k8s.Object{d}, nil
+}
+
+// serviceDeployment runs the container of a real service. Published images are pulled with the logins the engine
+// puts in the cluster; without the secret, the pull is anonymous.
+func serviceDeployment(s *model.LoadedService, ps plan.Service, c k8s.Object, opt Options) k8s.Object {
+	d := k8s.Deployment(s.Name, "service", s.Name, c, nil, buildAnnotation(ps, opt))
+	if ps.Mode == plan.Image {
+		pod := d["spec"].(k8s.Object)["template"].(k8s.Object)["spec"].(k8s.Object)
+		pod["imagePullSecrets"] = []any{k8s.Object{"name": k8s.PullSecret}}
+	}
+	return d
 }
 
 // buildAnnotation makes a new local build roll the pods.

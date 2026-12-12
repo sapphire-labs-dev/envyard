@@ -8,8 +8,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sapphire-labs-dev/envyard/internal/execx"
@@ -230,6 +232,9 @@ func (e *Engine) apply(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan
 	if err != nil {
 		return "", nil, err
 	}
+	if err := e.logins(cl, p, work); err != nil {
+		return "", nil, err
+	}
 	if len(p.Topics) > 0 || len(p.Infra["s3"]) > 0 {
 		// before the services: one that gets there first would create its topics with the broker's defaults, and
 		// would not find its buckets
@@ -332,26 +337,93 @@ func (e *Engine) rollouts(cl execx.Cluster, objs []k8s.Object, timeout string) e
 	return nil
 }
 
-// checkPublished fails early when a real service's image is not in the local registry.
-func (e *Engine) checkPublished(p *plan.Plan, reg bool) error {
-	if !reg {
-		return nil
-	}
-	var missing []string
+// checkPublished fails early when the cluster would not find the published image of a real service: in the local
+// registry, if there is one, or in its own.
+func (e *Engine) checkPublished(p *plan.Plan, local bool) error {
+	var services []plan.Service
 	for _, s := range p.Services {
-		if s.Mode == plan.Image && !execx.RegistryHas(s.Image) {
+		if s.Mode == plan.Image {
+			services = append(services, s)
+		}
+	}
+	type answer struct {
+		mirrored bool
+		status   execx.ImageStatus
+		text     string
+	}
+	answers := make([]answer, len(services))
+	var wg sync.WaitGroup
+	for i, s := range services {
+		wg.Go(func() {
+			if answers[i].mirrored = local && execx.RegistryHas(s.Image); !answers[i].mirrored {
+				answers[i].status, answers[i].text = execx.AskRegistry(s.Image)
+			}
+		})
+	}
+	wg.Wait()
+
+	var missing, refused []string
+	for i, s := range services {
+		host := execx.ImageHosts([]string{s.Image})[0]
+		switch a := answers[i]; {
+		case a.mirrored:
+			fmt.Fprintf(e.out(), "  %s from the local registry\n", s.Image)
+		case a.status == execx.ImageFound:
+			fmt.Fprintf(e.out(), "  %s from %s\n", s.Image, host)
+		case a.status == execx.ImageUnknown && !local:
+			fmt.Fprintf(e.out(), "  warning: cannot check %s: %s\n", s.Image, a.text)
+		case a.status == execx.ImageDenied:
+			missing = append(missing, s.Name)
+			if !slices.Contains(refused, host) {
+				refused = append(refused, host)
+			}
+			fmt.Fprintf(e.out(), "  no access: %s\n", s.Image)
+		default:
 			missing = append(missing, s.Name)
 			fmt.Fprintf(e.out(), "  missing in the registry: %s\n", s.Image)
 		}
 	}
-	if len(missing) > 0 {
-		return model.Errorf("%d image(s) not published: publish them (envyard publish %s --tag <tag>) "+
-			"or build them here (--local %s)", len(missing), strings.Join(missing, " "), strings.Join(missing, ","))
+	if len(missing) == 0 {
+		return nil
 	}
+	hint := ""
+	if len(refused) > 0 {
+		// registries answer the same when an image does not exist, not to tell which ones do
+		hint = fmt.Sprintf(" %s refused access: log in (docker login %s) with a user that can read the image, and check its name and tag.",
+			strings.Join(refused, " and "), refused[0])
+	}
+	return model.Errorf("%d image(s) not available.%s Otherwise, publish them (envyard publish %s --tag <tag>) "+
+		"or build them here (--local %s)", len(missing), hint, strings.Join(missing, " "), strings.Join(missing, ","))
+}
+
+// logins gives the cluster, which runs on this machine, the docker logins it needs to pull the published images of
+// the plan: only those of their registries.
+func (e *Engine) logins(cl execx.Cluster, p *plan.Plan, work string) error {
+	var images []string
 	for _, s := range p.Services {
 		if s.Mode == plan.Image {
-			fmt.Fprintf(e.out(), "  %s from the registry\n", s.Image)
+			images = append(images, s.Image)
 		}
+	}
+	if len(images) == 0 {
+		return nil
+	}
+	logins, err := execx.DockerLogins(execx.ImageHosts(images))
+	if err != nil {
+		return err
+	}
+	secret, err := k8s.ToYAML([]k8s.Object{k8s.PullSecretObject(execx.PullConfig(logins))})
+	if err != nil {
+		return err
+	}
+	if err := applyTo(cl, filepath.Join(work, "namespace.yaml"), []k8s.Object{k8s.NamespaceObject(p.Flow)}); err != nil {
+		return err
+	}
+	if err := cl.ApplySecret([]byte(secret)); err != nil {
+		return err
+	}
+	for _, h := range model.SortedKeys(logins) {
+		fmt.Fprintf(e.out(), "  the cluster pulls from %s with your docker login\n", h)
 	}
 	return nil
 }

@@ -24,6 +24,8 @@ const (
 	LabelRole = "envyard.io/role"
 	// AnnotationFlow, on the namespace, names the deployed flow.
 	AnnotationFlow = "envyard.io/flow"
+	// PullSecret has the registry logins that pods of published images pull with.
+	PullSecret = "envyard-registries"
 )
 
 // NamespaceObject is the namespace that holds a flow, annotated with the flow name.
@@ -32,6 +34,17 @@ func NamespaceObject(flow string) Object {
 		"apiVersion": "v1",
 		"kind":       "Namespace",
 		"metadata":   Object{"name": Namespace, "annotations": Object{AnnotationFlow: flow}},
+	}
+}
+
+// PullSecretObject holds registry logins (a .dockerconfigjson). It must not be written to a file or a log.
+func PullSecretObject(dockerConfig []byte) Object {
+	return Object{
+		"apiVersion": "v1",
+		"kind":       "Secret",
+		"metadata":   Object{"name": PullSecret, "namespace": Namespace},
+		"type":       "kubernetes.io/dockerconfigjson",
+		"stringData": Object{".dockerconfigjson": string(dockerConfig)},
 	}
 }
 
