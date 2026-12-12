@@ -1,5 +1,5 @@
 <script>
-  // Start an operation (test, up, publish, down) and follow it.
+  // Start an operation (test, up, down) and follow it.
   import RunDetail from './RunDetail.svelte';
   import { post } from '../lib/api.js';
 
@@ -20,7 +20,6 @@
   const kinds = [
     ['test', 'Test', 'Deploy each flow and run its scenarios.'],
     ['up', 'Up', 'Deploy a flow and leave it running.'],
-    ['publish', 'Publish', 'Build images and push them to the registry.'],
     ['down', 'Down', 'Delete the kind cluster and everything in it.'],
   ];
 
@@ -43,7 +42,6 @@
     if (kind === 'down' && !confirm(`Delete the cluster '${workspace.cluster}'? Everything in it will be lost.`)) return;
     try {
       const req = { kind, flow, local, reset, skipBuild, skipDeploy, tags: pairs(tag, ''), refs: pairs(refs) };
-      if (kind === 'publish') { req.services = local; req.tag = tag; req.tags = {}; }
       const run = await post('/api/runs', req);
       current = run.id;
       onchange?.();
@@ -51,7 +49,7 @@
       error = e.message;
     }
   }
-  const action = $derived({ test: 'Run tests', up: 'Deploy flow', publish: 'Publish images', down: 'Delete cluster' }[kind]);
+  const action = $derived({ test: 'Run tests', up: 'Deploy flow', down: 'Delete cluster' }[kind]);
 </script>
 
 <div class="runview">
@@ -77,16 +75,16 @@
 
     {#if kind !== 'down'}
       <div class="field">
-        <span class="label">{kind === 'publish' ? 'Services (none selected = all)' : 'Build locally'}</span>
+        <span class="label">Build locally</span>
         <div class="chips">
           {#each services as s}
             <button type="button" class="chip" class:sel={local.includes(s)} onclick={() => toggle(s)}>{s}</button>
           {/each}
         </div>
-        {#if kind !== 'publish'}<span class="hint">The others use their published images.</span>{/if}
+        <span class="hint">The others use their published images.</span>
       </div>
-      <label class="field"><span class="label">{kind === 'publish' ? 'Tag' : 'Image tag'}</span>
-        <input class="input" bind:value={tag} placeholder={kind !== 'publish' ? 'payments=1.4.2' : workspace.registry ? workspace.imageTag : 'required'} />
+      <label class="field"><span class="label">Image tag</span>
+        <input class="input" bind:value={tag} placeholder="payments=1.4.2" />
       </label>
     {/if}
 

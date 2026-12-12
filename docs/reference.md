@@ -86,15 +86,14 @@ A real service that is not built with `--local` runs its published image,
 the service in the workspace, `defaults.imageTag`, `latest`. You only build what
 you are changing; everything else comes from the other teams' CI.
 
-- `envyard publish <service...> | --all --tag <tag>` builds and pushes images (what each team's CI does).
-  Without `registry.local`, `--tag` is required, so that nobody replaces `latest` in the real registry by accident.
+- Envyard never pushes images: publishing is up to each team's CI.
 - With `registry.local: true`, Envyard runs a `registry:2` container (`kind-registry`) on
   `localhost:5001` and configures the kind nodes to use it as a **mirror** of the catalog's image
-  hosts (e.g. `ghcr.io`). Manifests keep saying `ghcr.io/acme/orders`; `publish` pushes to
-  `localhost:5001/acme/orders:<tag>`. When the mirror does not have an image, the node falls back to
+  hosts (e.g. `ghcr.io`). Manifests keep saying `ghcr.io/acme/orders`; to play the role of the CI,
+  `docker push localhost:5001/acme/orders:<tag>`. When the mirror does not have an image, the node falls back to
   the real host.
 - Before deploying, Envyard checks that every published image exists and that you can read it, and otherwise says
-  what to do (`docker login`, `publish` or `--local`).
+  what to do (`docker login`, `--tag` or `--local`).
 - Published images are pulled on every rollout (tags like `main` and `pr-42` move); local builds are
   loaded straight into the nodes.
 

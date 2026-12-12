@@ -14,7 +14,7 @@ import (
 	"github.com/sapphire-labs-dev/envyard/internal/report"
 )
 
-// runRequest is what the browser asks for. Kind: "test", "up", "down" or "publish".
+// runRequest is what the browser asks for. Kind: "test", "up" or "down".
 type runRequest struct {
 	Kind       string            `json:"kind"`
 	Flow       string            `json:"flow"` // test: "" = every flow
@@ -23,8 +23,6 @@ type runRequest struct {
 	Mock       []string          `json:"mock"`
 	Tags       map[string]string `json:"tags"` // "" -> tag for every published service, or service -> tag
 	Refs       map[string]string `json:"refs"`
-	Services   []string          `json:"services"` // publish
-	Tag        string            `json:"tag"`      // publish
 	Reset      bool              `json:"reset"`
 	SkipBuild  bool              `json:"skipBuild"`
 	SkipDeploy bool              `json:"skipDeploy"`

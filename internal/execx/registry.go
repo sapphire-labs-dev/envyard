@@ -52,12 +52,6 @@ func ImageHosts(images []string) []string {
 	return out
 }
 
-// LocalName is the image name in the local registry as seen from the host (for docker push).
-func LocalName(image string) string {
-	_, path, tag := SplitImage(image)
-	return RegistryHost + "/" + path + ":" + tag
-}
-
 // EnsureRegistry starts the local registry container if it is not running.
 func EnsureRegistry() error {
 	state, ok := Capture("docker", "inspect", "-f", "{{.State.Running}}", RegistryName)
@@ -76,15 +70,6 @@ func EnsureRegistry() error {
 func RegistryRunning() bool {
 	state, ok := Capture("docker", "inspect", "-f", "{{.State.Running}}", RegistryName)
 	return ok && strings.TrimSpace(state) == "true"
-}
-
-// PushLocal tags an image built in Docker with its local-registry name and pushes it.
-func PushLocal(image string) error {
-	local := LocalName(image)
-	if err := Run("", "docker", "tag", image, local); err != nil {
-		return err
-	}
-	return Run("", "docker", "push", "-q", local)
 }
 
 // RegistryHas tells whether the local registry has the image.

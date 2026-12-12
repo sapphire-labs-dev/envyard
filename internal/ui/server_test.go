@@ -54,6 +54,13 @@ func TestGuardBlocksOtherSites(t *testing.T) {
 	}
 }
 
+func TestUnknownOperationIsRefused(t *testing.T) {
+	w := do(server(t), "POST", "/api/runs", `{"kind":"publish"}`, map[string]string{"Content-Type": "application/json"})
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("%d %s", w.Code, w.Body)
+	}
+}
+
 func TestWorkspaceAndPlan(t *testing.T) {
 	h := server(t)
 	w := do(h, "GET", "/api/workspace", "", nil)

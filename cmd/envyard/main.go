@@ -60,11 +60,10 @@ Getting started (in the folder of envyard-workspace.yaml):
 		&cobra.Group{ID: groupStart, Title: "Getting started:"},
 		&cobra.Group{ID: groupRun, Title: "Run environments:"},
 		&cobra.Group{ID: groupInspect, Title: "Inspect without a cluster:"},
-		&cobra.Group{ID: groupImages, Title: "Images:"},
 	)
 	root.SetHelpCommandGroupID(groupStart)
 	root.SetCompletionCommandGroupID(groupStart)
-	root.AddCommand(uiCmd(), checkCmd(), flowsCmd(), testCmd(), publishCmd(), validateCmd(), planCmd(), renderCmd(), upCmd(), statusCmd(), downCmd(), doctorCmd())
+	root.AddCommand(uiCmd(), checkCmd(), flowsCmd(), testCmd(), validateCmd(), planCmd(), renderCmd(), upCmd(), statusCmd(), downCmd(), doctorCmd())
 
 	if err := root.Execute(); err != nil {
 		if err != errSilent {
@@ -79,7 +78,6 @@ const (
 	groupStart   = "start"
 	groupRun     = "run"
 	groupInspect = "inspect"
-	groupImages  = "images"
 )
 
 var (

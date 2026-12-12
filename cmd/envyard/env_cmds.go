@@ -344,43 +344,5 @@ func requireTools() error {
 	return nil
 }
 
-func publishCmd() *cobra.Command {
-	var tag string
-	var all bool
-	c := &cobra.Command{
-		Use:     "publish [service...] --tag <tag>",
-		GroupID: groupImages,
-		Example: `  envyard publish --all --tag main
-  envyard publish payments --tag pr-42`,
-		Short: "Build services and push their images (what each team's CI does)",
-		Long: "Build services from their folders and push repository:tag.\n" +
-			"With registry.local in the workspace, images go to the local registry (localhost:5001), which\n" +
-			"the kind cluster uses as a mirror; otherwise they are pushed to their repository (docker login first).",
-		RunE: func(_ *cobra.Command, args []string) error {
-			lw, err := loadWorkspace()
-			if err != nil {
-				return err
-			}
-			if all {
-				args = lw.Names()
-			}
-			if len(args) == 0 {
-				return model.Errorf("name the services to publish, or use --all (known: %s)", strings.Join(lw.Names(), ", "))
-			}
-			if tag, err = engine.PublishTag(lw, tag); err != nil {
-				return err
-			}
-			if err := newEngine().Publish(lw, args, tag); err != nil {
-				return err
-			}
-			fmt.Printf("\nOK published %d image(s) with tag '%s'\n", len(args), tag)
-			return nil
-		},
-	}
-	c.Flags().StringVar(&tag, "tag", "", "image tag (required without registry.local; default: defaults.imageTag)")
-	c.Flags().BoolVar(&all, "all", false, "publish every service of the catalog")
-	return c
-}
-
 // newEngine is the engine for CLI commands: logs and stages go to the terminal.
 func newEngine() *engine.Engine { return &engine.Engine{Version: version, Out: os.Stdout} }

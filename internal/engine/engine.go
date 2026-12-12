@@ -3,7 +3,6 @@
 package engine
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -428,8 +427,8 @@ func (e *Engine) checkPublished(p *plan.Plan, local bool) error {
 		hint = fmt.Sprintf(" %s refused access: log in (docker login %s) with a user that can read the image, and check its name and tag.",
 			strings.Join(refused, " and "), refused[0])
 	}
-	return model.Errorf("%d image(s) not available.%s Otherwise, publish them (envyard publish %s --tag <tag>) "+
-		"or build them here (--local %s)", len(missing), hint, strings.Join(missing, " "), strings.Join(missing, ","))
+	return model.Errorf("%d image(s) not available.%s Otherwise, choose a version that is published (--tag <service>=<tag>) "+
+		"or build them here (--local %s)", len(missing), hint, strings.Join(missing, ","))
 }
 
 // logins gives the cluster, which runs on this machine, the docker logins it needs to pull the published images of
@@ -611,47 +610,4 @@ func ResetFor(p *plan.Plan) runtime.ResetRequest {
 	_, req.Kafka = p.Infra["kafka"]
 	_, req.S3 = p.Infra["s3"]
 	return req
-}
-
-// PublishTag is the tag to publish with. A default is only fine for the local registry: in a real one it would
-// replace the image that everybody else runs.
-func PublishTag(lw *model.LoadedWorkspace, tag string) (string, error) {
-	if tag == "" && !lw.Workspace.Registry.Local {
-		return "", model.Errorf("choose the tag to publish: without registry.local, '%s' would replace the image in the real registry",
-			lw.Workspace.Defaults.ImageTag)
-	}
-	return cmp.Or(tag, lw.Workspace.Defaults.ImageTag), nil
-}
-
-// Publish builds services and pushes repository:tag (to the local registry when the workspace has one).
-func (e *Engine) Publish(lw *model.LoadedWorkspace, names []string, tag string) error {
-	reg := lw.Workspace.Registry.Local
-	if reg {
-		if err := execx.EnsureRegistry(); err != nil {
-			return err
-		}
-	}
-	for _, name := range names {
-		s, err := lw.Service(name)
-		if err != nil {
-			return err
-		}
-		if s.Manifest.Image == nil || s.Manifest.Image.Repository == "" {
-			return model.Errorf("%s: no image.repository to publish to", name)
-		}
-		image := s.Manifest.Image.Repository + ":" + tag
-		fmt.Fprintf(e.out(), "\n==> publish %s\n", image)
-		if err := execx.BuildImage(s, image); err != nil {
-			return err
-		}
-		if reg {
-			err = execx.PushLocal(image)
-		} else {
-			err = execx.Run("", "docker", "push", image)
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return nil
 }

@@ -16,9 +16,6 @@ func TestSplitImage(t *testing.T) {
 			t.Errorf("%s: got %s %s %s", c.in, h, p, tg)
 		}
 	}
-	if got := LocalName("ghcr.io/acme/orders:pr-42"); got != "localhost:5001/acme/orders:pr-42" {
-		t.Errorf("LocalName = %s", got)
-	}
 	if got := ImageHosts([]string{"ghcr.io/a:1", "ghcr.io/b:1", "x/y:1"}); len(got) != 2 || got[0] != "docker.io" || got[1] != "ghcr.io" {
 		t.Errorf("ImageHosts = %v", got)
 	}

@@ -260,7 +260,7 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch req.Kind {
-	case "test", "up", "down", "publish":
+	case "test", "up", "down":
 	default:
 		writeError(w, http.StatusBadRequest, fmt.Errorf("unknown operation %q", req.Kind))
 		return
@@ -314,7 +314,7 @@ func (s *Server) operate(run *Run) (err error) {
 		}
 	}()
 	req := run.Request
-	if problems := engine.CheckTools(nil); len(problems) > 0 && req.Kind != "publish" {
+	if problems := engine.CheckTools(nil); len(problems) > 0 {
 		return model.Errorf("%s (run 'envyard doctor')", strings.Join(problems, "; "))
 	}
 	lw, cat, v, err := s.loadAll(load.Options{Refs: req.Refs})
@@ -347,16 +347,6 @@ func (s *Server) operate(run *Run) (err error) {
 			return nil
 		}
 		return cl.Delete()
-	case "publish":
-		names, tag := req.Services, req.Tag
-		if len(names) == 0 {
-			names = lw.Names()
-		}
-		tag, err := engine.PublishTag(lw, tag)
-		if err != nil {
-			return err
-		}
-		return eng.Publish(lw, names, tag)
 	}
 
 	if bad := cat.Errors(req.Flow); len(bad) > 0 {

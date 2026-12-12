@@ -10,7 +10,7 @@ defaults:
   imageTag: latest
 
 # Simulates the company registry: Envyard runs a local registry (localhost:5001) and kind uses it
-# as a mirror of the image hosts (ghcr.io). Publish with `envyard publish`.
+# as a mirror of the image hosts (ghcr.io). Push images with `docker push localhost:5001/acme/<service>:<tag>`.
 # At a company: remove this block and kind pulls from the real registry.
 registry:
   local: true

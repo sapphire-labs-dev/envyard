@@ -89,7 +89,7 @@ func doctorCmd() *cobra.Command {
 						if execx.RegistryRunning() {
 							d.ok("registry", execx.RegistryName+" on "+execx.RegistryHost)
 						} else {
-							d.info("registry", "not running yet; it starts with 'envyard up', 'test' or 'publish'")
+							d.info("registry", "not running yet; it starts with 'envyard up' or 'test'")
 						}
 					}
 					cl := execx.Cluster{Name: lw.Workspace.Cluster.Name}

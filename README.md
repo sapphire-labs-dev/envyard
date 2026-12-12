@@ -150,18 +150,18 @@ The in-cluster runtime is compiled from this repository on first use, so Go must
 
 ## 4. Published images: build only what you are changing
 
-The example uses `registry.local: true`: Envyard runs a registry on `localhost:5001` that kind uses
-as a mirror of `ghcr.io`. Publish the images once (this simulates each team's CI), then build only
-the service you are working on:
+A service that you do not build runs its published image. Envyard only pulls images: publishing is up to each team's CI.
 
 ```bash
-envyard publish --all                             # builds and publishes the 5 services
+envyard test --local all                          # nothing is published yet: build everything here
 envyard test --local orders                       # orders from your folder; the rest from the registry
-envyard publish payments --tag pr-42              # "the payments team opened a pull request"
-envyard test --tag payments=pr-42 --local orders  # your orders against that PR's payments (rest: latest)
+envyard test --tag payments=pr-42 --local orders  # your orders against another version of payments
 ```
 
-If an image is not published, Envyard says so before deploying and suggests `publish` or `--local`.
+If an image is not published, Envyard says so before deploying.
+
+The example uses `registry.local: true`: Envyard runs a registry on `localhost:5001` that kind uses as a mirror of
+`ghcr.io`. To play the role of the CI, push an image there: `docker push localhost:5001/acme/payments:pr-42`.
 
 With a private registry, remove `registry.local` and run `docker login` once: Envyard gives that login to the kind
 cluster, so it can pull the images your CI published.
