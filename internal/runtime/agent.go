@@ -65,6 +65,7 @@ func (a *Agent) Handler() http.Handler {
 	mux.HandleFunc("POST /records/clear", a.handleClear)
 	mux.HandleFunc("POST /stubs", a.handleStubs)
 	mux.HandleFunc("POST /sql", a.handleSQL)
+	mux.HandleFunc("POST /mongo", a.handleMongo)
 	mux.HandleFunc("POST /reset", a.handleReset)
 	return mux
 }

@@ -187,9 +187,21 @@ type SQLResult struct {
 	Affected int64            `json:"affected"`
 }
 
+// MongoRequest reads the documents of a collection or, without one, runs a command on the database.
+type MongoRequest struct {
+	URL        string `json:"url"` // mongodb://host:port/db
+	Collection string `json:"collection,omitempty"`
+	Document   string `json:"document,omitempty"` // Extended JSON: the filter (default: all) or the command
+}
+
+// MongoResult holds the documents found, as JSON.
+type MongoResult struct {
+	Documents []json.RawMessage `json:"documents"`
+}
+
 // ResetRequest cleans state without recreating anything.
 type ResetRequest struct {
-	Databases []string `json:"databases,omitempty"` // URLs: every table is truncated
+	Databases []string `json:"databases,omitempty"` // URLs: every table or collection is emptied
 	Redis     string   `json:"redis,omitempty"`     // host:port: FLUSHALL
 	Kafka     bool     `json:"kafka"`               // wait until every consumer group has no lag
 }

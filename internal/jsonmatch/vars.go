@@ -138,6 +138,36 @@ func Fill(v any, vars Vars) any {
 	})
 }
 
+// varInText is a variable inside JSON text. With a colon after it, it is a name (a MongoDB operator), not a value.
+var varInText = regexp.MustCompile(`"\$([A-Za-z_][A-Za-z0-9_]*)"(\s*:)?`)
+
+// NamesInText is Names for JSON text.
+func NamesInText(text string) []string {
+	var out []string
+	for _, m := range varInText.FindAllStringSubmatch(text, -1) {
+		if m[2] == "" {
+			out = append(out, m[1])
+		}
+	}
+	return out
+}
+
+// FillText is Fill for JSON text, which keeps the order of its fields.
+func FillText(text string, vars Vars) string {
+	return varInText.ReplaceAllStringFunc(text, func(s string) string {
+		m := varInText.FindStringSubmatch(s)
+		v, ok := vars[m[1]]
+		if !ok || m[2] != "" {
+			return s
+		}
+		b, err := json.Marshal(v)
+		if err != nil {
+			return s
+		}
+		return string(b)
+	})
+}
+
 // Blank replaces variables with the wildcard: what is known about them before running.
 func Blank(v any) any { return replace(v, func(string) any { return Wildcard }) }
 

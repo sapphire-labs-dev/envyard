@@ -224,6 +224,13 @@ func (c *AgentClient) SQL(req runtime.SQLRequest) (runtime.SQLResult, error) {
 	return r, err
 }
 
+// Mongo runs a command or a query on a MongoDB database.
+func (c *AgentClient) Mongo(req runtime.MongoRequest) (runtime.MongoResult, error) {
+	var r runtime.MongoResult
+	err := c.do(http.MethodPost, "/mongo", req, &r)
+	return r, err
+}
+
 // Reset cleans databases, Redis and Kafka consumer lag.
 func (c *AgentClient) Reset(req runtime.ResetRequest) error {
 	return c.do(http.MethodPost, "/reset", req, nil)

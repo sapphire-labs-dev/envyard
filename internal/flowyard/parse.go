@@ -36,6 +36,8 @@ const (
 	HTTPMock                 // Mock [svc] [HTTP] METHOD path responds status with json
 	SQLExec                  // [SQL] executes "statement" on [svc]
 	SQLQuery                 // [svc] [SQL] query "select" with [rows]
+	MongoExec                // [MONGO] executes {command} on [svc]
+	MongoQuery               // [svc] [MONGO] query (collection) {filter} with [documents]
 	KafkaMock                // Mock on (topic) with json outputs to (topic) with json
 )
 
@@ -63,11 +65,15 @@ type Step struct {
 	Topic   string // KafkaMock: the topic it listens to
 	Status  int
 	SQL     string
-	Negated bool // Then not ...
-	HasBody bool
-	Body    any // decoded JSON (numbers as json.Number)
-	Headers map[string]string
-	Reply   *Reply // KafkaMock: what it publishes when a message matches
+	// Collection and Document are for MongoDB. Document is the filter of a query or the command, as JSON text: the
+	// order of its fields matters.
+	Collection string
+	Document   string
+	Negated    bool // Then not ...
+	HasBody    bool
+	Body       any // decoded JSON (numbers as json.Number)
+	Headers    map[string]string
+	Reply      *Reply // KafkaMock: what it publishes when a message matches
 }
 
 // Reply is the message a KafkaMock publishes. It may use the variables its own "on" part captures.
@@ -78,7 +84,19 @@ type Reply struct {
 }
 
 // Vars are the variables ($name) of the step's headers and JSON, without those of the reply.
-func (st Step) Vars() []string { return varsOf(st.Headers, st.Body) }
+func (st Step) Vars() []string {
+	names := append(varsOf(st.Headers, st.Body), st.filterVars()...)
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// filterVars are the variables of the filter of a MongoQuery, which only uses them. In a command, "$name" is a field.
+func (st Step) filterVars() []string {
+	if st.Kind != MongoQuery {
+		return nil
+	}
+	return jsonmatch.NamesInText(st.Document)
+}
 
 func varsOf(headers map[string]string, body any) []string {
 	names := jsonmatch.Names(body)
@@ -143,17 +161,19 @@ func (d Diagnostic) String() string {
 }
 
 var (
-	tagRe      = regexp.MustCompile(`@([A-Za-z_][\w-]*)(?:\(\s*'([^']*)'\s*\))?`)
-	tagLineRe  = regexp.MustCompile(`^(@[A-Za-z_][\w-]*(\(\s*'[^']*'\s*\))?\s*)+$`)
-	svc        = `\[([A-Za-z0-9_.-]+)\]`
-	httpReqRe  = regexp.MustCompile(`(?s)^(?:` + svc + `\s+)?\[HTTP\]\s+([A-Za-z]+)\s+(\S+)\s+inputs\s+` + svc + `(?:\s+with\s+(.*))?$`)
-	httpRespRe = regexp.MustCompile(`(?s)^` + svc + `\s+\[HTTP\]\s+responds\s+(\d{3})(?:\s+with\s+(.*))?$`)
-	mockRe     = regexp.MustCompile(`(?s)^Mock\s+` + svc + `\s+\[HTTP\]\s+([A-Za-z]+)\s+(\S+)\s+responds\s+(\d{3})(?:\s+with\s+(.*))?$`)
-	sqlString  = `("(?:[^"\\]|\\.)*")`
-	sqlExecRe  = regexp.MustCompile(`(?s)^\[SQL\]\s+executes\s+` + sqlString + `\s+on\s+` + svc + `$`)
-	sqlQueryRe = regexp.MustCompile(`(?s)^` + svc + `\s+\[SQL\]\s+query\s+` + sqlString + `(?:\s+with\s+(.*))?$`)
-	kafkaRe    = regexp.MustCompile(`(?s)^(?:` + svc + `\s+)?\[KAFKA_MESSAGE\]\s+(inputs|outputs)\s+to\s+\(([^)]+)\)(?:\s+with\s+(.*))?$`)
-	methods    = []string{"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+	tagRe        = regexp.MustCompile(`@([A-Za-z_][\w-]*)(?:\(\s*'([^']*)'\s*\))?`)
+	tagLineRe    = regexp.MustCompile(`^(@[A-Za-z_][\w-]*(\(\s*'[^']*'\s*\))?\s*)+$`)
+	svc          = `\[([A-Za-z0-9_.-]+)\]`
+	httpReqRe    = regexp.MustCompile(`(?s)^(?:` + svc + `\s+)?\[HTTP\]\s+([A-Za-z]+)\s+(\S+)\s+inputs\s+` + svc + `(?:\s+with\s+(.*))?$`)
+	httpRespRe   = regexp.MustCompile(`(?s)^` + svc + `\s+\[HTTP\]\s+responds\s+(\d{3})(?:\s+with\s+(.*))?$`)
+	mockRe       = regexp.MustCompile(`(?s)^Mock\s+` + svc + `\s+\[HTTP\]\s+([A-Za-z]+)\s+(\S+)\s+responds\s+(\d{3})(?:\s+with\s+(.*))?$`)
+	sqlString    = `("(?:[^"\\]|\\.)*")`
+	sqlExecRe    = regexp.MustCompile(`(?s)^\[SQL\]\s+executes\s+` + sqlString + `\s+on\s+` + svc + `$`)
+	sqlQueryRe   = regexp.MustCompile(`(?s)^` + svc + `\s+\[SQL\]\s+query\s+` + sqlString + `(?:\s+with\s+(.*))?$`)
+	mongoExecRe  = regexp.MustCompile(`(?s)^\[MONGO\]\s+executes\s+(\{.*\})\s+on\s+` + svc + `$`)
+	mongoQueryRe = regexp.MustCompile(`(?s)^` + svc + `\s+\[MONGO\]\s+query\s+\(([^)]+)\)(?:\s+(\{.*\}))?$`)
+	kafkaRe      = regexp.MustCompile(`(?s)^(?:` + svc + `\s+)?\[KAFKA_MESSAGE\]\s+(inputs|outputs)\s+to\s+\(([^)]+)\)(?:\s+with\s+(.*))?$`)
+	methods      = []string{"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
 )
 
 // ParseFile reads and parses a file.
@@ -438,8 +458,8 @@ func parseInstruction(text string, role Role, line int) (Step, string) {
 	}
 	st.Headers = headers
 	if headers != nil {
-		if strings.Contains(head, "[SQL]") {
-			return st, "SQL instructions have no headers"
+		if strings.Contains(head, "[SQL]") || strings.Contains(head, "[MONGO]") {
+			return st, "database instructions have no headers"
 		}
 		text = head
 		if with != "" {
@@ -484,6 +504,27 @@ func parseInstruction(text string, role Role, line int) (Step, string) {
 		st.SQL = q
 		if role == Action {
 			return st, "'query' is a check: use it with Then (to change data, use [SQL] executes \"...\" on [svc])"
+		}
+	case mongoExecRe.MatchString(text):
+		m := mongoExecRe.FindStringSubmatch(text)
+		st.Kind, st.Document, st.Service = MongoExec, m[1], m[2]
+		if role == Expectation {
+			return st, "'executes' is an action; to check the database use: Then [svc] [MONGO] query (collection) {filter} with [...]"
+		}
+		if _, err := decodeJSON(st.Document); err != nil {
+			return st, "invalid JSON after 'executes': " + err.Error()
+		}
+		return st, ""
+	case mongoQueryRe.MatchString(head):
+		m := mongoQueryRe.FindStringSubmatch(head)
+		st.Kind, st.Service, st.Collection, st.Document, body = MongoQuery, m[1], strings.TrimSpace(m[2]), m[3], with
+		if role == Action {
+			return st, "'query' is a check: use it with Then (to change data, use [MONGO] executes {...} on [svc])"
+		}
+		if st.Document != "" {
+			if _, err := decodeJSON(st.Document); err != nil {
+				return st, "invalid JSON in the filter: " + err.Error()
+			}
 		}
 	case httpRespRe.MatchString(text):
 		m := httpRespRe.FindStringSubmatch(text)
@@ -535,7 +576,8 @@ func parseInstruction(text string, role Role, line int) (Step, string) {
 	default:
 		return st, "cannot understand instruction: " + short(text) +
 			" (expected [HTTP] ... inputs [svc], [svc] [HTTP] responds NNN, [KAFKA_MESSAGE] inputs|outputs to (topic), " +
-			"Mock [svc] [HTTP] ... responds NNN, Mock on (topic) ... outputs to (topic), [SQL] executes \"...\" on [svc] or [svc] [SQL] query \"...\")"
+			"Mock [svc] [HTTP] ... responds NNN, Mock on (topic) ... outputs to (topic), [SQL] executes \"...\" on [svc], [svc] [SQL] query \"...\", " +
+			"[MONGO] executes {...} on [svc] or [svc] [MONGO] query (collection) {...})"
 	}
 
 	if strings.TrimSpace(body) != "" {
@@ -568,7 +610,9 @@ func joinJSON(text string, rest []string) (string, int) {
 	var buf bytes.Buffer
 	buf.WriteString(text)
 	depth := 0
-	if i := firstWord(text, "headers", "with"); i >= 0 {
+	if strings.Contains(text, "[MONGO]") { // its JSON does not come after a word
+		depth = bracketDepth(text)
+	} else if i := firstWord(text, "headers", "with"); i >= 0 {
 		depth = bracketDepth(text[i:])
 	}
 	n := 0
@@ -728,6 +772,11 @@ func checkVars(f *File, errAt func(int, string, ...any)) {
 					errAt(st.Line, "$%s is not captured by a Then above: 'Then not' only compares", v)
 				}
 			}
+			for _, v := range st.filterVars() {
+				if !slices.Contains(known, v) {
+					errAt(st.Line, "$%s is not captured by a Then above: a filter only uses variables", v)
+				}
+			}
 			if !st.Negated {
 				known = append(known, st.Vars()...)
 			}
@@ -778,7 +827,7 @@ func (f *File) Participants() []string {
 			if !st.Negated { // "not called" is observed through the proxy, even in front of a mock
 				add(st.Target)
 			}
-		case HTTPResponds, KafkaOutput, SQLExec, SQLQuery:
+		case HTTPResponds, KafkaOutput, SQLExec, SQLQuery, MongoExec, MongoQuery:
 			add(st.Service) // a database only exists for real services
 		}
 	}

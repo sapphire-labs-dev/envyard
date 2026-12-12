@@ -51,10 +51,21 @@ type Capability interface {
 	Resources(databases []string) []k8s.Object
 }
 
-// Database is a capability with one logical SQL database per service: the [SQL] instructions work on it and a
-// reset empties it.
+// Language is the instruction that works on a database.
+type Language string
+
+// Languages of the databases. AnyLanguage selects all of them.
+const (
+	AnyLanguage Language = ""
+	SQL         Language = "SQL"
+	Mongo       Language = "MONGO"
+)
+
+// Database is a capability with one logical database per service: the [SQL] or [MONGO] instructions work on it and
+// a reset empties it.
 type Database interface {
 	Capability
+	Language() Language
 	// URL is the connection URL of a service's database, as the agent uses it.
 	URL(service, database string) string
 }
@@ -62,6 +73,7 @@ type Database interface {
 var all = map[string]Capability{
 	"postgres": postgres{},
 	"mysql":    mysql{},
+	"mongodb":  mongodb{},
 	"kafka":    kafka{},
 	"redis":    redis{},
 }
@@ -80,11 +92,11 @@ func Get(name string) (Capability, error) {
 	return nil, model.Errorf("unknown infra capability '%s'. Supported: %s", name, strings.Join(Names(), ", "))
 }
 
-// DatabaseOf returns the SQL database a service requires and its logical name. A service has at most one
-// (Validate makes sure), so [SQL] instructions need not say which.
-func DatabaseOf(s *model.LoadedService) (Database, string, bool) {
+// DatabaseOf returns the database of a language that a service requires and its logical name. A service has at most
+// one of each (Validate makes sure), so instructions need not say which.
+func DatabaseOf(s *model.LoadedService, lang Language) (Database, string, bool) {
 	for _, name := range model.SortedKeys(s.Manifest.Requires.Infra) {
-		if db, ok := all[name].(Database); ok {
+		if db, ok := all[name].(Database); ok && db.Language() == lang {
 			return db, DatabaseName(s.Name, s.Manifest.Requires.Infra[name].Database), true
 		}
 	}
@@ -99,11 +111,11 @@ func DatabaseName(service, database string) string {
 	return nonIdent.ReplaceAllString(service, "_")
 }
 
-// Databases lists the capabilities with SQL databases.
-func Databases() []string {
+// Databases lists the capabilities with databases of a language.
+func Databases(lang Language) []string {
 	var out []string
 	for _, name := range Names() {
-		if _, ok := all[name].(Database); ok {
+		if db, ok := all[name].(Database); ok && (lang == AnyLanguage || db.Language() == lang) {
 			out = append(out, name)
 		}
 	}
@@ -154,7 +166,8 @@ const (
 
 var nonIdent = regexp.MustCompile(`[^A-Za-z0-9_]`)
 
-func (postgres) Name() string { return "postgres" }
+func (postgres) Name() string       { return "postgres" }
+func (postgres) Language() Language { return SQL }
 
 func (postgres) OutputNames() []string {
 	return []string{"database", "host", "jdbcUrl", "password", "port", "url", "username"}
@@ -202,7 +215,8 @@ const (
 	myPassword = "envyard"
 )
 
-func (mysql) Name() string { return "mysql" }
+func (mysql) Name() string       { return "mysql" }
+func (mysql) Language() Language { return SQL }
 
 func (mysql) OutputNames() []string {
 	return []string{"database", "host", "jdbcUrl", "password", "port", "url", "username"}
@@ -243,6 +257,49 @@ func (mysql) Resources(databases []string) []k8s.Object {
 			[]any{k8s.Object{"name": "init", "configMap": k8s.Object{"name": "mysql-init"}}}, nil),
 		k8s.Service(myHost, "infra", myHost, myPort, myPort, 0),
 	}
+}
+
+type mongodb struct{}
+
+const (
+	mongoHost = "mongodb"
+	mongoPort = 27017
+)
+
+// mongoInit makes the server a replica set of one member (transactions and change streams need one) and succeeds
+// once it takes writes.
+const mongoInit = `try { if (rs.status().myState !== 1) quit(1) } catch (e) {
+  rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "mongodb:27017" }] }); quit(1) }`
+
+func (mongodb) Name() string          { return "mongodb" }
+func (mongodb) Language() Language    { return Mongo }
+func (mongodb) OutputNames() []string { return []string{"database", "host", "port", "url"} }
+
+func (mongodb) Outputs(service, database string) map[string]string {
+	db := DatabaseName(service, database)
+	return map[string]string{
+		"host":     mongoHost,
+		"port":     fmt.Sprint(mongoPort),
+		"database": db,
+		"url":      fmt.Sprintf("mongodb://%s:%d/%s?replicaSet=rs0", mongoHost, mongoPort, db),
+	}
+}
+
+func (m mongodb) URL(service, database string) string { return m.Outputs(service, database)["url"] }
+
+// Resources ignores the databases: MongoDB creates them on the first write.
+func (mongodb) Resources([]string) []k8s.Object {
+	c := container(mongoHost, "mongo:8.0", mongoPort, nil,
+		[]string{"--replSet", "rs0", "--bind_ip_all", "--wiredTigerCacheSizeGB", "0.25"}, "768Mi")
+	c["startupProbe"] = k8s.Object{
+		"exec":          k8s.Object{"command": []string{"mongosh", "--quiet", "--eval", mongoInit}},
+		"periodSeconds": 2, "timeoutSeconds": 15, "failureThreshold": 60,
+	}
+	d := k8s.Deployment(mongoHost, "infra", mongoHost, c, nil, nil)
+	pod := d["spec"].(k8s.Object)["template"].(k8s.Object)["spec"].(k8s.Object)
+	// the member has to reach itself by name before the Service sends traffic to it
+	pod["hostAliases"] = []any{k8s.Object{"ip": "127.0.0.1", "hostnames": []string{mongoHost}}}
+	return []k8s.Object{d, k8s.Service(mongoHost, "infra", mongoHost, mongoPort, mongoPort, 0)}
 }
 
 type kafka struct{}

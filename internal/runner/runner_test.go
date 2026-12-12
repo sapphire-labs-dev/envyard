@@ -2,6 +2,7 @@ package runner
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -26,6 +27,8 @@ type fakeAgent struct {
 	messages map[string][]runtime.Message
 	rows     map[string][]map[string]any // SQL -> rows
 	calls    []string
+
+	documents map[string][]json.RawMessage // MongoDB collection -> documents
 }
 
 func (f *fakeAgent) Stubs(svc string, stubs []runtime.Stub) error {
@@ -39,6 +42,10 @@ func (f *fakeAgent) Stubs(svc string, stubs []runtime.Stub) error {
 func (f *fakeAgent) SQL(req runtime.SQLRequest) (runtime.SQLResult, error) {
 	f.calls = append(f.calls, "sql "+req.URL+" "+req.SQL)
 	return runtime.SQLResult{Rows: f.rows[req.SQL]}, nil
+}
+func (f *fakeAgent) Mongo(req runtime.MongoRequest) (runtime.MongoResult, error) {
+	f.calls = append(f.calls, "mongo "+req.URL+" ("+req.Collection+") "+req.Document)
+	return runtime.MongoResult{Documents: f.documents[req.Collection]}, nil
 }
 func (f *fakeAgent) Reset(req runtime.ResetRequest) error {
 	f.calls = append(f.calls, fmt.Sprintf("reset pg=%d redis=%s kafka=%v", len(req.Databases), req.Redis, req.Kafka))
@@ -447,6 +454,57 @@ func TestMockedMessagesAreNotTheService(t *testing.T) {
 	for _, e := range res.Cases[0].Events {
 		if e.Kind == "kafka" && (e.From != Envyard || !e.Stubbed || e.Verdict != Unverified) {
 			t.Errorf("event = %+v", e)
+		}
+	}
+}
+
+func TestMongoInstructions(t *testing.T) {
+	lw, err := load.Workspace(filepath.Join("..", "..", "examples", "reviews", "envyard-workspace.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &fakeAgent{
+		onHTTP: func(runtime.HTTPAction) runtime.HTTPResult {
+			return runtime.HTTPResult{Status: 201, Body: `{"id":"65f0"}`}
+		},
+		documents: map[string][]json.RawMessage{
+			"reviews": {json.RawMessage(`{"_id":"65f0","stars":5}`)},
+		},
+	}
+	res, out := runWith(t, a, `@flow('reviews')
+
+Before Scenario:
+  [MONGO] executes {
+    "insert": "z", "documents": [ { "b": 1, "a": "$x" } ]
+  } on [reviews]
+
+Scenario: ok
+  When [HTTP] POST /reviews inputs [reviews] with { "stars": 5 }
+  Then [reviews] [HTTP] responds 201 with { "id": "$id" }
+  Then [reviews] [MONGO] query (reviews) { "_id": { "$oid": "$id" } } with [ { "_id": "$id", "stars": 5 } ]
+
+Scenario: bad
+  When [HTTP] POST /reviews inputs [reviews] with { "stars": 5 }
+  Then [reviews] [MONGO] query (reviews) with [ { "stars": 4 } ]
+  Then [reviews] [MONGO] query (nothing)
+`, func(r *Runner) { r.LW = lw })
+	if res.Passed != 1 || res.Failed != 1 {
+		t.Fatalf("result %+v\n%s", res, out)
+	}
+	calls := strings.Join(a.calls, "|")
+	const url = "mongodb://mongodb:27017/reviews?replicaSet=rs0"
+	for _, want := range []string{
+		"mongo " + url + " () {\n    \"insert\": \"z\", \"documents\": [ { \"b\": 1, \"a\": \"$x\" } ]\n  }", // as written: the order matters
+		"mongo " + url + ` (reviews) { "_id": { "$oid": "65f0" } }`,
+	} {
+		if !strings.Contains(calls, want) {
+			t.Errorf("missing %q in %s", want, calls)
+		}
+	}
+	got := strings.Join(res.Cases[1].Failures, "\n")
+	for _, want := range []string{"documents differ: $[0].stars: expected 4, got 5", "the query returned no documents"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in %s", want, got)
 		}
 	}
 }

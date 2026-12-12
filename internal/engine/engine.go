@@ -477,7 +477,7 @@ func (e *Engine) run(lw *model.LoadedWorkspace, fl *flowyard.Flow, p *plan.Plan,
 // ResetFor lists what a reset cleans in this plan: every database, Redis, and the Kafka consumers' lag.
 func ResetFor(p *plan.Plan) runtime.ResetRequest {
 	var req runtime.ResetRequest
-	for _, name := range infra.Databases() {
+	for _, name := range infra.Databases(infra.AnyLanguage) {
 		c, _ := infra.Find(name)
 		for _, db := range p.Infra[name] {
 			req.Databases = append(req.Databases, c.(infra.Database).URL("", db))

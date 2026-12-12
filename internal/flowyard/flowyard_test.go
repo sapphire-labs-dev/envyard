@@ -387,3 +387,34 @@ Scenario: s
 		t.Errorf("diagnostics:\n%s", all)
 	}
 }
+
+func TestMongoInstructionsAreChecked(t *testing.T) {
+	lw, err := load.Workspace(filepath.Join("..", "..", "examples", "reviews", "envyard-workspace.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const start = "@flow('x')\n\nScenario: s\n  When [HTTP] GET /products/a/rating inputs [reviews]\n  Then [reviews] [HTTP] responds 200\n  "
+	for line, want := range map[string]string{
+		`Then [reviews] [MONGO] query (c)`:                                             "",
+		`Then [reviews] [MONGO] query (c) { "with": { "$gt": 1 } } with { "a": "$a" }`: "",
+		"Then [reviews] [MONGO] query (c) {\n \"a\": 1\n }\n with [\n {} ]":            "",
+		`Then [reviews] [MONGO] query (c) { "_id": "$id" }`:                            "$id is not captured by a Then above: a filter only uses variables",
+		`Then [reviews] [MONGO] query (c) { "_id": { "$oid": "x" } }`:                  "invalid MongoDB document",
+		`Then [reviews] [MONGO] query (c) { a: 1 }`:                                    "invalid JSON in the filter",
+		`Then [reviews] [MONGO] query (c) with 5`:                                      "is a list of documents",
+		`Then [MONGO] executes { "ping": 1 } on [reviews]`:                             "'executes' is an action",
+		`Then not [reviews] [MONGO] query (c)`:                                         "'Then not' works with HTTP calls and Kafka outputs only",
+		`Then [reviews] [SQL] query "SELECT 1"`:                                        "no database for [SQL]: it does not declare mysql or postgres",
+		`Then [reviews] [MONGO] query (c) headers { "a": "b" }`:                        "database instructions have no headers",
+	} {
+		f, diags := flowyard.Parse("t.flowyard", start+line+"\n")
+		diags = append(diags, flowyard.Check(lw, f)...)
+		var all strings.Builder
+		for _, d := range diags {
+			all.WriteString(d.String() + "\n")
+		}
+		if (want == "" && len(diags) > 0) || !strings.Contains(all.String(), want) {
+			t.Errorf("%s\n  got: %s  want: %s", line, all.String(), want)
+		}
+	}
+}

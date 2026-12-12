@@ -205,7 +205,7 @@ func Validate(lw *model.LoadedWorkspace) Result {
 			checkTemplates(&r, p+"requires.infra."+cap, m.Requires.Infra[cap].Env, c.OutputNames())
 		}
 		var dbs []string
-		for _, name := range infra.Databases() {
+		for _, name := range infra.Databases(infra.SQL) {
 			if _, ok := m.Requires.Infra[name]; ok {
 				dbs = append(dbs, name)
 			}

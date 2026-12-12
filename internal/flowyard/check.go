@@ -13,6 +13,7 @@ import (
 	"github.com/sapphire-labs-dev/envyard/internal/infra"
 	"github.com/sapphire-labs-dev/envyard/internal/jsonmatch"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
+	"github.com/sapphire-labs-dev/envyard/internal/mongojson"
 )
 
 // Check validates a parsed file against the catalog and the contracts (docs/reference.md). No cluster needed.
@@ -88,6 +89,8 @@ func (c *checker) step(st Step, sc *Scenario) {
 		c.kafkaMock(st)
 	case SQLExec, SQLQuery:
 		c.sql(st)
+	case MongoExec, MongoQuery:
+		c.mongo(st)
 	}
 }
 
@@ -116,22 +119,37 @@ func (c *checker) httpMock(st Step) {
 }
 
 func (c *checker) sql(st Step) {
+	if strings.TrimSpace(st.SQL) == "" {
+		c.err(st.Line, "the SQL is empty")
+	}
+	c.database(st, infra.SQL, "rows")
+}
+
+func (c *checker) mongo(st Step) {
+	c.database(st, infra.Mongo, "documents")
+	if st.Document == "" || len(st.filterVars()) > 0 { // {"$oid": "$id"} is only valid with the value
+		return
+	}
+	if _, err := mongojson.Parse([]byte(st.Document)); err != nil {
+		c.err(st.Line, "invalid MongoDB document: %v", err)
+	}
+}
+
+// database checks that the service of an instruction has such a database, and the expected result.
+func (c *checker) database(st Step, lang infra.Language, what string) {
 	s := c.service(st.Line, st.Service)
 	if s == nil {
 		return
 	}
-	if _, _, ok := infra.DatabaseOf(s); !ok {
-		c.err(st.Line, "[%s] has no database: it does not declare %s in requires.infra", st.Service,
-			strings.Join(infra.Databases(), " or "))
-	}
-	if strings.TrimSpace(st.SQL) == "" {
-		c.err(st.Line, "the SQL is empty")
+	if _, _, ok := infra.DatabaseOf(s, lang); !ok {
+		c.err(st.Line, "[%s] has no database for [%s]: it does not declare %s in requires.infra", st.Service, lang,
+			strings.Join(infra.Databases(lang), " or "))
 	}
 	if st.HasBody {
 		switch st.Body.(type) {
 		case []any, map[string]any:
 		default:
-			c.err(st.Line, "the expected result of a query is a list of rows [ {...} ] or one row {...}")
+			c.err(st.Line, "the expected result of a query is a list of %s [ {...} ] or one of them {...}", what)
 		}
 	}
 }

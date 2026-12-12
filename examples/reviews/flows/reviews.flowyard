@@ -1,0 +1,29 @@
+# MongoDB: 'executes' runs a command and 'query' reads a collection. Filters and commands are Extended JSON, so an
+# ObjectId is { "$oid": "..." }; in the results it is just its text.
+@flow('reviews')
+@reset
+
+Before Scenario:
+  [MONGO] executes {
+    "insert": "reviews",
+    "documents": [ { "productId": "keyboard", "customerId": "bia", "stars": 2, "createdAt": { "$date": "2026-12-01T10:00:00Z" } } ]
+  } on [reviews]
+  [MONGO] executes { "insert": "ratings", "documents": [ { "_id": "keyboard", "total": 2, "count": 1 } ] } on [reviews]
+
+Scenario: a review changes the rating of the product
+  When [HTTP] POST /reviews inputs [reviews] with { "productId": "keyboard", "customerId": "ana", "stars": 5, "comment": "great" }
+  Then [reviews] [HTTP] responds 201 with { "id": "$review" }
+  Then [reviews] [MONGO] query (reviews) { "_id": { "$oid": "$review" } } with [
+    { "productId": "keyboard", "customerId": "ana", "stars": 5, "comment": "great", "createdAt": "*" }
+  ]
+  Then [reviews] [MONGO] query (ratings) with [ { "_id": "keyboard", "total": 7, "count": 2 } ]
+
+Scenario: a second review of the same customer changes nothing
+  When [HTTP] POST /reviews inputs [reviews] with { "productId": "keyboard", "customerId": "bia", "stars": 5 }
+  Then [reviews] [HTTP] responds 409
+  Then [reviews] [MONGO] query (reviews) { "stars": { "$gte": 1 } } with [ { "customerId": "bia", "stars": 2, "createdAt": "2026-12-01T10:00:00Z" } ]
+  Then [reviews] [MONGO] query (ratings) { "_id": "keyboard" } with { "count": 1 }
+
+Scenario: the rating is the average of the reviews
+  When [HTTP] GET /products/keyboard/rating inputs [reviews]
+  Then [reviews] [HTTP] responds 200 with { "average": 2, "count": 1 }

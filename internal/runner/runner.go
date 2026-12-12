@@ -29,6 +29,7 @@ type Agent interface {
 	Clear(services []string) error
 	Stubs(service string, stubs []runtime.Stub) error
 	SQL(runtime.SQLRequest) (runtime.SQLResult, error)
+	Mongo(runtime.MongoRequest) (runtime.MongoResult, error)
 	Reset(runtime.ResetRequest) error
 }
 
@@ -248,19 +249,19 @@ func (r *Runner) schema(topic string) (*runtime.Schema, error) {
 }
 
 // databaseURL is the connection URL of a service's database.
-func (r *Runner) databaseURL(service string) (string, error) {
+func (r *Runner) databaseURL(service string, lang infra.Language) (string, error) {
 	svc, err := r.LW.Service(service)
 	if err != nil {
 		return "", err
 	}
-	db, name, ok := infra.DatabaseOf(svc)
+	db, name, ok := infra.DatabaseOf(svc, lang)
 	if !ok {
 		return "", fmt.Errorf("[%s] has no database", service)
 	}
 	return db.URL(service, name), nil
 }
 
-// act performs an action (HTTP call, Kafka publish or SQL statement) through the agent. An HTTP call waits for
+// act performs an action (HTTP call, Kafka publish or database statement) through the agent. An HTTP call waits for
 // its response as long as the checks do, but never less than the default.
 func (r *Runner) act(st flowyard.Step, timeout time.Duration) (*runtime.HTTPResult, error) {
 	switch st.Kind {
@@ -284,8 +285,15 @@ func (r *Runner) act(st flowyard.Step, timeout time.Duration) (*runtime.HTTPResu
 			return nil, err
 		}
 		return nil, r.Agent.Produce(runtime.ProduceAction{Topic: st.Topic, Headers: st.Headers, Value: b, Schema: schema})
+	case flowyard.MongoExec:
+		url, err := r.databaseURL(st.Service, infra.Mongo)
+		if err != nil {
+			return nil, err
+		}
+		_, err = r.Agent.Mongo(runtime.MongoRequest{URL: url, Document: st.Document})
+		return nil, err
 	case flowyard.SQLExec:
-		url, err := r.databaseURL(st.Service)
+		url, err := r.databaseURL(st.Service, infra.SQL)
 		if err != nil {
 			return nil, err
 		}
@@ -535,8 +543,21 @@ func (r *Runner) check(st flowyard.Step, resp *runtime.HTTPResult, vars jsonmatc
 		}
 		return fmt.Sprintf("%s; %d message(s) seen, closest:\n%s", msg, len(near), near[0]), nil, nil
 
+	case flowyard.MongoQuery:
+		url, err := r.databaseURL(st.Service, infra.Mongo)
+		if err != nil {
+			return "", nil, err
+		}
+		res, err := r.Agent.Mongo(runtime.MongoRequest{URL: url, Collection: st.Collection,
+			Document: jsonmatch.FillText(st.Document, vars)})
+		if err != nil {
+			return "", nil, err
+		}
+		d, captured := rowsDiff(st, res.Documents, "document", vars)
+		return d, captured, nil
+
 	case flowyard.SQLQuery:
-		url, err := r.databaseURL(st.Service)
+		url, err := r.databaseURL(st.Service, infra.SQL)
 		if err != nil {
 			return "", nil, err
 		}
@@ -544,24 +565,24 @@ func (r *Runner) check(st flowyard.Step, resp *runtime.HTTPResult, vars jsonmatc
 		if err != nil {
 			return "", nil, err
 		}
-		d, captured := rowsDiff(st, res.Rows, vars)
+		d, captured := rowsDiff(st, res.Rows, "row", vars)
 		return d, captured, nil
 	}
 	return "", nil, fmt.Errorf("cannot check this instruction")
 }
 
 // rowsDiff compares query rows: [..] must match the rows in order; {..} must match one of them;
-// without 'with', at least one row is expected.
-func rowsDiff(st flowyard.Step, rows []map[string]any, vars jsonmatch.Vars) (string, jsonmatch.Vars) {
+// without 'with', at least one row is expected. What is the name of a row.
+func rowsDiff[T any](st flowyard.Step, rows []T, what string, vars jsonmatch.Vars) (string, jsonmatch.Vars) {
 	if rows == nil {
-		rows = []map[string]any{}
+		rows = []T{}
 	}
 	b, _ := json.Marshal(rows)
 	actual, _ := jsonmatch.Decode(string(b))
 	got := short(string(b))
 	if !st.HasBody {
 		if len(rows) == 0 {
-			return "the query returned no rows", nil
+			return "the query returned no " + what + "s", nil
 		}
 		return "", nil
 	}
@@ -571,11 +592,11 @@ func rowsDiff(st flowyard.Step, rows []map[string]any, vars jsonmatch.Vars) (str
 				return "", captured
 			}
 		}
-		return "no row matches; got " + got, nil
+		return "no " + what + " matches; got " + got, nil
 	}
 	d, captured := jsonmatch.MatchVars(st.Body, actual, vars)
 	if len(d) > 0 {
-		return fmt.Sprintf("rows differ: %s (got %s)", strings.Join(d, "; "), got), nil
+		return fmt.Sprintf("%ss differ: %s (got %s)", what, strings.Join(d, "; "), got), nil
 	}
 	return "", captured
 }

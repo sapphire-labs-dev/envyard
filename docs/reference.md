@@ -185,12 +185,13 @@ schema references. JSON Schema messages are read too. Protobuf without a Schema 
 | `services.<x>` | `url` (`http://x:port`), `host`, `port` |
 | `infra.postgres` | `host`, `port`, `database`, `username`, `password`, `jdbcUrl`, `url` (`postgres://...`) |
 | `infra.mysql` | the same; `jdbcUrl` is `jdbc:mysql://...`, `url` is `mysql://...` |
+| `infra.mongodb` | `host`, `port`, `database`, `url` (`mongodb://host:port/database?replicaSet=rs0`) |
 | `infra.kafka` | `bootstrapServers`, `host`, `port`, `schemaRegistryUrl` (`http://...`) |
 | `infra.redis` | `host`, `port`, `url` (`redis://...`) |
 
-A template with an unknown output is a validation error. `requires.infra.postgres` and
-`requires.infra.mysql` also accept `database: <name>` (default: the service name). A service has one SQL
-database, so `[SQL]` instructions do not say which.
+A template with an unknown output is a validation error. `requires.infra.postgres`,
+`mysql` and `mongodb` also accept `database: <name>` (default: the service name). A service has at most one SQL
+database, so `[SQL]` instructions do not say which; it may have MongoDB as well.
 
 ## The `.flowyard` format
 
@@ -241,6 +242,7 @@ comment   := "#" to the end of the line
 | `[HTTP] <METHOD> <path> inputs [svc] with <json>` | Envyard sends this request to `svc` |
 | `[KAFKA_MESSAGE] inputs to (<topic>) with <json>` | Envyard publishes this message to the topic |
 | `[SQL] executes "<sql>" on [svc]` | Envyard runs the statement on the database of `svc` |
+| `[MONGO] executes <json> on [svc]` | Envyard runs the [command](https://www.mongodb.com/docs/manual/reference/command/) on the MongoDB database of `svc` |
 
 **Stubs** (before the `When`, or in hooks):
 
@@ -257,12 +259,16 @@ comment   := "#" to the end of the line
 | `[svc] [KAFKA_MESSAGE] outputs to (<topic>) with <json>` | `svc` published this message to the topic |
 | `[svc] [HTTP] responds <status> [with <json>]` | the response to the trigger (`svc` is the target of the `When`) |
 | `[svc] [SQL] query "<select>" [with <json>]` | the result of the query on the database of `svc` |
+| `[svc] [MONGO] query (<collection>) [<filter>] [with <json>]` | the documents of the collection that match the filter |
 | `not [from] [HTTP] <METHOD> <path> inputs [to] [with <json>]` | `to` did **not** receive this from `from` |
 | `not [svc] [KAFKA_MESSAGE] outputs to (<topic>) [with <json>]` | `svc` did **not** publish this |
 
 - `query` without `with` expects at least one row; `with [ {...}, ... ]` compares the rows in order
-  (same count); `with { ... }` expects one of the rows to match.
+  (same count); `with { ... }` expects one of the rows to match. The same goes for documents.
 - SQL goes between double quotes (single quotes inside are fine; `\"` escapes a double quote).
+- MongoDB commands and filters are Extended JSON: `{ "$oid": "..." }`, `{ "$date": "2026-12-12T10:00:00Z" }`. The
+  documents in the results are plain JSON: an ObjectId is its text, dates are RFC 3339, every number is a number.
+  A filter may use a variable that a `Then` above captured: `{ "_id": { "$oid": "$id" } }`.
 - `with <json>` is optional for requests without a body (e.g. `GET`).
 - JSON may span several lines: reading goes on until the brackets close. `headers {`, `with {` and
   `outputs to (` may also start a new line.
@@ -340,7 +346,7 @@ Mock on (order-requested) with { "correlationId": "$id" } outputs to (order-resu
 
 - `Before Flow:` runs once, before the first scenario of the file.
 - `Before Scenario:` runs before each scenario.
-- Both accept the same actions as `When` (HTTP, Kafka, SQL) and `Mock` lines.
+- Both accept the same actions as `When` (HTTP, Kafka, SQL, MongoDB) and `Mock` lines.
 
 ### Reuse and reset
 
@@ -351,6 +357,7 @@ Mock on (order-requested) with { "correlationId": "$id" } outputs to (order-resu
   recreating anything:
   - Postgres and MySQL: `TRUNCATE` (`RESTART IDENTITY CASCADE` on Postgres) on every table of every database of the flow,
     except migration history (Flyway, Liquibase, `schema_migrations`);
+  - MongoDB: deletes every document of every collection, except those of Mongock. Indexes stay;
   - Redis: `FLUSHALL`;
   - Kafka: waits until **every consumer group has no lag**, so messages of the previous scenario do
     not leak into the next one. Topics and groups are kept. Lag that nobody is consuming does not block the
@@ -375,7 +382,7 @@ entrypoint   = target of the first HTTP When; exposed on the host (hostPort) for
 
 - A service that only **consumes** a checked message does not run: Envyard reads the topic itself.
 - The target of a `Then not ... inputs [to]` does not become a participant: the forbidden call is
-  seen by the proxy, even in front of a mock. `[SQL]` does make a service a participant: databases
+  seen by the proxy, even in front of a mock. `[SQL]` and `[MONGO]` do make a service a participant: databases
   only exist for real services.
 - What the scenarios do not observe is mocked even if it is called (in the example `orders` flow,
   `payments` and `inventory` are mocks).
@@ -384,7 +391,7 @@ entrypoint   = target of the first HTTP When; exposed on the host (hostPort) for
 - `--mock` on an **observed** service (the caller of an HTTP `Then` or the publisher of a Kafka
   `Then`) prints a warning: those checks will fail against a mock.
 - Every mocked service needs `mock.wiremock` or `provides.http.openapi`.
-- Postgres and MySQL run **one instance** each, with **one database per service**.
+- Postgres, MySQL and MongoDB run **one instance** each, with **one database per service**.
 
 ## What `check` verifies
 
@@ -408,6 +415,7 @@ entrypoint   = target of the first HTTP When; exposed on the host (hostPort) for
 | `Mock on`: both messages match the AsyncAPI; the one sent has the `required` fields | error |
 | a variable is captured before it is used | error |
 | `[SQL]`: the service declares `postgres` or `mysql` in `requires.infra` | error |
+| `[MONGO]`: the service declares `mongodb`, and the command or filter is valid | error |
 | `Then not` only with HTTP calls and Kafka messages; `Mock` only before the `When` | error |
 
 The contract is the source of truth: when the `payments` OpenAPI changes, scenarios that fell out of
@@ -427,6 +435,7 @@ date fail before anything runs.
 |---|---|---|
 | `postgres` | `postgres:16-alpine` | user and password `envyard`; one database per service |
 | `mysql` | `mysql:8.4` | user and password `envyard`; one database per service. `BOOLEAN` columns are `0`/`1` |
+| `mongodb` | `mongo:8.0` | a replica set of one member, so transactions and change streams work; no authentication |
 | `kafka` | Redpanda (dev-container mode) | Kafka API and Schema Registry, light; topics are created on first use |
 | `redis` | `redis:7-alpine` | |
 

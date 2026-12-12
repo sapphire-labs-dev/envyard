@@ -134,11 +134,14 @@ func (a *Agent) handleReset(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	for _, u := range req.Databases {
-		name, truncate := "postgres", truncateAll
-		if strings.HasPrefix(u, mysqlScheme) {
-			name, truncate = "mysql", mysqlTruncateAll
+		name, empty := "postgres", truncateAll
+		switch {
+		case strings.HasPrefix(u, mysqlScheme):
+			name, empty = "mysql", mysqlTruncateAll
+		case strings.HasPrefix(u, mongoScheme):
+			name, empty = "mongodb", mongoDeleteAll
 		}
-		if err := truncate(ctx, u); err != nil {
+		if err := empty(ctx, u); err != nil {
 			fail(w, http.StatusBadGateway, fmt.Errorf("reset %s: %w", name, err))
 			return
 		}

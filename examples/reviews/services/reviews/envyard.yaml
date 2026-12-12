@@ -1,0 +1,23 @@
+apiVersion: envyard.io/v1alpha1
+kind: Service
+name: reviews
+
+image:
+  build:
+    type: dockerfile
+    context: app
+    dockerfile: app/Dockerfile
+
+port: 8080
+health: /health
+resources: { memory: 128Mi }
+
+provides:
+  http:
+    openapi: api/openapi.yaml
+
+requires:
+  infra:
+    mongodb:
+      env:
+        MONGODB_URL: "{{url}}"
