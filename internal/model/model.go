@@ -120,11 +120,14 @@ type HTTP struct {
 	OpenAPI string `yaml:"openapi"`
 }
 
-// Event is a topic this service publishes.
+// Event is a topic this service publishes, and the contract of its messages: one of AsyncAPI (JSON), Avro or Proto.
+// The last two are for messages with a Schema Registry.
 type Event struct {
 	Topic    string `yaml:"topic"`
 	AsyncAPI string `yaml:"asyncapi"`
-	Avro     string `yaml:"avro"` // an .avsc schema, instead of asyncapi, for Avro messages with a Schema Registry
+	Avro     string `yaml:"avro"`    // an .avsc file
+	Proto    string `yaml:"proto"`   // a .proto file
+	Message  string `yaml:"message"` // which message of the .proto file; default: the first one
 }
 
 // Consumption is a topic this service reads. Envyard creates it before the services start and waits until the
@@ -196,18 +199,15 @@ func (s *Service) PublishesTopic(topic string) (Event, bool) {
 	return Event{}, false
 }
 
-// AvroOf returns the .avsc file of a topic, as declared by whoever publishes it, or "".
-func (lw *LoadedWorkspace) AvroOf(topic string) string {
+// Publisher returns the service that declares a topic in provides.events, and that declaration.
+func (lw *LoadedWorkspace) Publisher(topic string) (*LoadedService, Event, bool) {
 	for _, name := range lw.Names() {
 		s := lw.Services[name]
 		if e, ok := s.Manifest.PublishesTopic(topic); ok {
-			if e.Avro == "" {
-				return ""
-			}
-			return s.Resolve(e.Avro)
+			return s, e, true
 		}
 	}
-	return ""
+	return nil, Event{}, false
 }
 
 // LoadedService is a manifest plus the directory that holds it.

@@ -11,27 +11,82 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/hamba/avro/v2"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/sapphire-labs-dev/envyard/internal/avrojson"
 	"github.com/sapphire-labs-dev/envyard/internal/jsonmatch"
+	"github.com/sapphire-labs-dev/envyard/internal/protomsg"
 )
 
 // Messages written with a Schema Registry start with a zero byte and the 4-byte id of their schema.
 const registryHeader = 5
 
-// schemaCache keeps what the registry said: the schema of an id never changes.
-type schemaCache struct {
-	mu   sync.Mutex
-	byID map[uint32]registered
-	ids  map[string]uint32 // subject + schema -> id
+// codec converts between the JSON of a message and its bytes after the registry header.
+type codec interface {
+	decode(data []byte) (any, error)
+	encode(v any) ([]byte, error)
 }
 
-// registered is a schema of the registry. Schema is nil for JSON Schema, whose messages are plain JSON.
+type avroCodec struct{ schema avro.Schema }
+
+func (c avroCodec) decode(data []byte) (any, error) { return avrojson.Decode(c.schema, data) }
+func (c avroCodec) encode(v any) ([]byte, error)    { return avrojson.Encode(c.schema, v) }
+
+// protoCodec reads any message of the file and writes one of them.
+type protoCodec struct {
+	file    protoreflect.FileDescriptor
+	message protoreflect.MessageDescriptor
+}
+
+func (c protoCodec) decode(data []byte) (any, error) { return protomsg.Decode(c.file, data) }
+func (c protoCodec) encode(v any) ([]byte, error)    { return protomsg.Encode(c.message, v) }
+
+// jsonCodec is for JSON Schema: the messages are plain JSON.
+type jsonCodec struct{}
+
+func (jsonCodec) decode(data []byte) (any, error) { return jsonmatch.Decode(string(data)) }
+func (jsonCodec) encode(v any) ([]byte, error)    { return json.Marshal(v) }
+
+func newCodec(s Schema, refs []reference) (codec, error) {
+	switch s.Type {
+	case "", Avro:
+		var texts []string
+		for _, r := range refs {
+			texts = append(texts, r.schema)
+		}
+		schema, err := avrojson.Parse(s.Text, texts...)
+		return avroCodec{schema}, err
+	case Protobuf:
+		imports := map[string]string{}
+		for _, r := range refs {
+			imports[r.name] = r.schema
+		}
+		f, err := protomsg.Parse(s.Text, imports)
+		if err != nil {
+			return nil, err
+		}
+		m, err := protomsg.Message(f, s.Message)
+		return protoCodec{f, m}, err
+	case "JSON":
+		return jsonCodec{}, nil
+	}
+	return nil, fmt.Errorf("%s messages are not supported", s.Type)
+}
+
+// schemaCache keeps what the registry said: the schema of an id never changes.
+type schemaCache struct {
+	mu         sync.Mutex
+	byID       map[uint32]codec
+	registered map[string]registered // by topic and schema
+}
+
 type registered struct {
-	schema avro.Schema
+	id    uint32
+	codec codec
 }
 
 // decode returns the JSON of a message value. Values that do not come from a registry are returned as they are.
@@ -40,27 +95,24 @@ func (a *Agent) decode(ctx context.Context, value []byte) (string, error) {
 		return string(value), nil
 	}
 	id := binary.BigEndian.Uint32(value[1:registryHeader])
-	s, err := a.schemaByID(ctx, id)
+	c, err := a.codecByID(ctx, id)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("schema %d: %w", id, err)
 	}
-	if s.schema == nil {
-		return string(value[registryHeader:]), nil
-	}
-	v, err := avrojson.Decode(s.schema, value[registryHeader:])
+	v, err := c.decode(value[registryHeader:])
 	if err != nil {
-		return "", fmt.Errorf("it does not match its Avro schema (id %d): %w", id, err)
+		return "", fmt.Errorf("it does not match its schema (id %d): %w", id, err)
 	}
 	b, err := json.Marshal(v)
 	return string(b), err
 }
 
-// encode returns the bytes to publish for a JSON value: itself or, with a schema, Avro registered for the topic.
-func (a *Agent) encode(ctx context.Context, topic, schema string, value []byte) ([]byte, error) {
-	if schema == "" {
+// encode returns the bytes to publish for a JSON value: itself or, with a schema, what it says.
+func (a *Agent) encode(ctx context.Context, topic string, schema *Schema, value []byte) ([]byte, error) {
+	if schema == nil {
 		return value, nil
 	}
-	id, s, err := a.codec(ctx, topic, schema)
+	id, c, err := a.register(ctx, topic, schema)
 	if err != nil {
 		return nil, err
 	}
@@ -68,30 +120,27 @@ func (a *Agent) encode(ctx context.Context, topic, schema string, value []byte) 
 	if err != nil {
 		return nil, err
 	}
-	body, err := avrojson.Encode(s, v)
+	body, err := c.encode(v)
 	if err != nil {
 		return nil, err
 	}
 	return append(binary.BigEndian.AppendUint32([]byte{0}, id), body...), nil
 }
 
-// codec registers a schema for the values of a topic, as the usual serializers do, and returns its id.
-func (a *Agent) codec(ctx context.Context, topic, schema string) (uint32, avro.Schema, error) {
-	if schema == "" {
-		return 0, nil, nil
+// register adds a schema to the registry for the values of a topic, as the usual serializers do.
+func (a *Agent) register(ctx context.Context, topic string, schema *Schema) (uint32, codec, error) {
+	key := strings.Join([]string{topic, schema.Type, schema.Message, schema.Text}, "\n")
+	a.schemas.mu.Lock()
+	r, ok := a.schemas.registered[key]
+	a.schemas.mu.Unlock()
+	if ok {
+		return r.id, r.codec, nil
 	}
-	s, err := avrojson.Parse(schema)
+	c, err := newCodec(*schema, nil)
 	if err != nil {
 		return 0, nil, err
 	}
-	key := topic + "\n" + schema
-	a.schemas.mu.Lock()
-	id, ok := a.schemas.ids[key]
-	a.schemas.mu.Unlock()
-	if ok {
-		return id, s, nil
-	}
-	body, _ := json.Marshal(map[string]string{"schema": schema})
+	body, _ := json.Marshal(map[string]string{"schema": schema.Text, "schemaType": schema.Type})
 	var res struct {
 		ID uint32 `json:"id"`
 	}
@@ -100,61 +149,59 @@ func (a *Agent) codec(ctx context.Context, topic, schema string) (uint32, avro.S
 	}
 	a.schemas.mu.Lock()
 	defer a.schemas.mu.Unlock()
-	if a.schemas.ids == nil {
-		a.schemas.ids = map[string]uint32{}
+	if a.schemas.registered == nil {
+		a.schemas.registered = map[string]registered{}
 	}
-	a.schemas.ids[key] = res.ID
-	return res.ID, s, nil
+	a.schemas.registered[key] = registered{res.ID, c}
+	return res.ID, c, nil
 }
 
 type registrySchema struct {
 	Type       string `json:"schemaType"` // empty: AVRO
 	Schema     string `json:"schema"`
 	References []struct {
+		Name    string `json:"name"`
 		Subject string `json:"subject"`
 		Version int    `json:"version"`
 	} `json:"references"`
 }
 
-func (a *Agent) schemaByID(ctx context.Context, id uint32) (registered, error) {
+// reference is a schema another one uses: by type name in Avro, by import path in Protobuf.
+type reference struct{ name, schema string }
+
+func (a *Agent) codecByID(ctx context.Context, id uint32) (codec, error) {
 	a.schemas.mu.Lock()
-	s, ok := a.schemas.byID[id]
+	c, ok := a.schemas.byID[id]
 	a.schemas.mu.Unlock()
 	if ok {
-		return s, nil
+		return c, nil
 	}
 	var res registrySchema
 	if err := a.registry(ctx, http.MethodGet, fmt.Sprintf("/schemas/ids/%d", id), nil, &res); err != nil {
-		return s, fmt.Errorf("schema %d: %w", id, err)
+		return nil, err
 	}
-	switch res.Type {
-	case "", "AVRO":
-		refs, err := a.references(ctx, res, 0)
-		if err != nil {
-			return s, fmt.Errorf("schema %d: %w", id, err)
-		}
-		if s.schema, err = avrojson.Parse(res.Schema, refs...); err != nil {
-			return s, fmt.Errorf("schema %d: %w", id, err)
-		}
-	case "JSON":
-	default:
-		return s, fmt.Errorf("schema %d is %s: only Avro and JSON messages can be read", id, res.Type)
+	refs, err := a.references(ctx, res, 0)
+	if err != nil {
+		return nil, err
+	}
+	if c, err = newCodec(Schema{Type: res.Type, Text: res.Schema}, refs); err != nil {
+		return nil, err
 	}
 	a.schemas.mu.Lock()
 	defer a.schemas.mu.Unlock()
 	if a.schemas.byID == nil {
-		a.schemas.byID = map[uint32]registered{}
+		a.schemas.byID = map[uint32]codec{}
 	}
-	a.schemas.byID[id] = s
-	return s, nil
+	a.schemas.byID[id] = c
+	return c, nil
 }
 
 // references returns the schemas that another one uses, dependencies first.
-func (a *Agent) references(ctx context.Context, s registrySchema, depth int) ([]string, error) {
+func (a *Agent) references(ctx context.Context, s registrySchema, depth int) ([]reference, error) {
 	if depth > 20 {
 		return nil, errors.New("too many nested references")
 	}
-	var out []string
+	var out []reference
 	for _, ref := range s.References {
 		var r registrySchema
 		path := fmt.Sprintf("/subjects/%s/versions/%d", url.PathEscape(ref.Subject), ref.Version)
@@ -165,9 +212,9 @@ func (a *Agent) references(ctx context.Context, s registrySchema, depth int) ([]
 		if err != nil {
 			return nil, err
 		}
-		for _, schema := range append(nested, r.Schema) {
-			if !slices.Contains(out, schema) { // two references may share a third
-				out = append(out, schema)
+		for _, n := range append(nested, reference{ref.Name, r.Schema}) {
+			if !slices.Contains(out, n) { // two references may share a third
+				out = append(out, n)
 			}
 		}
 	}

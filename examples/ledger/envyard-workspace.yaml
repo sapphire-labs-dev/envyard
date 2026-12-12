@@ -10,4 +10,5 @@ cluster:
 services:
   ledger:   { path: services/ledger }
   payments: { path: services/payments } # never runs here: only its contract is used
-  auditor:  { path: services/auditor }  # same
+  receipts: { path: services/receipts } # Python
+  auditor:  { path: services/auditor }  # Spring; runs in the flow audit only

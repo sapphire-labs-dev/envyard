@@ -1,0 +1,30 @@
+# Protobuf messages are written as JSON, with the names in lowerCamelCase: payment_id is paymentId.
+@flow('receipts')
+@timeout('15s')
+
+Scenario: a receipt is issued and sent by email
+  When [KAFKA_MESSAGE] inputs to (receipt-requested) with {
+    "paymentId": "pay-1",
+    "lines": [
+      { "description": "Keyboard", "quantity": 2, "unitCents": 15000 },
+      { "description": "Cable", "quantity": 1, "unitCents": 990 }
+    ],
+    "channel": "EMAIL", "email": "ana@example.com", "paidAt": "2026-12-12T10:00:00Z"
+  }
+  Then [receipts] [KAFKA_MESSAGE] outputs to (receipt-issued) with {
+    "receiptId": "*", "paymentId": "pay-1", "totalCents": 30990,
+    "channel": "EMAIL", "sentTo": "ana@example.com", "paidAt": "2026-12-12T10:00:00Z"
+  }
+
+# Fields that were not sent have their zero value, and optional ones are null.
+Scenario: a printed receipt has no address
+  When [KAFKA_MESSAGE] inputs to (receipt-requested) with { "paymentId": "pay-2", "channel": "PRINT" }
+  Then [receipts] [KAFKA_MESSAGE] outputs to (receipt-issued) with {
+    "paymentId": "pay-2", "totalCents": 0, "channel": "PRINT", "sentTo": null
+  }
+
+Scenario: the customer asks for a printed receipt by email
+  Mock on (receipt-issued) with { "paymentId": "$payment", "channel": "PRINT" }
+    outputs to (receipt-requested) with { "paymentId": "$payment", "channel": "EMAIL", "email": "ana@example.com" }
+  When [KAFKA_MESSAGE] inputs to (receipt-requested) with { "paymentId": "pay-3", "channel": "PRINT" }
+  Then [receipts] [KAFKA_MESSAGE] outputs to (receipt-issued) with { "paymentId": "pay-3", "sentTo": "ana@example.com" }

@@ -54,7 +54,7 @@ func TestAvroAndDatabases(t *testing.T) {
 	m.Provides.Events[0].AsyncAPI = "x.yaml"
 	lw.MustService("payments").Manifest.Provides.Events[0].Avro = "nope.avsc"
 	got := strings.Join(load.Validate(lw).Errors, "\n")
-	for _, want := range []string{"one SQL database, not mysql and postgres", "asyncapi or avro, not both", "avro file not found: nope.avsc"} {
+	for _, want := range []string{"one SQL database, not mysql and postgres", "only one of asyncapi, avro and proto", "avro file not found: nope.avsc"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in:\n%s", want, got)
 		}

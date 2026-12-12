@@ -1,0 +1,28 @@
+apiVersion: envyard.io/v1alpha1
+kind: Service
+name: receipts
+
+image:
+  build:
+    type: dockerfile
+    context: app
+    dockerfile: app/Dockerfile
+
+worker: true
+resources: { memory: 128Mi }
+
+provides:
+  events:
+    - topic: receipt-issued
+      proto: proto/receipts.proto
+      message: ReceiptIssued
+
+consumes:
+  - topic: receipt-requested
+
+requires:
+  infra:
+    kafka:
+      env:
+        KAFKA_BROKERS: "{{bootstrapServers}}"
+        SCHEMA_REGISTRY_URL: "{{schemaRegistryUrl}}"

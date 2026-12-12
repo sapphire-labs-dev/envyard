@@ -11,3 +11,5 @@ provides:
   events:
     - topic: payment-approved
       avro: avro/payment-approved.avsc
+    - topic: receipt-requested
+      proto: proto/receipts.proto # its first message, ReceiptRequested

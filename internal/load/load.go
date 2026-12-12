@@ -232,14 +232,21 @@ func Validate(lw *model.LoadedWorkspace) Result {
 			if e.Topic == "" {
 				errf("%sprovides.events: 'topic' is required", p)
 			}
-			if e.AsyncAPI != "" && e.Avro != "" {
-				errf("%sprovides.events[%s]: asyncapi or avro, not both", p, e.Topic)
+			contracts := 0
+			for _, c := range []struct{ field, file string }{{"asyncapi", e.AsyncAPI}, {"avro", e.Avro}, {"proto", e.Proto}} {
+				if c.file == "" {
+					continue
+				}
+				contracts++
+				if !isFile(s.Resolve(c.file)) {
+					errf("%sprovides.events[%s].%s file not found: %s", p, e.Topic, c.field, c.file)
+				}
 			}
-			if e.Avro != "" && !isFile(s.Resolve(e.Avro)) {
-				errf("%sprovides.events[%s].avro file not found: %s", p, e.Topic, e.Avro)
+			if contracts > 1 {
+				errf("%sprovides.events[%s]: only one of asyncapi, avro and proto", p, e.Topic)
 			}
-			if e.AsyncAPI != "" && !isFile(s.Resolve(e.AsyncAPI)) {
-				errf("%sprovides.events[%s].asyncapi file not found: %s", p, e.Topic, e.AsyncAPI)
+			if e.Message != "" && e.Proto == "" {
+				errf("%sprovides.events[%s].message is only for proto", p, e.Topic)
 			}
 		}
 		if m.Mock.WireMock != "" && !isDir(s.Resolve(m.Mock.WireMock)) {

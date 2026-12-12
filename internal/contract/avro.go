@@ -24,12 +24,13 @@ func LoadAvro(path string) (*openapi3.Schema, error) {
 	return fromAvro(s, map[string]*openapi3.Schema{}), nil
 }
 
+func typed(types ...string) *openapi3.Schema {
+	t := openapi3.Types(types)
+	return &openapi3.Schema{Type: &t}
+}
+
 // fromAvro converts a schema; named has the records seen so far, which may be recursive.
 func fromAvro(s avro.Schema, named map[string]*openapi3.Schema) *openapi3.Schema {
-	typed := func(types ...string) *openapi3.Schema {
-		t := openapi3.Types(types)
-		return &openapi3.Schema{Type: &t}
-	}
 	ref := func(s avro.Schema) *openapi3.SchemaRef { return openapi3.NewSchemaRef("", fromAvro(s, named)) }
 
 	switch t := s.(type) {

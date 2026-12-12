@@ -13,18 +13,21 @@ import (
 const (
 	moneySchema = `{"type":"record","name":"Money","namespace":"a","fields":[{"name":"v","type":{"type":"bytes","logicalType":"decimal","precision":8,"scale":2}}]}`
 	orderSchema = `{"type":"record","name":"Order","namespace":"a","fields":[{"name":"id","type":"string"},{"name":"total","type":"a.Money"}]}`
+	protoSchema = `syntax = "proto3"; message A { string x = 1; } message B { int64 user_id = 1; }`
 	flatSchema  = `{"type":"record","name":"Flat","fields":[{"name":"n","type":"int"}]}`
 )
 
-// fakeRegistry knows schema 1 (Order, which references Money), 2 (Protobuf), 3 (JSON Schema) and 7 (what is registered).
+// fakeRegistry knows schema 1 (Order, which references Money), 2 (an unknown type), 3 (JSON Schema) and 7 (what is registered).
 func fakeRegistry(t *testing.T) (*Agent, *[]string) {
 	var calls []string
 	answers := map[string]any{
 		"GET /schemas/ids/1":              map[string]any{"schema": orderSchema, "references": []any{map[string]any{"name": "a.Money", "subject": "money", "version": 4}}},
 		"GET /subjects/money/versions/4":  map[string]any{"schema": moneySchema},
-		"GET /schemas/ids/2":              map[string]any{"schema": "message X {}", "schemaType": "PROTOBUF"},
+		"GET /schemas/ids/2":              map[string]any{"schema": "?", "schemaType": "THRIFT"},
 		"GET /schemas/ids/3":              map[string]any{"schema": "{}", "schemaType": "JSON"},
 		"GET /schemas/ids/7":              map[string]any{"schema": flatSchema},
+		"GET /schemas/ids/8":              map[string]any{"schema": protoSchema, "schemaType": "PROTOBUF"},
+		"POST /subjects/p-value/versions": map[string]any{"id": 8},
 		"POST /subjects/t-value/versions": map[string]any{"id": 7},
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -46,7 +49,7 @@ func TestAvroMessages(t *testing.T) {
 	a, calls := fakeRegistry(t)
 	ctx := context.Background()
 
-	b, err := a.encode(ctx, "t", flatSchema, []byte(`{"n": 5}`))
+	b, err := a.encode(ctx, "t", &Schema{Type: Avro, Text: flatSchema}, []byte(`{"n": 5}`))
 	if err != nil || fmt.Sprint(b) != "[0 0 0 0 7 10]" {
 		t.Fatalf("encoded %v, %v", b, err)
 	}
@@ -69,15 +72,31 @@ func TestAvroMessages(t *testing.T) {
 	if got, err := a.decode(ctx, []byte(`{"plain":true}`)); err != nil || got != `{"plain":true}` {
 		t.Errorf("plain JSON: %s, %v", got, err)
 	}
-	for id, want := range map[byte]string{2: "PROTOBUF", 9: "not found"} {
+	for id, want := range map[byte]string{2: "THRIFT", 9: "not found"} {
 		if _, err := a.decode(ctx, []byte{0, 0, 0, 0, id, 1}); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("schema %d: %v", id, err)
 		}
 	}
-	if _, err := a.encode(ctx, "t", flatSchema, []byte(`{"n": "x"}`)); err == nil {
+	if _, err := a.encode(ctx, "t", &Schema{Type: Avro, Text: flatSchema}, []byte(`{"n": "x"}`)); err == nil {
 		t.Error("an invalid message was encoded")
 	}
-	if b, err := a.encode(ctx, "t", "", []byte(`{"n": 5}`)); err != nil || string(b) != `{"n": 5}` {
+	if b, err := a.encode(ctx, "t", nil, []byte(`{"n": 5}`)); err != nil || string(b) != `{"n": 5}` {
 		t.Errorf("without a schema: %s, %v", b, err)
+	}
+}
+
+func TestProtobufMessages(t *testing.T) {
+	a, _ := fakeRegistry(t)
+	ctx := context.Background()
+	schema := &Schema{Type: Protobuf, Text: protoSchema, Message: "B"}
+	b, err := a.encode(ctx, "p", schema, []byte(`{"userId": 5}`))
+	if err != nil || fmt.Sprint(b) != "[0 0 0 0 8 2 2 8 5]" { // id 8, one index: 1, field 1 = 5
+		t.Fatalf("encoded %v, %v", b, err)
+	}
+	if got, err := a.decode(ctx, b); err != nil || got != `{"userId":5}` {
+		t.Errorf("decoded %s, %v", got, err)
+	}
+	if _, err := a.encode(ctx, "p", &Schema{Type: Protobuf, Text: protoSchema, Message: "C"}, []byte(`{}`)); err == nil {
+		t.Error("an unknown message was encoded")
 	}
 }

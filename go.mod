@@ -3,6 +3,7 @@ module github.com/sapphire-labs-dev/envyard
 go 1.26
 
 require (
+	github.com/bufbuild/protocompile v0.14.1
 	github.com/getkin/kin-openapi v0.154.0
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/hamba/avro/v2 v2.31.0
@@ -10,6 +11,7 @@ require (
 	github.com/spf13/cobra v1.8.1
 	github.com/twmb/franz-go v1.18.0
 	github.com/twmb/franz-go/pkg/kadm v1.14.0
+	google.golang.org/protobuf v1.36.12
 	gopkg.in/yaml.v3 v3.0.1
 )
 
@@ -33,5 +35,6 @@ require (
 	github.com/twmb/franz-go/pkg/kmsg v1.9.0 // indirect
 	go.yaml.in/yaml/v4 v4.0.0 // indirect
 	golang.org/x/crypto v0.28.0 // indirect
+	golang.org/x/sync v0.19.0 // indirect
 	golang.org/x/text v0.19.0 // indirect
 )

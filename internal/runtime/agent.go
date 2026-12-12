@@ -145,7 +145,7 @@ func (a *Agent) handleProduce(w http.ResponseWriter, r *http.Request) {
 	defer cl.Close()
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	value, err := a.encode(ctx, act.Topic, act.Avro, act.Value)
+	value, err := a.encode(ctx, act.Topic, act.Schema, act.Value)
 	if err != nil {
 		fail(w, http.StatusBadRequest, fmt.Errorf("message for %s: %w", act.Topic, err))
 		return

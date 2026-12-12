@@ -1,4 +1,0 @@
-{
-  "type": "record", "name": "EntryAcknowledged", "namespace": "com.acme.auditor",
-  "fields": [{ "name": "entryId", "type": "string" }]
-}

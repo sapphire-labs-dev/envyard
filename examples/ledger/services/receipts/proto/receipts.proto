@@ -1,0 +1,33 @@
+syntax = "proto3";
+
+package acme.receipts;
+
+import "google/protobuf/timestamp.proto";
+
+enum Channel {
+  CHANNEL_UNSPECIFIED = 0;
+  EMAIL = 1;
+  PRINT = 2;
+}
+
+message ReceiptRequested {
+  message Line {
+    string description = 1;
+    int32 quantity = 2;
+    int64 unit_cents = 3;
+  }
+  string payment_id = 1;
+  repeated Line lines = 2;
+  Channel channel = 3;
+  google.protobuf.Timestamp paid_at = 4;
+  optional string email = 5;
+}
+
+message ReceiptIssued {
+  string receipt_id = 1;
+  string payment_id = 2;
+  int64 total_cents = 3;
+  Channel channel = 4;
+  google.protobuf.Timestamp paid_at = 5;
+  optional string sent_to = 6;
+}

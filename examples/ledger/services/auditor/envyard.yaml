@@ -4,10 +4,26 @@ name: auditor
 
 image:
   repository: ghcr.io/acme/auditor
+  build:
+    type: jib
 
 worker: true
+resources: { memory: 384Mi }
+
+env:
+  JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=75 -XX:+UseSerialGC -XX:TieredStopAtLevel=1"
 
 provides:
   events:
     - topic: entry-acknowledged
-      avro: avro/entry-acknowledged.avsc
+      avro: src/main/avro/entry-acknowledged.avsc
+
+consumes:
+  - topic: entry-recorded
+
+requires:
+  infra:
+    kafka:
+      env:
+        SPRING_KAFKA_BOOTSTRAP_SERVERS: "{{bootstrapServers}}"
+        SPRING_KAFKA_PROPERTIES_SCHEMA_REGISTRY_URL: "{{schemaRegistryUrl}}"

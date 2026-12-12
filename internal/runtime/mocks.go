@@ -65,7 +65,10 @@ func (a *Agent) handleKafkaMocks(w http.ResponseWriter, r *http.Request) {
 		topics = append(topics, m.Topic)
 	}
 	for _, m := range req.Mocks { // fails now, not when a message arrives
-		if _, _, err := a.codec(ctx, m.ReplyTopic, m.ReplyAvro); m.ReplyAvro != "" && err != nil {
+		if m.ReplySchema == nil {
+			continue
+		}
+		if _, _, err := a.register(ctx, m.ReplyTopic, m.ReplySchema); err != nil {
 			fail(w, http.StatusBadRequest, fmt.Errorf("messages for %s: %w", m.ReplyTopic, err))
 			return
 		}
@@ -111,7 +114,9 @@ func (a *Agent) answer(ctx context.Context, cl *kgo.Client, mocks []KafkaMock, r
 		log.Printf("mock: message on %s: %v", rec.Topic, err) // a mock without 'with' still answers it
 	}
 	m := &a.mocks
-	encode := func(m KafkaMock, body []byte) ([]byte, error) { return a.encode(ctx, m.ReplyTopic, m.ReplyAvro, body) }
+	encode := func(m KafkaMock, body []byte) ([]byte, error) {
+		return a.encode(ctx, m.ReplyTopic, m.ReplySchema, body)
+	}
 	for _, reply := range repliesTo(mocks, rec, value, encode) {
 		m.mu.Lock()
 		out, err := cl.ProduceSync(ctx, reply).First()

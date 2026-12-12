@@ -65,13 +65,26 @@ type HTTPResult struct {
 	Body    string            `json:"body"`
 }
 
+// Types of Schema, as the Schema Registry calls them.
+const (
+	Avro     = "AVRO"
+	Protobuf = "PROTOBUF"
+)
+
+// Schema is the schema of the messages of a topic.
+type Schema struct {
+	Type    string `json:"type"`
+	Text    string `json:"text"`
+	Message string `json:"message,omitempty"` // Protobuf: which message of the file; default: the first one
+}
+
 // ProduceAction publishes a message.
 type ProduceAction struct {
 	Topic   string            `json:"topic"`
 	Headers map[string]string `json:"headers,omitempty"` // see headerText
 	Value   json.RawMessage   `json:"value"`
-	// Avro is the schema to encode Value with; empty: it is sent as JSON.
-	Avro string `json:"avro,omitempty"`
+	// Schema is what to encode Value with; nil: it is sent as JSON.
+	Schema *Schema `json:"schema,omitempty"`
 }
 
 // KafkaMock answers messages of a topic on another one. Variables ($name) that Headers and Match capture can be
@@ -83,8 +96,8 @@ type KafkaMock struct {
 	ReplyTopic   string            `json:"replyTopic"`
 	ReplyHeaders map[string]string `json:"replyHeaders,omitempty"`
 	Reply        json.RawMessage   `json:"reply"`
-	// ReplyAvro is the schema to encode the reply with; empty: it is sent as JSON.
-	ReplyAvro string `json:"replyAvro,omitempty"`
+	// ReplySchema is what to encode the reply with; nil: it is sent as JSON.
+	ReplySchema *Schema `json:"replySchema,omitempty"`
 }
 
 // KafkaMocksRequest replaces the Kafka mocks (an empty list removes them).
@@ -129,7 +142,7 @@ type Message struct {
 	Partition int32             `json:"partition"`
 	Offset    int64             `json:"offset"`
 	Key       string            `json:"key,omitempty"`
-	Value     string            `json:"value"`             // JSON, also when the message is Avro
+	Value     string            `json:"value"`             // JSON, also when the message is Avro or Protobuf
 	Error     string            `json:"error,omitempty"`   // why Value could not be read
 	Headers   map[string]string `json:"headers,omitempty"` // see headerText
 	Mocked    bool              `json:"mocked,omitempty"`  // published by a Mock line

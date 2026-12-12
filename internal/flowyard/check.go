@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/getkin/kin-openapi/openapi3"
+
 	"github.com/sapphire-labs-dev/envyard/internal/contract"
 	"github.com/sapphire-labs-dev/envyard/internal/infra"
 	"github.com/sapphire-labs-dev/envyard/internal/jsonmatch"
@@ -267,30 +269,33 @@ func (c *checker) kafkaMock(st Step) {
 
 // message validates what goes through a topic against the AsyncAPI of whoever publishes it in the catalog.
 func (c *checker) message(line int, topic string, body any, m contract.Mode) {
-	for _, name := range c.lw.Names() {
-		s := c.lw.Services[name]
-		if ev, ok := s.Manifest.PublishesTopic(topic); ok {
-			c.validateMessage(line, topic, body, s, ev, m)
-			return
-		}
+	if s, ev, ok := c.lw.Publisher(topic); ok {
+		c.validateMessage(line, topic, body, s, ev, m)
+		return
 	}
 	c.warn(line, "no service declares topic (%s) in provides.events; the message cannot be validated", topic)
 }
 
 func (c *checker) validateMessage(line int, topic string, body any, s *model.LoadedService, ev model.Event, m contract.Mode) {
-	if ev.Avro != "" {
-		schema, err := contract.LoadAvro(s.Resolve(ev.Avro))
+	if ev.Avro != "" || ev.Proto != "" {
+		kind := "Avro"
+		load := func() (*openapi3.Schema, error) { return contract.LoadAvro(s.Resolve(ev.Avro)) }
+		if ev.Proto != "" {
+			kind = "Protobuf"
+			load = func() (*openapi3.Schema, error) { return contract.LoadProto(s.Resolve(ev.Proto), ev.Message) }
+		}
+		schema, err := load()
 		if err != nil {
 			c.err(line, "%v", err)
 			return
 		}
 		for _, e := range contract.Validate(schema, jsonmatch.Blank(body), m) {
-			c.err(line, "message does not match the Avro schema of [%s] (%s): %s", s.Name, topic, e)
+			c.err(line, "message does not match the %s schema of [%s] (%s): %s", kind, s.Name, topic, e)
 		}
 		return
 	}
 	if ev.AsyncAPI == "" {
-		c.warn(line, "[%s] declares (%s) without asyncapi or avro; the message cannot be validated", s.Name, topic)
+		c.warn(line, "[%s] declares (%s) without asyncapi, avro or proto; the message cannot be validated", s.Name, topic)
 		return
 	}
 	doc, err := contract.LoadAsyncAPI(s.Resolve(ev.AsyncAPI))

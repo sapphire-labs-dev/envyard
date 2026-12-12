@@ -173,7 +173,7 @@ func (r *Runner) installStubs(steps []flowyard.Step) error {
 			}
 			m.Reply, _ = json.Marshal(st.Reply.Body)
 			var err error
-			if m.ReplyAvro, err = r.avro(st.Reply.Topic); err != nil {
+			if m.ReplySchema, err = r.schema(st.Reply.Topic); err != nil {
 				return err
 			}
 			mocks = append(mocks, m)
@@ -231,14 +231,20 @@ func (r *Runner) hooks(name string, steps []flowyard.Step, timeout time.Duration
 	return nil
 }
 
-// avro is the Avro schema of a topic, or "" when its messages are JSON.
-func (r *Runner) avro(topic string) (string, error) {
-	file := r.LW.AvroOf(topic)
-	if file == "" {
-		return "", nil
+// schema is what messages of a topic are encoded with, or nil when they are JSON.
+func (r *Runner) schema(topic string) (*runtime.Schema, error) {
+	s, ev, _ := r.LW.Publisher(topic)
+	out := &runtime.Schema{Type: runtime.Avro, Message: ev.Message}
+	file := ev.Avro
+	if ev.Proto != "" {
+		out.Type, file = runtime.Protobuf, ev.Proto
 	}
-	b, err := os.ReadFile(file)
-	return string(b), err
+	if file == "" {
+		return nil, nil
+	}
+	b, err := os.ReadFile(s.Resolve(file))
+	out.Text = string(b)
+	return out, err
 }
 
 // databaseURL is the connection URL of a service's database.
@@ -273,11 +279,11 @@ func (r *Runner) act(st flowyard.Step, timeout time.Duration) (*runtime.HTTPResu
 		return &res, err
 	case flowyard.KafkaInput:
 		b, _ := json.Marshal(st.Body)
-		schema, err := r.avro(st.Topic)
+		schema, err := r.schema(st.Topic)
 		if err != nil {
 			return nil, err
 		}
-		return nil, r.Agent.Produce(runtime.ProduceAction{Topic: st.Topic, Headers: st.Headers, Value: b, Avro: schema})
+		return nil, r.Agent.Produce(runtime.ProduceAction{Topic: st.Topic, Headers: st.Headers, Value: b, Schema: schema})
 	case flowyard.SQLExec:
 		url, err := r.databaseURL(st.Service)
 		if err != nil {

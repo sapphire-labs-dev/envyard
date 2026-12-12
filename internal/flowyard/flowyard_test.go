@@ -352,3 +352,38 @@ Scenario: s
 		t.Errorf("diagnostics:\n%s", all.String())
 	}
 }
+
+func TestProtobufMessagesAreChecked(t *testing.T) {
+	lw, err := load.Workspace(filepath.Join("..", "..", "examples", "ledger", "envyard-workspace.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func() (int, string) {
+		f, diags := flowyard.Parse("t.flowyard", `@flow('x')
+
+Scenario: s
+  When [KAFKA_MESSAGE] inputs to (receipt-requested) with { "payment_id": "p", "channel": "FAX", "email": null, "lines": [ { "quantity": "2" } ] }
+  Then [receipts] [KAFKA_MESSAGE] outputs to (receipt-issued) with { "totalCents": 5, "lines": [] }
+`)
+		diags = append(diags, flowyard.Check(lw, f)...)
+		var all strings.Builder
+		for _, d := range diags {
+			all.WriteString(d.String() + "\n")
+		}
+		return len(diags), all.String()
+	}
+	n, all := check()
+	for _, want := range []string{"does not match the Protobuf schema of [payments]", "unknown field 'payment_id' (contract has: channel, email, lines, paidAt, paymentId)",
+		`"FAX" is not one of`, "$.lines[0].quantity: expected integer", "schema of [receipts] (receipt-issued): $: unknown field 'lines'"} {
+		if !strings.Contains(all, want) {
+			t.Errorf("missing %q in:\n%s", want, all)
+		}
+	}
+	if n != 4 {
+		t.Errorf("diagnostics:\n%s", all)
+	}
+	lw.MustService("receipts").Manifest.Provides.Events[0].Message = "Nope"
+	if _, all := check(); !strings.Contains(all, "it has no message 'Nope'") {
+		t.Errorf("diagnostics:\n%s", all)
+	}
+}

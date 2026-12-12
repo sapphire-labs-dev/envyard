@@ -1,5 +1,5 @@
 # Avro messages are written as JSON: Envyard encodes and decodes them with the .avsc of whoever publishes the
-# topic. payments and auditor do not run: Envyard publishes what they would.
+# topic. payments and auditor do not run here: Envyard publishes what they would.
 @flow('ledger')
 @timeout('15s')
 @reset

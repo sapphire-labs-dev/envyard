@@ -95,7 +95,7 @@ provides:
     openapi: api/openapi.yaml           # validates scenarios and generates a mock (Prism)
   events:                               # topics THIS service publishes
     - topic: payment-processed
-      asyncapi: api/asyncapi.yaml       # validates the messages of the scenarios (or avro: see Avro messages)
+      asyncapi: api/asyncapi.yaml       # validates the messages of the scenarios (or avro / proto: see Avro and Protobuf messages)
 
 consumes:                               # topics THIS service reads
   - topic: refund-requested
@@ -139,9 +139,9 @@ Declaring what a service `consumes` (it needs `kafka` in `requires.infra`) makes
 - warn when planning if nothing in the flow publishes the topic: Kafka dependencies are not in
   `requires.services`, so the publisher has to be added (`--with`, or a `Then` about it).
 
-### Avro messages
+### Avro and Protobuf messages
 
-For Avro with a Schema Registry (Confluent's wire format), declare the schema instead of an AsyncAPI, and give
+For Avro or Protobuf with a Schema Registry (Confluent's wire format), declare the schema instead of an AsyncAPI, and give
 the service the registry that comes with `kafka`:
 
 ```yaml
@@ -149,6 +149,9 @@ provides:
   events:
     - topic: payment-approved
       avro: avro/payment-approved.avsc
+    - topic: receipt-issued
+      proto: proto/receipts.proto
+      message: ReceiptIssued          # default: the first message of the file
 requires:
   infra:
     kafka:
@@ -157,16 +160,23 @@ requires:
         SPRING_KAFKA_PROPERTIES_SCHEMA_REGISTRY_URL: "{{schemaRegistryUrl}}"
 ```
 
-Scenarios stay in JSON. `check` validates them against the `.avsc`, and Envyard encodes what it publishes (the
-schema is registered as `<topic>-value`) and decodes what it reads with the schema each message says it has:
+Scenarios stay in JSON. `check` validates them against the schema, and Envyard encodes what it publishes (the
+schema is registered as `<topic>-value`) and decodes what it reads with the schema each message says it has. In Avro:
 
 - decimals are numbers (`39.80`), `timestamp-*` is RFC 3339 (`"2026-12-12T10:00:00Z"`), `date` is `"2026-12-12"`;
 - unions have no wrapper: `"note": "x"`, not `"note": { "string": "x" }`;
 - fields with a default may be left out of what Envyard publishes;
 - bytes that are not text are `base64:<data>`.
 
-An `.avsc` has to be self-contained; messages of services may use schema references. JSON Schema messages are
-read too; Protobuf is not supported yet. See [examples/ledger](../examples/ledger).
+In Protobuf, the JSON is its [standard mapping](https://protobuf.dev/programming-guides/json/):
+
+- names are in lowerCamelCase (`payment_id` is `"paymentId"`), enums go by name, `Timestamp` is RFC 3339, bytes are
+  base64;
+- 64-bit integers are numbers, not strings;
+- fields that were not sent show up with their zero value (`0`, `""`, `[]`); `optional` ones and messages are `null`.
+
+The schema files have to be self-contained (a `.proto` may import `google/protobuf/*`); messages of services may use
+schema references. JSON Schema messages are read too. Protobuf without a Schema Registry is not supported. See [examples/ledger](../examples/ledger).
 
 ### Template outputs
 
@@ -391,7 +401,7 @@ entrypoint   = target of the first HTTP When; exposed on the host (hostPort) for
 | `responds`: the status is declared for the trigger's operation and the JSON matches it | error |
 | `responds`: `[svc]` is the target of the `When` | error |
 | Kafka `outputs`: the topic is in the `provides.events` of `svc` | error |
-| Kafka: the message matches the channel payload in the AsyncAPI (2.x or 3.x), or the Avro schema | error |
+| Kafka: the message matches the channel payload in the AsyncAPI (2.x or 3.x), or the Avro or Protobuf schema | error |
 | Kafka `inputs`: a topic unknown to the catalog | warning |
 | `[from] ... inputs [to]`: `from` declares `to` in `requires.services` | error |
 | `Mock`: the operation exists, the status is declared and the JSON is a **complete**, valid response | error |

@@ -1,0 +1,22 @@
+# The same entries with the real auditor: Avro between a Go service and a Spring one.
+@flow('audit')
+@timeout('20s')
+@reset
+
+Scenario: the auditor acknowledges what the ledger records
+  When [KAFKA_MESSAGE] inputs to (payment-approved) with {
+    "paymentId": "pay-1", "amount": 39.80, "approvedAt": "2026-12-12T10:00:00Z"
+  }
+  Then [ledger] [KAFKA_MESSAGE] outputs to (entry-recorded) with { "entryId": "$entry", "paymentId": "pay-1" }
+  Then [auditor] [KAFKA_MESSAGE] outputs to (entry-acknowledged) with {
+    "entryId": "$entry", "amount": 39.80, "tags": { "kind": "CREDIT" }
+  }
+  Then [ledger] [SQL] query "SELECT payment_id, acknowledged FROM entries" with [ { "payment_id": "pay-1", "acknowledged": 1 } ]
+
+Scenario: the auditor reads an entry that Envyard wrote
+  When [KAFKA_MESSAGE] inputs to (entry-recorded) with {
+    "entryId": "e-1", "paymentId": "pay-9", "amount": -5.00, "kind": "DEBIT", "note": "refund"
+  }
+  Then [auditor] [KAFKA_MESSAGE] outputs to (entry-acknowledged) with {
+    "entryId": "e-1", "amount": -5.00, "tags": { "kind": "DEBIT" }
+  }
