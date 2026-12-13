@@ -7,6 +7,7 @@ import (
 
 	"github.com/sapphire-labs-dev/envyard/internal/flowyard"
 	"github.com/sapphire-labs-dev/envyard/internal/jsonmatch"
+	"github.com/sapphire-labs-dev/envyard/internal/model"
 	"github.com/sapphire-labs-dev/envyard/internal/runtime"
 )
 
@@ -30,10 +31,10 @@ const (
 	Unverified Verdict = "unverified" // it happened, but no line checks it
 )
 
-// Event is something that happened after the trigger: an HTTP call seen by a proxy, a Kafka message or an S3 object.
+// Event is something that happened after the trigger: an HTTP call seen by a proxy, a message or an S3 object.
 type Event struct {
 	Time     time.Time
-	Kind     string // "http", "kafka" or "s3"
+	Kind     string // "http", "s3" or the broker of a message: "kafka", "rabbitmq", "sqs"
 	From, To string // services; To is "(topic)" for messages and "(bucket)" for objects; From is "envyard" for the trigger
 	Method   string
 	Path     string // for objects, the key
@@ -87,6 +88,23 @@ func (r *Runner) trace(s *flowyard.Scenario, topics, buckets []string, since tim
 				Topic: t, Headers: m.Headers, Request: m.Value, Error: m.Error, Stubbed: m.Mocked})
 		}
 	}
+	for _, b := range r.Brokers {
+		msgs, err := r.Agent.Sent(b)
+		if err != nil {
+			continue
+		}
+		for _, m := range msgs {
+			from := m.From
+			switch from {
+			case runtime.AgentName:
+				from = Envyard
+			case "":
+				from = "?"
+			}
+			evs = append(evs, Event{Time: m.Time, Kind: b, From: from, To: "(" + m.Topic + ")",
+				Topic: m.Topic, Headers: m.Headers, Request: m.Value, Error: m.Error})
+		}
+	}
 	for _, b := range buckets {
 		objects, err := r.Agent.Objects(b, "*")
 		if err != nil {
@@ -101,7 +119,7 @@ func (r *Runner) trace(s *flowyard.Scenario, topics, buckets []string, since tim
 				Headers: o.Headers, Request: o.Body, Error: o.Error})
 		}
 	}
-	if s.When != nil && s.When.Kind == flowyard.KafkaInput {
+	if s.When != nil && s.When.Kind == flowyard.MessageInput && s.When.Broker == model.Kafka {
 		// the trigger itself is a message published by Envyard: it is the first one on its topic
 		for i := range evs {
 			if evs[i].Kind == "kafka" && evs[i].Topic == s.When.Topic && !evs[i].Stubbed {
@@ -133,15 +151,15 @@ func (r *Runner) trace(s *flowyard.Scenario, topics, buckets []string, since tim
 	return evs
 }
 
-// publisher returns who publishes a topic: the service a Then names, else whoever declares it in the catalog.
+// publisher returns who publishes a Kafka topic, which Kafka does not tell: the service a Then names, else whoever declares it in the catalog.
 func (r *Runner) publisher(s *flowyard.Scenario, topic string) string {
 	for _, st := range s.Thens {
-		if st.Kind == flowyard.KafkaOutput && st.Topic == topic {
+		if st.Kind == flowyard.MessageOutput && st.Broker == model.Kafka && st.Topic == topic {
 			return st.Service
 		}
 	}
 	for _, name := range r.LW.Names() {
-		if _, ok := r.LW.Services[name].Manifest.PublishesTopic(topic); ok &&
+		if len(r.LW.Services[name].Manifest.Publishes(model.Address{Broker: model.Kafka, Name: topic})) > 0 &&
 			(slices.Contains(r.Recorded, name) || slices.Contains(r.Workers, name)) {
 			return name
 		}
@@ -153,7 +171,7 @@ func (r *Runner) publisher(s *flowyard.Scenario, topic string) string {
 // flow that declares the bucket.
 func (r *Runner) writer(s *flowyard.Scenario, bucket, key string) string {
 	for _, st := range s.Thens {
-		if st.Kind == flowyard.S3Output && st.Bucket == bucket && runtime.KeyMatches(st.Key, key) {
+		if st.Kind == flowyard.S3Output && st.Bucket == bucket && model.Matches(st.Key, key) {
 			return st.Service
 		}
 	}
@@ -173,8 +191,8 @@ func isTrigger(w flowyard.Step, e Event) bool {
 	switch w.Kind {
 	case flowyard.HTTPRequest:
 		return e.Kind == "http" && e.From == Envyard && e.To == w.Target && e.Method == w.Method && samePath(w.Path, e.Path)
-	case flowyard.KafkaInput:
-		return e.Kind == "kafka" && e.From == Envyard && e.Topic == w.Topic && !e.Stubbed
+	case flowyard.MessageInput:
+		return e.Kind == w.Broker && e.From == Envyard && e.Topic == w.Topic && !e.Stubbed
 	case flowyard.S3Input:
 		return e.Kind == "s3" && e.From == Envyard && e.To == "("+w.Bucket+")" && e.Path == w.Key
 	}
@@ -191,10 +209,11 @@ func describes(st flowyard.Step, e Event, vars jsonmatch.Vars) bool {
 	case flowyard.HTTPRequest:
 		return e.Kind == "http" && e.From == st.Service && e.To == st.Target && e.Method == st.Method &&
 			samePath(st.Path, e.Path) && matches()
-	case flowyard.KafkaOutput:
-		return e.Kind == "kafka" && e.Topic == st.Topic && !e.Stubbed && matches()
+	case flowyard.MessageOutput:
+		return e.Kind == st.Broker && model.Matches(st.Topic, e.Topic) && !e.Stubbed &&
+			(st.Broker == model.Kafka || e.From == st.Service || e.From == "?") && matches()
 	case flowyard.S3Output:
-		if e.Kind != "s3" || e.From == Envyard || e.To != "("+st.Bucket+")" || !runtime.KeyMatches(st.Key, e.Path) {
+		if e.Kind != "s3" || e.From == Envyard || e.To != "("+st.Bucket+")" || !model.Matches(st.Key, e.Path) {
 			return false
 		}
 		d, _ := objectDiff(st, e.Headers, e.Request, vars)

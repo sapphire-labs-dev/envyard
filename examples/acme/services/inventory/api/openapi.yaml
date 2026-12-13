@@ -12,7 +12,7 @@ paths:
           description: Stock for a SKU
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/Stock" }
+              schema: { $ref: "stock.yaml" }
               # Prism returns this example when inventory is mocked
               example: { sku: "SKU-1", available: 999, unitPrice: 10.00 }
         "404":
@@ -33,13 +33,5 @@ paths:
           description: Stock after the update
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/Stock" }
+              schema: { $ref: "stock.yaml" }
               example: { sku: "SKU-1", available: 10, unitPrice: 19.90 }
-components:
-  schemas:
-    Stock:
-      type: object
-      properties:
-        sku: { type: string }
-        available: { type: integer }
-        unitPrice: { type: number }

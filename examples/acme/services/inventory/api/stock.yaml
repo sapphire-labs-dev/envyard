@@ -1,0 +1,5 @@
+type: object
+properties:
+  sku: { type: string }
+  available: { type: integer }
+  unitPrice: { type: number }

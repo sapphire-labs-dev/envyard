@@ -17,7 +17,7 @@ Scenario: an approved payment becomes an entry
 
 Scenario: the auditor acknowledges a refund
   Mock on (entry-recorded) with { "entryId": "$entry", "kind": "DEBIT" }
-    outputs to (entry-acknowledged) with { "entryId": "$entry" }
+    outputs to (entry-acknowledged) with { "entryId": "$entry", "reviewer": { "name": "ana" } }
   When [KAFKA_MESSAGE] inputs to (payment-approved) with {
     "paymentId": "pay-2", "amount": -5.00, "approvedAt": "2026-12-12T10:00:00Z", "note": "refund"
   }

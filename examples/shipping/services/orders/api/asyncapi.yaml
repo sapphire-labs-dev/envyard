@@ -1,0 +1,12 @@
+asyncapi: 2.6.0
+info: { title: orders, version: 0.0.1 }
+channels:
+  order.created:
+    subscribe:
+      message:
+        payload:
+          type: object
+          required: [orderId, items]
+          properties:
+            orderId: { type: string }
+            items: { type: integer }

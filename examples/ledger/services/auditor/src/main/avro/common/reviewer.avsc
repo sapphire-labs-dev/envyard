@@ -1,0 +1,7 @@
+{
+  "type": "record", "name": "Reviewer", "namespace": "com.acme.common",
+  "fields": [
+    { "name": "name", "type": "string" },
+    { "name": "kind", "type": { "type": "enum", "name": "ReviewerKind", "symbols": ["PERSON", "SYSTEM"] }, "default": "PERSON" }
+  ]
+}

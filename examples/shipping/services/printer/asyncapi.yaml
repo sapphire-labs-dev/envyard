@@ -1,0 +1,12 @@
+asyncapi: 2.6.0
+info: { title: printer, version: 0.0.1 }
+channels:
+  labels-printed:
+    subscribe:
+      message:
+        payload:
+          type: object
+          required: [orderId, printed]
+          properties:
+            orderId: { type: string }
+            printed: { type: integer }

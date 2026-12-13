@@ -51,6 +51,8 @@ type Contracts struct {
 	// Fetch is a command line that writes the contract {{id}} to {{file}}. It runs in the folder of the workspace, once
 	// for each "contract:<id>" that is needed.
 	Fetch string `yaml:"fetch"`
+	// Limit is how many contracts a run may fetch; default 200.
+	Limit int `yaml:"limit"`
 }
 
 // ContractPrefix marks, in the fields of a contract, an id for Contracts.Fetch instead of a file of the service.
@@ -124,7 +126,7 @@ type Resources struct {
 	CPU    string `yaml:"cpu"`
 }
 
-// Provides lists the contracts a service offers: its HTTP API and the topics it publishes.
+// Provides lists the contracts a service offers: its HTTP API and the messages it publishes.
 type Provides struct {
 	HTTP   *HTTP   `yaml:"http"`
 	Events []Event `yaml:"events"`
@@ -135,22 +137,72 @@ type HTTP struct {
 	OpenAPI string `yaml:"openapi"`
 }
 
-// Event is a topic this service publishes, and the contract of its messages: one of AsyncAPI (JSON), Avro or Proto.
-// The last two are for messages with a Schema Registry.
+// Brokers: the capabilities that carry messages.
+const (
+	Kafka    = "kafka"
+	RabbitMQ = "rabbitmq"
+	SQS      = "sqs"
+)
+
+// Address is where messages go: a Kafka topic, an SQS queue or, in RabbitMQ, "exchange/routing key" or the queue of
+// the default exchange.
+type Address struct{ Broker, Name string }
+
+func addressOf(topic, rabbit, sqs string) Address {
+	switch {
+	case rabbit != "":
+		return Address{RabbitMQ, rabbit}
+	case sqs != "":
+		return Address{SQS, sqs}
+	}
+	return Address{Kafka, topic}
+}
+
+// Event is what this service publishes to a topic, an exchange or a queue, and the contract of its messages: one of
+// AsyncAPI (JSON), Avro or Proto. The last two are for Kafka.
 type Event struct {
-	Topic    string `yaml:"topic"`
+	Topic    string `yaml:"topic"`    // Kafka
+	RabbitMQ string `yaml:"rabbitmq"` // "exchange/routing key", where * is any text, or a queue
+	SQS      string `yaml:"sqs"`      // a queue
 	AsyncAPI string `yaml:"asyncapi"`
+	Channel  string `yaml:"channel"` // its name in the AsyncAPI document; default: the topic, the queue or the routing key
 	Avro     string `yaml:"avro"`    // an .avsc file
 	Proto    string `yaml:"proto"`   // a .proto file
 	Message  string `yaml:"message"` // which message of the .proto file; default: the first one
+	// Registry: false is for Avro and Protobuf messages without a Schema Registry: they are just the encoded value.
+	Registry *bool `yaml:"registry"`
 }
 
-// Consumption is a topic this service reads. Envyard creates it before the services start and waits until the
-// service is reading it before running scenarios.
+// Address is where the messages go.
+func (e Event) Address() Address { return addressOf(e.Topic, e.RabbitMQ, e.SQS) }
+
+// ChannelName is the name of the messages in the AsyncAPI document.
+func (e Event) ChannelName() string {
+	if e.Channel != "" {
+		return e.Channel
+	}
+	name := e.Address().Name
+	if exchange, key, ok := strings.Cut(e.RabbitMQ, "/"); ok {
+		if key == "" {
+			return exchange
+		}
+		return key
+	}
+	return name
+}
+
+// Consumption is a topic or a queue this service reads. Envyard creates topics and SQS queues before the services
+// start, and waits until the service is reading Kafka and RabbitMQ before running scenarios.
 type Consumption struct {
 	Topic      string `yaml:"topic"`
-	Partitions int    `yaml:"partitions"` // default 1
+	RabbitMQ   string `yaml:"rabbitmq"`   // a queue
+	SQS        string `yaml:"sqs"`        // a queue
+	From       string `yaml:"from"`       // RabbitMQ: the "exchange/routing key" bound to the queue, to show it on the map
+	Partitions int    `yaml:"partitions"` // Kafka; default 1
 }
+
+// Address is what it reads.
+func (c Consumption) Address() Address { return addressOf(c.Topic, c.RabbitMQ, c.SQS) }
 
 // Requires lists what a service needs: infrastructure and other services.
 type Requires struct {
@@ -160,9 +212,12 @@ type Requires struct {
 
 // InfraRequirement asks for a piece of infrastructure and maps its outputs to env vars.
 type InfraRequirement struct {
-	Database string            `yaml:"database"`
-	Buckets  []string          `yaml:"buckets"` // s3: created before the services start
-	Env      map[string]string `yaml:"env"`
+	Database string   `yaml:"database"`
+	Buckets  []string `yaml:"buckets"` // s3: created before the services start
+	// Definitions is a RabbitMQ definitions file (what "rabbitmqctl export_definitions" writes): its exchanges, queues
+	// and bindings are created before the services start.
+	Definitions string            `yaml:"definitions"`
+	Env         map[string]string `yaml:"env"`
 }
 
 // ServiceRequirement maps the address of another service to env vars.
@@ -205,25 +260,51 @@ func (s *Service) OpenAPIPath() string {
 // Mockable reports whether a mock can be generated for this service.
 func (s *Service) Mockable() bool { return s.Mock.WireMock != "" || s.OpenAPIPath() != "" }
 
-// PublishesTopic returns the event declaration for a topic, if any.
-func (s *Service) PublishesTopic(topic string) (Event, bool) {
+// Publishes returns the declared events of an address. In RabbitMQ both the declaration and the address may have *: the
+// exact one wins, then all that match.
+func (s *Service) Publishes(a Address) []Event {
+	var like []Event
 	for _, e := range s.Provides.Events {
-		if e.Topic == topic {
-			return e, true
+		d := e.Address()
+		switch {
+		case d == a:
+			return []Event{e}
+		case a.Broker == RabbitMQ && d.Broker == RabbitMQ && (Matches(d.Name, a.Name) || Matches(a.Name, d.Name)):
+			like = append(like, e)
 		}
 	}
-	return Event{}, false
+	return like
 }
 
-// Publisher returns the service that declares a topic in provides.events, and that declaration.
-func (lw *LoadedWorkspace) Publisher(topic string) (*LoadedService, Event, bool) {
+// Publisher returns the first service that declares an address in provides.events, and its declarations.
+func (lw *LoadedWorkspace) Publisher(a Address) (*LoadedService, []Event) {
 	for _, name := range lw.Names() {
 		s := lw.Services[name]
-		if e, ok := s.Manifest.PublishesTopic(topic); ok {
-			return s, e, true
+		if evs := s.Manifest.Publishes(a); len(evs) > 0 {
+			return s, evs
 		}
 	}
-	return nil, Event{}, false
+	return nil, nil
+}
+
+// Matches compares a name with a pattern, where * is any text (also with slashes).
+func Matches(pattern, name string) bool {
+	parts := strings.Split(pattern, "*")
+	if len(parts) == 1 {
+		return pattern == name
+	}
+	rest, ok := strings.CutPrefix(name, parts[0])
+	if !ok {
+		return false
+	}
+	for _, p := range parts[1 : len(parts)-1] {
+		i := strings.Index(rest, p)
+		if i < 0 {
+			return false
+		}
+		rest = rest[i+len(p):]
+	}
+	return strings.HasSuffix(rest, parts[len(parts)-1])
 }
 
 // BucketOwners lists the services that declare an S3 bucket.

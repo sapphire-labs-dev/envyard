@@ -1,4 +1,5 @@
-"""receipts issues a receipt for each request: it reads and writes Protobuf messages with a Schema Registry."""
+"""receipts issues a receipt for each request: it reads and writes Protobuf messages, with a Schema Registry except
+those of the printers."""
 
 import os
 import signal
@@ -9,7 +10,9 @@ from confluent_kafka.schema_registry import SchemaRegistryClient
 from confluent_kafka.schema_registry.protobuf import ProtobufDeserializer, ProtobufSerializer
 from confluent_kafka.serialization import MessageField, SerializationContext
 
-from receipts_pb2 import EMAIL, ReceiptIssued, ReceiptRequested
+from acme.common.channel_pb2 import EMAIL
+from printing_pb2 import PrintJob, PrintRequested
+from receipts_pb2 import ReceiptIssued, ReceiptRequested
 
 running = True
 
@@ -43,7 +46,7 @@ def main():
 
     producer = Producer({"bootstrap.servers": brokers})
     consumer = Consumer({"bootstrap.servers": brokers, "group.id": "receipts", "auto.offset.reset": "earliest"})
-    consumer.subscribe(["receipt-requested"])
+    consumer.subscribe(["receipt-requested", "print-requested"])
     try:
         while running:
             message = consumer.poll(0.5)
@@ -53,6 +56,12 @@ def main():
                 print("kafka:", message.error())
                 continue
             try:
+                if message.topic() == "print-requested":
+                    asked = PrintRequested.FromString(message.value())
+                    job = PrintJob(receipt_id=asked.receipt_id, copies=max(asked.copies, 1), printer="front-desk")
+                    producer.produce("print-job", key=asked.receipt_id, value=job.SerializeToString())
+                    producer.flush()
+                    continue
                 request = read(message.value(), SerializationContext(message.topic(), MessageField.VALUE))
                 value = write(issue(request), SerializationContext("receipt-issued", MessageField.VALUE))
                 producer.produce("receipt-issued", key=request.payment_id, value=value)

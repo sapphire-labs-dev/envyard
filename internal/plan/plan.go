@@ -52,15 +52,16 @@ type Plan struct {
 	Entrypoint string
 	Services   []Service           // real first (scenario order), then mocks
 	Skipped    []string            // in catalog but not needed
-	Infra      map[string][]string // capability -> logical databases, or buckets
+	Infra      map[string][]string // capability -> logical databases, buckets or queues
 	Topics     map[string]int      // Kafka topics to create before the services start -> partitions
-	Consumers  []Consumer          // what real services read
+	Consumers  []Consumer          // what real services read from Kafka and RabbitMQ
 	Warnings   []string
 }
 
-// Consumer is a topic a real service reads.
+// Consumer is a topic or queue a real service reads.
 type Consumer struct {
-	Service, Topic string
+	Service string
+	From    model.Address
 }
 
 // Local returns the services built from their local folder.
@@ -82,6 +83,9 @@ type Source struct {
 	Topics       []string // Kafka topics used by the scenarios
 	Buckets      []string // S3 buckets used by the scenarios
 	Sent         []string // those of Topics that Envyard itself publishes to
+	Queues       []string // SQS queues used by the scenarios
+	SentQueues   []string // those of Queues that Envyard itself publishes to
+	RabbitMQ     bool     // the scenarios use RabbitMQ
 	MockedOn     []string // topics the Kafka mocks listen to
 	MockedTo     []string // topics the Kafka mocks answer on
 	Entrypoint   string   // exposed on the host; may be ""
@@ -102,7 +106,7 @@ type Options struct {
 //	real    = participants ∪ with − mock
 //	mocked  = deps of real services that are not real
 //	skipped = catalog − real − mocked
-//	infra   = ∪ requires.infra of real services (+ kafka and s3 when scenarios use them)
+//	infra   = ∪ requires.infra of real services (+ what the scenarios use: kafka, rabbitmq, sqs and s3)
 func Make(lw *model.LoadedWorkspace, src Source, opt Options) (*Plan, error) {
 	for _, s := range concat(src.Participants, opt.With, opt.Mock, without(opt.Local, "all")) {
 		if _, err := lw.Service(s); err != nil {
@@ -229,13 +233,35 @@ func Make(lw *model.LoadedWorkspace, src Source, opt Options) (*Plan, error) {
 		p.Infra["kafka"] = nil
 	}
 
-	p.consumers(lw, real, concat(src.Sent, src.MockedTo))
+	if _, ok := p.Infra[model.RabbitMQ]; !ok && src.RabbitMQ {
+		p.Infra[model.RabbitMQ] = nil
+	}
+	queues := map[string][]string{model.SQS: src.Queues}
+	for _, s := range real {
+		m := lw.MustService(s).Manifest
+		for _, c := range m.Consumes {
+			queues[c.Address().Broker] = append(queues[c.Address().Broker], c.Address().Name)
+		}
+		for _, e := range m.Provides.Events {
+			if e.SQS != "" {
+				queues[model.SQS] = append(queues[model.SQS], e.SQS)
+			}
+		}
+	}
+	for _, broker := range []string{model.RabbitMQ, model.SQS} { // RabbitMQ: those that are read; SQS: all of them, to create
+		if len(queues[broker]) > 0 {
+			p.Infra[broker] = concat(queues[broker])
+			sort.Strings(p.Infra[broker])
+		}
+	}
+
+	p.consumers(lw, real, map[string][]string{model.Kafka: concat(src.Sent, src.MockedTo), model.SQS: src.SentQueues})
 	for _, t := range concat(src.MockedOn, src.MockedTo) {
 		p.Topics[t] = partitions(lw, t) // a mock can only listen to a topic that exists
 	}
 	for _, s := range real {
 		for _, t := range src.MockedTo {
-			if _, ok := lw.MustService(s).Manifest.PublishesTopic(t); ok {
+			if len(lw.MustService(s).Manifest.Publishes(model.Address{Broker: model.Kafka, Name: t})) > 0 {
 				p.Warnings = append(p.Warnings, fmt.Sprintf("a Mock answers on (%s), but %s also runs for real and publishes it: "+
 					"both may answer. Put the scenarios that mock it in another @flow", t, s))
 			}
@@ -252,23 +278,31 @@ func Make(lw *model.LoadedWorkspace, src Source, opt Options) (*Plan, error) {
 
 // consumers fills what the real services read. Kafka dependencies are not in requires.services, so a service
 // whose topic nobody feeds would just wait: that gets a warning. The opposite (a topic nobody reads) is normal.
-func (p *Plan) consumers(lw *model.LoadedWorkspace, real, sent []string) {
+func (p *Plan) consumers(lw *model.LoadedWorkspace, real []string, sent map[string][]string) {
 	p.Topics = map[string]int{}
 	for _, s := range real {
 		var unfed, missing []string
 		for _, c := range lw.MustService(s).Manifest.Consumes {
-			p.Consumers = append(p.Consumers, Consumer{Service: s, Topic: c.Topic})
-			p.Topics[c.Topic] = partitions(lw, c.Topic)
+			from := c.Address()
+			if from.Broker != model.SQS { // an SQS queue keeps its messages: there is nothing to wait for
+				p.Consumers = append(p.Consumers, Consumer{Service: s, From: from})
+			}
+			if from.Broker == model.Kafka {
+				p.Topics[c.Topic] = partitions(lw, c.Topic)
+			}
+			if from.Broker == model.RabbitMQ {
+				continue // what reaches the queue depends on its bindings
+			}
 
 			var publishers []string
 			for _, name := range lw.Names() {
-				if _, ok := lw.Services[name].Manifest.PublishesTopic(c.Topic); ok {
+				if len(lw.Services[name].Manifest.Publishes(from)) > 0 {
 					publishers = append(publishers, name)
 				}
 			}
 			isReal := func(name string) bool { return slices.Contains(real, name) }
-			if !slices.ContainsFunc(publishers, isReal) && !slices.Contains(sent, c.Topic) {
-				unfed = append(unfed, c.Topic)
+			if !slices.ContainsFunc(publishers, isReal) && !slices.Contains(sent[from.Broker], from.Name) {
+				unfed = append(unfed, from.Name)
 				missing = concat(missing, publishers)
 			}
 		}

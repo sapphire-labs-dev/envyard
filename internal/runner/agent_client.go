@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -38,8 +39,6 @@ func (c *AgentClient) do(method, path string, in, out any) error {
 }
 
 func (c *AgentClient) doFor(timeout time.Duration, method, path string, in, out any) error {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
@@ -48,6 +47,12 @@ func (c *AgentClient) doFor(timeout time.Duration, method, path string, in, out 
 		}
 		body = bytes.NewReader(b)
 	}
+	return c.send(timeout, method, path, body, out)
+}
+
+func (c *AgentClient) send(timeout time.Duration, method, path string, body io.Reader, out any) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, c.Base+path, body)
 	if err != nil {
 		return err
@@ -64,6 +69,7 @@ func (c *AgentClient) doFor(timeout time.Duration, method, path string, in, out 
 		if e.Error == "" {
 			e.Error = resp.Status + " (is the agent up to date? run without --skip-deploy)"
 		}
+		path, _, _ = strings.Cut(path, "?")
 		return fmt.Errorf("agent %s %s: %s", method, path, e.Error)
 	}
 	if out != nil {
@@ -106,10 +112,42 @@ func (c *AgentClient) RegisterSchema(topic string, s runtime.Schema) error {
 	return c.do(http.MethodPost, "/kafka/schema", runtime.SchemaRequest{Topic: topic, Schema: s}, nil)
 }
 
-// PendingConsumers returns which consumers are not reading their topic yet, with the reason.
-func (c *AgentClient) PendingConsumers(consumers []runtime.Consumer) ([]string, error) {
+// RawTopics says which topics have messages without a registry header, instead of those of the last call.
+func (c *AgentClient) RawTopics(topics map[string]runtime.Schema) error {
+	return c.do(http.MethodPost, "/kafka/raw", runtime.RawRequest{Topics: topics}, nil)
+}
+
+// CreateQueues creates SQS queues that do not exist yet.
+func (c *AgentClient) CreateQueues(queues []string) error {
+	return c.do(http.MethodPost, "/sqs/queues", runtime.QueuesRequest{Queues: queues}, nil)
+}
+
+// CreateDefinitions creates the exchanges, queues and bindings of a RabbitMQ definitions file.
+func (c *AgentClient) CreateDefinitions(d runtime.Definitions) error {
+	return c.do(http.MethodPost, "/rabbitmq/definitions", d, nil)
+}
+
+// Send publishes a message to RabbitMQ or SQS.
+func (c *AgentClient) Send(broker string, a runtime.ProduceAction) error {
+	return c.do(http.MethodPost, "/brokers/"+broker+"/send", a, nil)
+}
+
+// MarkBroker makes Sent return only what is published from now on.
+func (c *AgentClient) MarkBroker(broker string) error {
+	return c.do(http.MethodPost, "/brokers/"+broker+"/mark", nil, nil)
+}
+
+// Sent returns everything published to RabbitMQ or SQS since the mark.
+func (c *AgentClient) Sent(broker string) ([]runtime.Message, error) {
+	var m []runtime.Message
+	err := c.do(http.MethodGet, "/brokers/"+broker+"/messages", nil, &m)
+	return m, err
+}
+
+// PendingConsumers returns which consumers of Kafka or RabbitMQ are not reading their topic yet, with the reason.
+func (c *AgentClient) PendingConsumers(broker string, consumers []runtime.Consumer) ([]string, error) {
 	var r runtime.ConsumersResult
-	err := c.do(http.MethodPost, "/kafka/consumers", runtime.ConsumersRequest{Consumers: consumers}, &r)
+	err := c.do(http.MethodPost, "/"+broker+"/consumers", runtime.ConsumersRequest{Consumers: consumers}, &r)
 	return r.Pending, err
 }
 
@@ -249,6 +287,20 @@ func (c *AgentClient) MarkBuckets(buckets []string) error {
 // PutObject writes an S3 object.
 func (c *AgentClient) PutObject(o runtime.PutObject) error {
 	return c.do(http.MethodPost, "/s3/put", o, nil)
+}
+
+// PutFile writes a file as an S3 object, without having all of it in memory.
+func (c *AgentClient) PutFile(o runtime.PutObject, file string) error {
+	f, err := os.Open(file)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	what, err := json.Marshal(o)
+	if err != nil {
+		return err
+	}
+	return c.send(runtime.FileTimeout+callTimeout, http.MethodPost, "/s3/file?object="+url.QueryEscape(string(what)), f, nil)
 }
 
 // Objects returns the objects written since the mark; key may have * for any text.

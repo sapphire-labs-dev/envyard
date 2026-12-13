@@ -317,7 +317,11 @@ func (s *Server) operate(run *Run) (err error) {
 	if problems := engine.CheckTools(nil); len(problems) > 0 {
 		return model.Errorf("%s (run 'envyard doctor')", strings.Join(problems, "; "))
 	}
-	lw, cat, v, err := s.loadAll(load.Options{Refs: req.Refs})
+	var only []string
+	if req.Flow != "" {
+		only = []string{req.Flow}
+	}
+	lw, cat, v, err := s.loadAll(load.Options{Refs: req.Refs}, only...)
 	if err != nil {
 		return err
 	}

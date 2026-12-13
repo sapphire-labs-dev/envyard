@@ -31,7 +31,11 @@ func testCmd() *cobra.Command {
 				return err
 			}
 			f.useWorkingCopies()
-			lw, cat, err := loadCatalog(args)
+			var only []string
+			if f.flow != "" {
+				only = []string{f.flow}
+			}
+			lw, cat, err := loadCatalog(args, only...)
 			if err != nil {
 				return err
 			}

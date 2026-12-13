@@ -1,0 +1,12 @@
+asyncapi: 2.6.0
+info: { title: shipping, version: 0.0.1 }
+channels:
+  labels:
+    subscribe:
+      message:
+        payload:
+          type: object
+          required: [orderId, parcels]
+          properties:
+            orderId: { type: string }
+            parcels: { type: integer, minimum: 1 }

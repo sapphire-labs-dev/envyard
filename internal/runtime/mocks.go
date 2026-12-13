@@ -68,6 +68,9 @@ func (a *Agent) handleKafkaMocks(w http.ResponseWriter, r *http.Request) {
 		if m.ReplySchema == nil {
 			continue
 		}
+		if m.ReplySchema.Raw {
+			continue
+		}
 		if _, _, err := a.register(ctx, m.ReplyTopic, m.ReplySchema); err != nil {
 			fail(w, http.StatusBadRequest, fmt.Errorf("messages for %s: %w", m.ReplyTopic, err))
 			return
@@ -109,7 +112,7 @@ func (a *Agent) handleKafkaMocks(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *Agent) answer(ctx context.Context, cl *kgo.Client, mocks []KafkaMock, rec *kgo.Record) {
-	value, err := a.decode(ctx, rec.Value)
+	value, err := a.decode(ctx, rec.Topic, rec.Value)
 	if err != nil {
 		log.Printf("mock: message on %s: %v", rec.Topic, err) // a mock without 'with' still answers it
 	}

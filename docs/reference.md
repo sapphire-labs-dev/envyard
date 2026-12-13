@@ -71,11 +71,25 @@ provides:
 Envyard knows contract formats, not the products that store them: `fetch` is any command that writes the contract `{{id}}`
 to `{{file}}` (curl, `gh`, a script...). It runs with the shell of your system, in the folder of the workspace.
 
-- It runs once per contract, only for those that the scenarios, the mocks or the topics of the flow need.
+- It runs once per contract, only for those that the scenarios, the mocks or the topics of the flow need. Envyard never
+  asks for a list or a folder of contracts.
+- One run fetches at most 200 contracts of up to 5 MB each; `contracts.limit` changes the 200.
 - Without network, the last copy is used, with a warning. Make the command fail when there is no contract (`curl -f`).
 - Passwords go in environment variables or in a script, not in the workspace.
 - The id may have letters, digits and `. _ / : @ = + -`; a version can be part of it.
-- The contract must be a single file, without references to others.
+- What a contract imports is fetched too, one `fetch` for each file it cites. See below for the ids.
+
+### Contracts that import others
+
+| Format | Example | Inside the service | With `contract:`, the id is |
+|---|---|---|---|
+| OpenAPI, AsyncAPI | `$ref: "../common/money.yaml"` | the path, relative to the file | the same path, relative to the id of the contract |
+| Protobuf | `import "acme/common/money.proto"` | looked for from the folder of the file upwards | the import path |
+| Avro | `"type": "acme.common.Money"` | any `.avsc` of the service that defines the type | the full name of the type |
+
+Protobuf and Avro imports that are not in the service are also fetched, if the workspace has `contracts.fetch`. A `$ref`
+to a URL is refused. Imported `.proto` files are registered in the Schema Registry under their import path; Avro types
+become part of the schema that uses them.
 
 Workspaces without `contracts:` and contracts inside the services work as always, and both can be mixed.
 
@@ -221,8 +235,19 @@ In Protobuf, the JSON is its [standard mapping](https://protobuf.dev/programming
 - 64-bit integers are numbers, not strings;
 - fields that were not sent show up with their zero value (`0`, `""`, `[]`); `optional` ones and messages are `null`.
 
-The schema files have to be self-contained (a `.proto` may import `google/protobuf/*`); messages of services may use
-schema references. JSON Schema messages are read too. Protobuf without a Schema Registry is not supported. See [examples/ledger](../examples/ledger).
+JSON Schema messages are read too. Schemas may [import others](#contracts-that-import-others).
+
+With `registry: false`, the messages of a topic are plain Avro or Protobuf, without a Schema Registry. They do not say
+their schema, so Envyard reads them with the one declared here:
+
+```yaml
+    - topic: print-job
+      proto: proto/printing.proto
+      message: PrintJob
+      registry: false
+```
+
+See [examples/ledger](../examples/ledger).
 
 ### S3 buckets
 
@@ -242,6 +267,50 @@ Recent AWS SDKs read these variables. The client has to use **path-style** addre
 `pathStyleAccessEnabled`...), because `<bucket>.s3` is not a host in the cluster. Services that declare the same bucket
 share it. See [examples/reviews](../examples/reviews).
 
+### RabbitMQ and SQS
+
+Both are declared like topics, with `rabbitmq:` or `sqs:` instead of `topic:`:
+
+```yaml
+provides:
+  events:
+    - rabbitmq: orders/order.created  # exchange/routing key (* is any text), or a queue of the default exchange
+      asyncapi: api/asyncapi.yaml     # the channel is the routing key or the queue...
+    - sqs: labels.fifo
+      asyncapi: api/asyncapi.yaml
+      channel: labels                 # ...unless you give its name
+consumes:
+  - rabbitmq: shipping-orders         # the queue
+    from: orders/order.created        # optional, for the map: what is bound to it
+  - sqs: labels-printed
+requires:
+  infra:
+    rabbitmq:
+      definitions: rabbitmq.json      # optional
+      env: { AMQP_URL: "{{url}}" }
+    sqs:
+      env:
+        AWS_ENDPOINT_URL_SQS: "{{url}}"
+        AWS_REGION: "{{region}}"
+        AWS_ACCESS_KEY_ID: "{{accessKey}}"
+        AWS_SECRET_ACCESS_KEY: "{{secretKey}}"
+        LABELS_QUEUE: "{{queuesUrl}}/labels-printed"
+```
+
+- Envyard sees the messages when they are published. It takes none from the queues, and it knows which service sent each.
+- **RabbitMQ**: services usually create their exchanges and queues. If something else does it in production, export that
+  with `rabbitmqctl export_definitions` and put the file in `definitions`: Envyard creates its exchanges, queues and
+  bindings (not users or policies) in the virtual host `/`, the only one supported. Before the scenarios it waits until
+  someone reads the queues in `consumes`.
+- The map of `envyard ui` links an exchange to the queues that get its messages, from the bindings of the definitions
+  files. For a queue that the service binds in its code, say it with `from`; nothing else uses it.
+- **SQS**: the queues in `provides`, `consumes` and the scenarios are created, with the default attributes; those that end
+  with `.fifo` are FIFO. Only SQS is there, not SNS.
+- Messages are JSON. What the broker moves by itself, such as dead letters, is not something a service published, so a
+  `Then` does not see it.
+
+See [examples/shipping](../examples/shipping).
+
 ### Template outputs
 
 | Dependency | Outputs |
@@ -251,6 +320,8 @@ share it. See [examples/reviews](../examples/reviews).
 | `infra.mysql` | the same; `jdbcUrl` is `jdbc:mysql://...`, `url` is `mysql://...` |
 | `infra.mongodb` | `host`, `port`, `database`, `url` (`mongodb://host:port/database?replicaSet=rs0`) |
 | `infra.kafka` | `bootstrapServers`, `host`, `port`, `schemaRegistryUrl` (`http://...`) |
+| `infra.rabbitmq` | `url` (`amqp://...`), `host`, `port`, `username`, `password`, `vhost` |
+| `infra.sqs` | `url` (`http://sqs:9324`), `queuesUrl` (`{{queuesUrl}}/name` is the URL of a queue), `host`, `port`, `accessKey`, `secretKey`, `region` |
 | `infra.s3` | `url` (`http://s3:9000`), `host`, `port`, `accessKey`, `secretKey`, `region` |
 | `infra.redis` | `host`, `port`, `url` (`redis://...`) |
 
@@ -306,7 +377,10 @@ comment   := "#" to the end of the line
 |---|---|
 | `[HTTP] <METHOD> <path> inputs [svc] with <json>` | Envyard sends this request to `svc` |
 | `[KAFKA_MESSAGE] inputs to (<topic>) with <json>` | Envyard publishes this message to the topic |
+| `[RABBITMQ] inputs to (<exchange>/<routing key>) with <json>` | the same, to an exchange; `(<queue>)` goes straight to a queue. It fails if no queue receives the message |
+| `[SQS] inputs to (<queue>) with <json>` | Envyard sends this message to the queue |
 | `[S3] inputs to (<bucket>/<key>) with <json or "text">` | Envyard writes this object |
+| `[S3] inputs to (<bucket>/<key>) from "<file>"` | the same, with the content of a file of any type, up to 50 MB; the path is relative to the `.flowyard` file |
 | `[SQL] executes "<sql>" on [svc]` | Envyard runs the statement on the database of `svc` |
 | `[MONGO] executes <json> on [svc]` | Envyard runs the [command](https://www.mongodb.com/docs/manual/reference/command/) on the MongoDB database of `svc` |
 
@@ -323,6 +397,8 @@ comment   := "#" to the end of the line
 |---|---|
 | `[from] [HTTP] <METHOD> <path> inputs [to] with <json>` | `to` received this request from `from` |
 | `[svc] [KAFKA_MESSAGE] outputs to (<topic>) with <json>` | `svc` published this message to the topic |
+| `[svc] [RABBITMQ] outputs to (<exchange>/<routing key>) with <json>` | `svc` published this message; `*` is any text, as in `(orders/*)` |
+| `[svc] [SQS] outputs to (<queue>) with <json>` | `svc` sent this message to the queue |
 | `[svc] [S3] outputs to (<bucket>/<key>) [with <json or "text">]` | this object was written after the trigger |
 | `[svc] [HTTP] responds <status> [with <json>]` | the response to the trigger (`svc` is the target of the `When`) |
 | `[svc] [SQL] query "<select>" [with <json>]` | the result of the query on the database of `svc` |
@@ -349,15 +425,17 @@ comment   := "#" to the end of the line
 
 ### Headers
 
-Every HTTP and Kafka instruction takes `headers {...}` before `with`. Actions and mocks send them, checks
-compare them (only those written; HTTP ignores the case of the names, Kafka does not):
+Every HTTP and message instruction takes `headers {...}` before `with`. Actions and mocks send them, checks
+compare them (only those written; HTTP ignores the case of the names, messages do not):
 
 ```
 When [HTTP] POST /orders inputs [orders] headers { "Authorization": "Bearer test" } with { "sku": "SKU-1" }
 Then [orders] [KAFKA_MESSAGE] outputs to (order-created) headers { "tenant": "acme" } with { "sku": "SKU-1" }
 ```
 
-Values are strings. A Kafka header that is not text is written `base64:<data>`. Contracts do not validate
+Values are strings. A message header that is not text is written `base64:<data>`. In RabbitMQ, properties are headers too
+(`correlation-id`, `reply-to`, `content-type`, `message-id`, `type`...); in SQS, headers are the message attributes, plus
+`MessageGroupId` and `MessageDeduplicationId` for FIFO queues. Contracts do not validate
 headers.
 
 ### Variables
@@ -418,7 +496,7 @@ Mock on (order-requested) with { "correlationId": "$id" } outputs to (order-resu
 
 - `Before Flow:` runs once, before the first scenario of the file.
 - `Before Scenario:` runs before each scenario.
-- Both accept the same actions as `When` (HTTP, Kafka, SQL, MongoDB, S3) and `Mock` lines.
+- Both accept the same actions as `When` (HTTP, Kafka, RabbitMQ, SQS, SQL, MongoDB, S3) and `Mock` lines.
 
 ### Reuse and reset
 
@@ -432,6 +510,7 @@ Mock on (order-requested) with { "correlationId": "$id" } outputs to (order-resu
   - MongoDB: deletes every document of every collection, except those of Mongock. Indexes stay;
   - S3: deletes every object. Buckets stay;
   - Redis: `FLUSHALL`;
+  - RabbitMQ and SQS: empties the queues (in RabbitMQ, those in `consumes`);
   - Kafka: waits until **every consumer group has no lag**, so messages of the previous scenario do
     not leak into the next one. Topics and groups are kept. Lag that nobody is consuming does not block the
     reset: groups without members, and partitions where a group never committed (a consumer that starts at
@@ -448,7 +527,7 @@ participants = targets and callers of HTTP instructions (hooks included)
 real         = participants ∪ --with − --mock
 mocked       = dependencies of real services that are not real
 skipped      = catalog − real − mocked
-infra        = requires.infra of real services (+ kafka when a scenario uses a topic)
+infra        = requires.infra of real services (+ kafka, rabbitmq, sqs and s3 when a scenario uses them)
 local        = --local (real services only; "all" means every real one)
 entrypoint   = target of the first HTTP When; exposed on the host (hostPort) for manual use
 ```
@@ -480,9 +559,9 @@ entrypoint   = target of the first HTTP When; exposed on the host (hostPort) for
 | HTTP: a field the schema does not have (likely a typo) | error |
 | `responds`: the status is declared for the trigger's operation and the JSON matches it | error |
 | `responds`: `[svc]` is the target of the `When` | error |
-| Kafka `outputs`: the topic is in the `provides.events` of `svc` | error |
-| Kafka: the message matches the channel payload in the AsyncAPI (2.x or 3.x), or the Avro or Protobuf schema | error |
-| Kafka `inputs`: a topic unknown to the catalog | warning |
+| Message `outputs`: the topic, queue or exchange is in the `provides.events` of `svc` | error |
+| Messages: the JSON matches the channel payload in the AsyncAPI (2.x or 3.x), or the Avro or Protobuf schema | error |
+| Message `inputs`: a topic, queue or exchange unknown to the catalog | warning |
 | `[from] ... inputs [to]`: `from` declares `to` in `requires.services` | error |
 | `Mock`: the operation exists, the status is declared and the JSON is a **complete**, valid response | error |
 | `Mock on`: both messages match the AsyncAPI; the one sent has the `required` fields | error |
@@ -490,7 +569,7 @@ entrypoint   = target of the first HTTP When; exposed on the host (hostPort) for
 | `[SQL]`: the service declares `postgres` or `mysql` in `requires.infra` | error |
 | `[MONGO]`: the service declares `mongodb`, and the command or filter is valid | error |
 | `[S3]`: the service (any service, for `inputs`) declares the bucket in `requires.infra.s3.buckets` | error |
-| `Then not` only with HTTP calls and Kafka messages; `Mock` only before the `When` | error |
+| `Then not` only with HTTP calls, messages and S3 objects; `Mock` only before the `When` | error |
 
 The contract is the source of truth: when the `payments` OpenAPI changes, scenarios that fell out of
 date fail before anything runs.
@@ -511,6 +590,8 @@ date fail before anything runs.
 | `mysql` | `mysql:8.4` | user and password `envyard`; one database per service. `BOOLEAN` columns are `0`/`1` |
 | `mongodb` | `mongo:8.0` | a replica set of one member, so transactions and change streams work; no authentication |
 | `s3` | [RustFS](https://github.com/rustfs/rustfs) | S3 API; MinIO no longer publishes images |
+| `rabbitmq` | RabbitMQ 4 | its tracer copies every published message to the agent |
+| `sqs` | ElasticMQ | behind a recording proxy that tells which messages were sent |
 | `kafka` | Redpanda (dev-container mode) | Kafka API and Schema Registry, light; topics are created on first use |
 | `redis` | `redis:7-alpine` | |
 

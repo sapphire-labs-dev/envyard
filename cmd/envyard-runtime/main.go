@@ -29,11 +29,15 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
+		traffic := p.Handler()
+		if os.Getenv("RECORD") == "sqs" {
+			traffic = p.SQSHandler()
+		}
 		listen := env("LISTEN", ":8080")
 		admin := env("ADMIN", fmt.Sprintf(":%d", runtime.AdminPort))
 		go func() { log.Fatal(http.ListenAndServe(admin, p.AdminHandler())) }()
 		log.Printf("proxy %s -> %s (admin %s)", listen, p.Target, admin)
-		log.Fatal(http.ListenAndServe(listen, p.Handler()))
+		log.Fatal(http.ListenAndServe(listen, traffic))
 	case "agent":
 		var kafka []string
 		if k := os.Getenv("KAFKA"); k != "" {
@@ -43,6 +47,7 @@ func main() {
 		a.Registry = os.Getenv("SCHEMA_REGISTRY")
 		a.S3 = runtime.S3Config{Endpoint: os.Getenv("S3_ENDPOINT"), AccessKey: os.Getenv("S3_ACCESS_KEY"),
 			SecretKey: os.Getenv("S3_SECRET_KEY"), Region: os.Getenv("S3_REGION")}
+		a.Rabbit, a.SQS = os.Getenv("RABBITMQ"), os.Getenv("SQS")
 		listen := env("LISTEN", fmt.Sprintf(":%d", runtime.AgentPort))
 		log.Printf("agent on %s (kafka: %v)", listen, kafka)
 		log.Fatal(http.ListenAndServe(listen, a.Handler()))

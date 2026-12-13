@@ -12,8 +12,9 @@ import (
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 )
 
-// loadCatalog loads the workspace and every .flowyard under args (default: the workspace directory).
-func loadCatalog(args []string) (*model.LoadedWorkspace, *flowyard.Catalog, error) {
+// loadCatalog loads the workspace and every .flowyard under args (default: the workspace directory). With flows, only
+// their scenarios are checked, and only their contracts are fetched.
+func loadCatalog(args []string, flows ...string) (*model.LoadedWorkspace, *flowyard.Catalog, error) {
 	lw, err := loadWorkspace()
 	if err != nil {
 		return nil, nil, err
@@ -21,7 +22,7 @@ func loadCatalog(args []string) (*model.LoadedWorkspace, *flowyard.Catalog, erro
 	if len(args) == 0 {
 		args = []string{lw.Root()}
 	}
-	cat, err := flowyard.Load(lw, args, rel)
+	cat, err := flowyard.Load(lw, args, rel, flows...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -92,8 +93,10 @@ func flowsCmd() *cobra.Command {
 				if e := fl.Entrypoint(); e != "" {
 					fmt.Printf("  entrypoint: %s\n", e)
 				}
-				if t := fl.Topics(); len(t) > 0 {
-					fmt.Printf("  kafka:      %s\n", strings.Join(t, ", "))
+				for _, b := range []string{model.Kafka, model.RabbitMQ, model.SQS} {
+					if t := fl.Topics(b); len(t) > 0 {
+						fmt.Printf("  %-11s %s\n", b+":", strings.Join(t, ", "))
+					}
 				}
 				fmt.Println()
 			}

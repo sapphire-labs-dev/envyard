@@ -3,6 +3,7 @@
 package fetch
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -24,7 +25,15 @@ const (
 	File = "{{file}}"
 )
 
-const timeout = time.Minute
+const (
+	timeout = time.Minute
+
+	// DefaultLimit is how many contracts a run may fetch, unless the workspace says otherwise.
+	DefaultLimit = 200
+)
+
+// maxSize is for one contract: more than this is not a contract but a whole repository of them.
+var maxSize int64 = 5 << 20
 
 var (
 	mu   sync.Mutex
@@ -58,8 +67,9 @@ func CheckID(id string) error {
 }
 
 // Get runs the command for a contract, in the folder of the workspace, and returns the file with it. If the command
-// fails, it returns the copy of an earlier run, if there is one.
-func Get(root, command, id string) (string, error) {
+// fails, it returns the copy of an earlier run, if there is one. It stops at from.Limit contracts per run.
+func Get(root string, from model.Contracts, id string) (string, error) {
+	command := from.Fetch
 	if err := CheckID(id); err != nil {
 		return "", err
 	}
@@ -72,6 +82,9 @@ func Get(root, command, id string) (string, error) {
 	defer mu.Unlock()
 	if r, ok := done[path]; ok {
 		return r.path, r.err
+	}
+	if limit := cmp.Or(from.Limit, DefaultLimit); len(done) >= limit {
+		return "", model.Errorf("contract:%s was not fetched: this run already fetched %d contracts (contracts.limit in the workspace)", id, limit)
 	}
 	r := result{path: path}
 	if err := run(root, command, id, name); err != nil {
@@ -100,8 +113,15 @@ func run(root, command, id, name string) error {
 	line := strings.NewReplacer(ID, id, File, ".envyard/contracts/"+name+".new").Replace(command)
 	cmd := execx.Shell(ctx, root, line)
 	cmd.WaitDelay = 2 * time.Second
+	execx.KillTree(cmd)
+	tooBig := watchSize(ctx, cancel, tmp)
 	out, err := cmd.CombinedOutput()
-	if ctx.Err() != nil {
+	late := ctx.Err() == context.DeadlineExceeded
+	cancel()
+	switch {
+	case <-tooBig:
+		return model.Errorf("cannot fetch contract:%s: it is bigger than %d MB; the command must write a single contract", id, maxSize>>20)
+	case late:
 		err = fmt.Errorf("no answer after %s", timeout)
 	}
 	if err != nil {
@@ -111,6 +131,26 @@ func run(root, command, id, name string) error {
 		return model.Errorf("cannot fetch contract:%s: the command worked but wrote nothing to %s", id, File)
 	}
 	return os.Rename(tmp, filepath.Join(dir, name))
+}
+
+// watchSize stops the command when the file it writes is too big. The channel tells so once the context is done.
+func watchSize(ctx context.Context, stop func(), file string) <-chan bool {
+	out := make(chan bool, 1)
+	tooBig := func() bool { st, err := os.Stat(file); return err == nil && st.Size() > maxSize }
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				out <- tooBig()
+				return
+			case <-time.After(100 * time.Millisecond):
+				if tooBig() {
+					stop()
+				}
+			}
+		}
+	}()
+	return out
 }
 
 func short(s string) string {

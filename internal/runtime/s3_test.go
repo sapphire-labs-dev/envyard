@@ -8,6 +8,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/sapphire-labs-dev/envyard/internal/model"
 )
 
 func TestKeyMatches(t *testing.T) {
@@ -23,7 +25,7 @@ func TestKeyMatches(t *testing.T) {
 		{"a/*/c*.csv", "a/c-1.csv", false},
 		{"ab*ba", "aba", false},
 	} {
-		if got := KeyMatches(c.pattern, c.key); got != c.want {
+		if got := model.Matches(c.pattern, c.key); got != c.want {
 			t.Errorf("%s ~ %s = %v", c.pattern, c.key, got)
 		}
 	}

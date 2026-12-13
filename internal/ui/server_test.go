@@ -2,6 +2,7 @@ package ui
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -80,7 +81,7 @@ func TestWorkspaceAndPlan(t *testing.T) {
 			orders = s
 		}
 	}
-	if strings.Join(orders.Calls, ",") != "inventory,payments" || orders.Publishes[0] != "order-created" {
+	if strings.Join(orders.Calls, ",") != "inventory,payments" || orders.Publishes[0].Name != "order-created" {
 		t.Errorf("orders = %+v", orders)
 	}
 	steps := v.Flows[0].Files[0].Scenarios[0].Steps
@@ -105,8 +106,8 @@ func TestWorkersAndTheTopicsTheyRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stock := viewOfService(lw, lw.MustService("stock"))
-	if stock.Port != 0 || strings.Join(stock.Consumes, ",") != "order-requested" || strings.Join(stock.Publishes, ",") != "stock-reserved" {
+	stock := viewOfService(lw, routesOf(lw), lw.MustService("stock"))
+	if stock.Port != 0 || fmt.Sprint(stock.Consumes, stock.Publishes) != "[{{kafka order-requested} []}] [{kafka stock-reserved}]" {
 		t.Errorf("stock = %+v", stock)
 	}
 }

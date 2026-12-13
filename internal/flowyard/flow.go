@@ -37,11 +37,11 @@ func (fl *Flow) Participants() []string {
 	return out
 }
 
-// Topics is the union of the Kafka topics the scenarios publish to, check or mock.
-func (fl *Flow) Topics() []string {
+// Topics is the union of the topics, queues or exchanges of a broker the scenarios publish to, check or mock.
+func (fl *Flow) Topics(broker string) []string {
 	var out []string
 	for _, f := range fl.Files {
-		for _, t := range f.Topics() {
+		for _, t := range f.Topics(broker) {
 			if !slices.Contains(out, t) {
 				out = append(out, t)
 			}
@@ -70,10 +70,10 @@ func (fl *Flow) Buckets() []string {
 	return out
 }
 
-// Sent is the union of the Kafka topics Envyard itself publishes to in When lines and hooks.
-func (fl *Flow) Sent() []string {
+// Sent is the union of the topics or queues of a broker Envyard itself publishes to in When lines and hooks.
+func (fl *Flow) Sent(broker string) []string {
 	return fl.topics(func(st Step) string {
-		if st.Kind == KafkaInput {
+		if st.Kind == MessageInput && st.Broker == broker {
 			return st.Topic
 		}
 		return ""
@@ -139,7 +139,7 @@ func (fl *Flow) Observed() []string {
 	for _, f := range fl.Files {
 		for _, s := range f.Scenarios {
 			for _, st := range s.Thens {
-				if (st.Kind == HTTPRequest || st.Kind == KafkaOutput || st.Kind == S3Output) && !slices.Contains(out, st.Service) {
+				if (st.Kind == HTTPRequest || st.Kind == MessageOutput || st.Kind == S3Output) && !slices.Contains(out, st.Service) {
 					out = append(out, st.Service)
 				}
 			}
@@ -188,7 +188,7 @@ func (c *Catalog) Errors(flow string) []Diagnostic {
 }
 
 // Load parses and checks every .flowyard under paths. pathName maps a file path for messages.
-func Load(lw *model.LoadedWorkspace, paths []string, pathName func(string) string) (*Catalog, error) {
+func Load(lw *model.LoadedWorkspace, paths []string, pathName func(string) string, flows ...string) (*Catalog, error) {
 	files, err := Discover(paths)
 	if err != nil {
 		return nil, err
@@ -200,7 +200,7 @@ func Load(lw *model.LoadedWorkspace, paths []string, pathName func(string) strin
 			name = pathName(p)
 		}
 		f, diags := ParseFile(name)
-		if f != nil && !hasErrors(diags) {
+		if f != nil && !hasErrors(diags) && (len(flows) == 0 || slices.Contains(flows, f.Flow)) {
 			diags = append(diags, Check(lw, f)...)
 		}
 		c.Diagnostics = append(c.Diagnostics, diags...)

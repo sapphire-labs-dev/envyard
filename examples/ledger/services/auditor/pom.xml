@@ -37,6 +37,9 @@
           <execution>
             <goals><goal>schema</goal></goals>
             <configuration>
+              <imports>
+                <import>${project.basedir}/src/main/avro/common/reviewer.avsc</import>
+              </imports>
               <stringType>String</stringType>
               <enableDecimalLogicalType>true</enableDecimalLogicalType>
             </configuration>

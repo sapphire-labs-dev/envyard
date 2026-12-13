@@ -235,7 +235,7 @@ func diagram(caseID string, evs []runner.Event, modes map[string]string) templat
 		x1, x2 := x[e.From], x[e.To]
 		v := string(e.Verdict)
 		label := fmt.Sprintf("%d. %s %s", i+1, e.Method, e.Path)
-		if e.Kind == "kafka" {
+		if e.Topic != "" {
 			label = fmt.Sprintf("%d. message", i+1)
 			if e.Stubbed {
 				label += " (mock)"

@@ -1,0 +1,18 @@
+openapi: 3.0.3
+info: { title: orders, version: 0.0.1 }
+paths:
+  /orders:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [orderId, items]
+              properties:
+                orderId: { type: string }
+                items: { type: integer, minimum: 0 }
+      responses:
+        "202":
+          description: Order accepted

@@ -1,0 +1,37 @@
+apiVersion: envyard.io/v1alpha1
+kind: Service
+name: shipping
+
+image:
+  repository: ghcr.io/acme/shipping
+  build:
+    type: jib
+
+worker: true
+resources: { memory: 384Mi }
+
+env:
+  JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=75 -XX:+UseSerialGC -XX:TieredStopAtLevel=1"
+
+provides:
+  events:
+    - sqs: labels
+      asyncapi: asyncapi.yaml
+
+consumes:
+  - rabbitmq: shipping-orders # the queue
+
+requires:
+  infra:
+    rabbitmq:
+      definitions: rabbitmq.json # the service expects its queue to exist, as in production
+      env:
+        SPRING_RABBITMQ_HOST: "{{host}}"
+        SPRING_RABBITMQ_USERNAME: "{{username}}"
+        SPRING_RABBITMQ_PASSWORD: "{{password}}"
+    sqs:
+      env:
+        AWS_ENDPOINT_URL_SQS: "{{url}}"
+        AWS_REGION: "{{region}}"
+        AWS_ACCESS_KEY_ID: "{{accessKey}}"
+        AWS_SECRET_ACCESS_KEY: "{{secretKey}}"

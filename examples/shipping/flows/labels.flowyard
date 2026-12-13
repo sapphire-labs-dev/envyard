@@ -1,0 +1,10 @@
+# Only the services that read the queues: Envyard sends the messages of the others.
+@flow('labels')
+
+Scenario: shipping reads an order that Envyard published
+  When [RABBITMQ] inputs to (orders/order.created) headers { "correlation-id": "t-1" } with { "orderId": "o-3", "items": 3 }
+  Then [shipping] [SQS] outputs to (labels) headers { "correlationId": "t-1" } with { "orderId": "o-3", "parcels": 1 }
+
+Scenario: printer reads a label that Envyard sent
+  When [SQS] inputs to (labels) with { "orderId": "o-4", "parcels": 1 }
+  Then [printer] [SQS] outputs to (labels-printed.fifo) with { "orderId": "o-4", "printed": 1 }

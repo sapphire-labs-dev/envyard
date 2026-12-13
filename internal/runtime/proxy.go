@@ -25,6 +25,8 @@ const (
 // Proxy forwards every request to Target and records it.
 type Proxy struct {
 	Target *url.URL
+	// Keep chooses the requests to record; nil: all.
+	Keep func(r *http.Request, body []byte) bool
 
 	mu      sync.Mutex
 	seq     int64
@@ -90,6 +92,10 @@ func (p *Proxy) Handler() http.Handler {
 			RequestHeaders: flatten(r.Header),
 		}
 		dropH2CUpgrade(r.Header)
+		if p.Keep != nil && !p.Keep(r, body) {
+			rp.ServeHTTP(w, r)
+			return
+		}
 		if st, ok := p.stubFor(r); ok {
 			rec.Status, rec.ResponseBody, rec.Stubbed = st.Status, string(st.Body), true
 			p.add(*rec)

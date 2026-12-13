@@ -17,6 +17,7 @@ import (
 	"github.com/sapphire-labs-dev/envyard/internal/gitcache"
 	"github.com/sapphire-labs-dev/envyard/internal/infra"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
+	"github.com/sapphire-labs-dev/envyard/internal/runtime"
 )
 
 // ServiceManifest is the file name expected at the root of each service.
@@ -60,7 +61,7 @@ func WorkspaceWith(file string, opt Options) (*model.LoadedWorkspace, error) {
 	}
 	var get func(id string) (string, error)
 	if ws.Contracts.Fetch != "" {
-		get = func(id string) (string, error) { return fetch.Get(lw.Root(), ws.Contracts.Fetch, id) }
+		get = func(id string) (string, error) { return fetch.Get(lw.Root(), ws.Contracts, id) }
 	}
 	for _, name := range model.SortedKeys(ws.Services) {
 		ref := ws.Services[name]
@@ -165,6 +166,9 @@ func Validate(lw *model.LoadedWorkspace) Result {
 	if f := lw.Workspace.Contracts.Fetch; f != "" && (!strings.Contains(f, fetch.ID) || !strings.Contains(f, fetch.File)) {
 		errf("contracts.fetch must use %s (which contract) and %s (where to write it)", fetch.ID, fetch.File)
 	}
+	if lw.Workspace.Contracts.Limit < 0 {
+		errf("contracts.limit must be at least 1 (got %d)", lw.Workspace.Contracts.Limit)
+	}
 	for _, name := range lw.Names() {
 		s := lw.Services[name]
 		m := s.Manifest
@@ -174,19 +178,34 @@ func Validate(lw *model.LoadedWorkspace) Result {
 			errf("services.%s.version: '%s' is not a valid image tag (letters, digits, '.', '_' and '-'); a branch goes in 'ref'", name, v)
 		}
 
-		seen := map[string]bool{}
+		seen := map[model.Address]bool{}
 		for _, c := range m.Consumes {
+			from := c.Address()
 			switch {
-			case c.Topic == "":
-				errf("%sconsumes: 'topic' is required", p)
+			case from.Name == "":
+				errf("%sconsumes: one of topic, rabbitmq and sqs is required", p)
 				continue
-			case seen[c.Topic]:
-				errf("%sconsumes[%s]: listed twice", p, c.Topic)
+			case count(c.Topic, c.RabbitMQ, c.SQS) > 1:
+				errf("%sconsumes[%s]: only one of topic, rabbitmq and sqs", p, from.Name)
+			case seen[from]:
+				errf("%sconsumes[%s]: listed twice", p, from.Name)
 			case c.Partitions < 0:
-				errf("%sconsumes[%s].partitions must be at least 1 (got %d)", p, c.Topic, c.Partitions)
+				errf("%sconsumes[%s].partitions must be at least 1 (got %d)", p, from.Name, c.Partitions)
+			case c.Partitions > 0 && from.Broker != model.Kafka:
+				errf("%sconsumes[%s].partitions is only for Kafka topics", p, from.Name)
+			case c.From != "" && from.Broker != model.RabbitMQ:
+				errf("%sconsumes[%s].from is only for RabbitMQ queues", p, from.Name)
+			case c.From != "" && !strings.Contains(c.From, "/"):
+				errf("%sconsumes[%s].from must be an exchange and a routing key, as in orders/order.created (got '%s')", p, from.Name, c.From)
+			case strings.Contains(c.RabbitMQ, "*"):
+				errf("%sconsumes[%s]: it is the name of a queue, without *", p, from.Name)
 			}
-			seen[c.Topic] = true
-			if c.Partitions <= 0 {
+			seen[from] = true
+			checkQueue(errf, p+"consumes", c.SQS)
+			if _, ok := m.Requires.Infra[from.Broker]; !ok {
+				errf("%sconsumes[%s] needs %s in requires.infra", p, from.Name, from.Broker)
+			}
+			if c.Partitions <= 0 || from.Broker != model.Kafka {
 				continue
 			}
 			if d, ok := partitions[c.Topic]; !ok {
@@ -195,9 +214,6 @@ func Validate(lw *model.LoadedWorkspace) Result {
 				errf("%sconsumes[%s].partitions is %d, but %s says %d: a topic has one number of partitions",
 					p, c.Topic, c.Partitions, d.service, d.partitions)
 			}
-		}
-		if _, ok := m.Requires.Infra["kafka"]; len(m.Consumes) > 0 && !ok {
-			errf("%sconsumes needs kafka in requires.infra", p)
 		}
 
 		if m.Image == nil || (m.Image.Repository == "" && m.Image.Build == nil) {
@@ -226,6 +242,15 @@ func Validate(lw *model.LoadedWorkspace) Result {
 			buckets := m.Requires.Infra[cap].Buckets
 			if len(buckets) > 0 && cap != "s3" {
 				errf("%srequires.infra.%s: buckets are only for s3", p, cap)
+			}
+			if f := m.Requires.Infra[cap].Definitions; f != "" {
+				if cap != model.RabbitMQ {
+					errf("%srequires.infra.%s: definitions are only for rabbitmq", p, cap)
+				} else if b, err := os.ReadFile(s.Resolve(f)); err != nil {
+					errf("%srequires.infra.rabbitmq.definitions file not found: %s", p, f)
+				} else if _, err := runtime.ParseDefinitions(b); err != nil {
+					errf("%srequires.infra.rabbitmq.definitions: %s: %v", p, f, err)
+				}
 			}
 			for _, b := range buckets {
 				if !bucketName.MatchString(b) {
@@ -273,22 +298,34 @@ func Validate(lw *model.LoadedWorkspace) Result {
 			checkContract("provides.http.openapi", f)
 		}
 		for _, e := range m.Provides.Events {
-			if e.Topic == "" {
-				errf("%sprovides.events: 'topic' is required", p)
+			to := e.Address()
+			switch {
+			case to.Name == "":
+				errf("%sprovides.events: one of topic, rabbitmq and sqs is required", p)
+			case count(e.Topic, e.RabbitMQ, e.SQS) > 1:
+				errf("%sprovides.events[%s]: only one of topic, rabbitmq and sqs", p, to.Name)
+			case to.Broker != model.Kafka && (e.Avro != "" || e.Proto != ""):
+				errf("%sprovides.events[%s]: avro and proto are only for Kafka topics", p, to.Name)
+			case e.Channel != "" && e.AsyncAPI == "":
+				errf("%sprovides.events[%s].channel is only for asyncapi", p, to.Name)
 			}
+			checkQueue(errf, p+"provides.events", e.SQS)
 			contracts := 0
 			for _, c := range []struct{ field, file string }{{"asyncapi", e.AsyncAPI}, {"avro", e.Avro}, {"proto", e.Proto}} {
 				if c.file == "" {
 					continue
 				}
 				contracts++
-				checkContract(fmt.Sprintf("provides.events[%s].%s", e.Topic, c.field), c.file)
+				checkContract(fmt.Sprintf("provides.events[%s].%s", to.Name, c.field), c.file)
 			}
 			if contracts > 1 {
-				errf("%sprovides.events[%s]: only one of asyncapi, avro and proto", p, e.Topic)
+				errf("%sprovides.events[%s]: only one of asyncapi, avro and proto", p, to.Name)
 			}
 			if e.Message != "" && e.Proto == "" {
-				errf("%sprovides.events[%s].message is only for proto", p, e.Topic)
+				errf("%sprovides.events[%s].message is only for proto", p, to.Name)
+			}
+			if e.Registry != nil && e.Avro == "" && e.Proto == "" {
+				errf("%sprovides.events[%s].registry is only for avro and proto", p, to.Name)
 			}
 		}
 		if m.Mock.WireMock != "" && !isDir(s.Resolve(m.Mock.WireMock)) {
@@ -312,6 +349,25 @@ func Validate(lw *model.LoadedWorkspace) Result {
 			"flows now come from @flow('name') in .flowyard files (see docs/reference.md)")
 	}
 	return r
+}
+
+var queueName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,75}(\.fifo)?$`)
+
+func checkQueue(errf func(string, ...any), where, name string) {
+	if name != "" && !queueName.MatchString(name) {
+		errf("%s: invalid SQS queue name '%s' (letters, digits, '-' and '_'; FIFO queues end with .fifo)", where, name)
+	}
+}
+
+// count is how many of these are set.
+func count(values ...string) int {
+	n := 0
+	for _, v := range values {
+		if v != "" {
+			n++
+		}
+	}
+	return n
 }
 
 func checkTemplates(r *Result, where string, env map[string]string, outputs []string) {

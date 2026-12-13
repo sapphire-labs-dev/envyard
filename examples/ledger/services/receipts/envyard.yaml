@@ -16,9 +16,14 @@ provides:
     - topic: receipt-issued
       proto: proto/receipts.proto
       message: ReceiptIssued
+    - topic: print-job
+      proto: proto/printing.proto
+      message: PrintJob
+      registry: false # plain Protobuf: these messages do not say their schema
 
 consumes:
   - topic: receipt-requested
+  - topic: print-requested
 
 requires:
   infra:

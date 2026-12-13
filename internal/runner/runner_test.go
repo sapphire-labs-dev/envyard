@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -29,6 +31,7 @@ type fakeAgent struct {
 	calls    []string
 
 	objects   map[string][]runtime.Object  // S3 bucket -> objects
+	sent      map[string][]runtime.Message // RabbitMQ and SQS: broker -> messages
 	documents map[string][]json.RawMessage // MongoDB collection -> documents
 }
 
@@ -48,8 +51,23 @@ func (f *fakeAgent) Mongo(req runtime.MongoRequest) (runtime.MongoResult, error)
 	f.calls = append(f.calls, "mongo "+req.URL+" ("+req.Collection+") "+req.Document)
 	return runtime.MongoResult{Documents: f.documents[req.Collection]}, nil
 }
+func (f *fakeAgent) Send(broker string, a runtime.ProduceAction) error {
+	f.calls = append(f.calls, fmt.Sprintf("send %s %s %v %s", broker, a.Topic, a.Headers, a.Value))
+	return nil
+}
+func (f *fakeAgent) MarkBroker(broker string) error {
+	f.calls = append(f.calls, "mark "+broker)
+	return nil
+}
+func (f *fakeAgent) Sent(broker string) ([]runtime.Message, error) {
+	return slices.Clone(f.sent[broker]), nil
+}
 func (f *fakeAgent) PutObject(o runtime.PutObject) error {
 	f.calls = append(f.calls, fmt.Sprintf("put %s/%s %s %v %s", o.Bucket, o.Key, o.ContentType, o.Headers, o.Body))
+	return nil
+}
+func (f *fakeAgent) PutFile(o runtime.PutObject, file string) error {
+	f.calls = append(f.calls, fmt.Sprintf("put %s/%s %s %v from %s", o.Bucket, o.Key, o.ContentType, o.Headers, filepath.Base(file)))
 	return nil
 }
 func (f *fakeAgent) MarkBuckets(buckets []string) error {
@@ -59,7 +77,7 @@ func (f *fakeAgent) MarkBuckets(buckets []string) error {
 func (f *fakeAgent) Objects(bucket, key string) ([]runtime.Object, error) {
 	var out []runtime.Object
 	for _, o := range f.objects[bucket] {
-		if runtime.KeyMatches(key, o.Key) {
+		if model.Matches(key, o.Key) {
 			out = append(out, o)
 		}
 	}
@@ -82,6 +100,8 @@ func (f *fakeAgent) Produce(a runtime.ProduceAction) error {
 	f.calls = append(f.calls, "produce "+a.Topic)
 	return nil
 }
+func (f *fakeAgent) RawTopics(map[string]runtime.Schema) error { return nil }
+
 func (f *fakeAgent) KafkaMocks(mocks []runtime.KafkaMock) error {
 	f.calls = append(f.calls, fmt.Sprintf("kafka mocks %d", len(mocks)))
 	f.mocks = append(f.mocks, mocks)
@@ -527,6 +547,35 @@ Scenario: bad
 	}
 }
 
+// The content of an object may be a file next to the scenarios, also a binary one.
+func TestS3ObjectFromAFile(t *testing.T) {
+	lw, err := load.Workspace(filepath.Join("..", "..", "examples", "reviews", "envyard-workspace.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "note.pdf"), []byte{'%', 0xff, 0}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f, diags := flowyard.Parse(filepath.Join(dir, "a.flowyard"), `@flow('reviews')
+
+Scenario: s
+  When [S3] inputs to (review-files/in/1.pdf) headers { "x-amz-meta-a": "b" } from "note.pdf"
+  Then not [reviews] [S3] outputs to (review-files/none)
+`)
+	if diags = append(diags, flowyard.Check(lw, f)...); len(diags) > 0 {
+		t.Fatal(diags)
+	}
+	a := &fakeAgent{}
+	r := &Runner{LW: lw, Agent: a, Out: io.Discard}
+	if _, err := r.act(*f.Scenarios[0].When, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(a.calls, "|"); got != "put review-files/in/1.pdf application/pdf map[x-amz-meta-a:b] from note.pdf" {
+		t.Errorf("calls = %s", got)
+	}
+}
+
 func TestS3Instructions(t *testing.T) {
 	lw, err := load.Workspace(filepath.Join("..", "..", "examples", "reviews", "envyard-workspace.yaml"))
 	if err != nil {
@@ -578,6 +627,57 @@ Scenario: bad
 		verdicts = append(verdicts, e.From+" "+e.Path+" "+string(e.Verdict))
 	}
 	if v := strings.Join(verdicts, "|"); v != "envyard in/1 trigger|reviews out/1.json verified|reviews out/2.csv verified|reviews out/big verified" {
+		t.Errorf("events = %s", v)
+	}
+}
+
+// queues is the workspace of examples/shipping.
+func queues(t *testing.T) *model.LoadedWorkspace {
+	t.Helper()
+	lw, err := load.Workspace(filepath.Join("..", "..", "examples", "shipping", "envyard-workspace.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lw
+}
+
+func TestQueues(t *testing.T) {
+	a := &fakeAgent{sent: map[string][]runtime.Message{
+		"rabbitmq": {{Topic: "orders/order.created", Value: `{"orderId":"o-1","items":3}`, From: "orders"}, {Topic: "reply", Value: `{}`, From: "shipping"}},
+		"sqs": {{Topic: "labels", Value: `{"orderId":"o-1","parcels":1}`, From: runtime.AgentName}, {Topic: "labels", Value: `{"orderId":"o-1","parcels":2}`, From: "shipping"},
+			{Topic: "labels", Value: `{"orderId":"o-2","parcels":2}`}},
+	}}
+	res, out := runWith(t, a, `@flow('x')
+@timeout('1s')
+
+Scenario: ok
+  When [SQS] inputs to (labels) headers { "a": "b" } with { "orderId": "o-1", "parcels": 1 }
+  Then [orders] [RABBITMQ] outputs to (orders/*) with { "orderId": "$id" }
+  Then [shipping] [SQS] outputs to (labels) with { "orderId": "$id", "parcels": 2 }
+  Then [shipping] [SQS] outputs to (labels) with { "orderId": "o-2" }
+  Then not [shipping] [SQS] outputs to (labels) with { "parcels": 1 }
+
+Scenario: bad
+  When [RABBITMQ] inputs to (orders/order.created) with { "orderId": "o-1", "items": 3 }
+  Then [orders] [SQS] outputs to (labels) with { "orderId": "o-1", "parcels": 2 }
+`, func(r *Runner) {
+		r.LW, r.Recorded, r.Workers, r.Brokers = queues(t), []string{"orders"}, []string{"shipping"}, []string{"rabbitmq", "sqs"}
+	})
+	if res.Passed != 1 || res.Failed != 1 || !strings.Contains(out, "a message came from [shipping], not [orders]") {
+		t.Fatalf("result %+v\n%s", res, out)
+	}
+	calls := strings.Join(a.calls, "|")
+	for _, want := range []string{`mark rabbitmq|mark sqs|send sqs labels map[a:b] {"orderId":"o-1","parcels":1}`, "send rabbitmq orders/order.created map[] "} {
+		if !strings.Contains(calls, want) {
+			t.Errorf("missing %q in %s", want, calls)
+		}
+	}
+	var verdicts []string
+	for _, e := range res.Cases[0].Events {
+		verdicts = append(verdicts, e.Kind+" "+e.From+" "+e.To+" "+string(e.Verdict))
+	}
+	if v := strings.Join(verdicts, "|"); v != "rabbitmq orders (orders/order.created) verified|rabbitmq shipping (reply) unverified|"+
+		"sqs envyard (labels) trigger|sqs shipping (labels) verified|sqs ? (labels) verified" {
 		t.Errorf("events = %s", v)
 	}
 }

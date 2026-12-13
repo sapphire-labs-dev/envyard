@@ -1,6 +1,7 @@
 package plan_test
 
 import (
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -35,7 +36,7 @@ func source(t *testing.T, lw *model.LoadedWorkspace, flow string) plan.Source {
 		t.Fatal(err)
 	}
 	return plan.Source{Flow: fl.Name, Origin: fl.Origin(), Participants: fl.Participants(),
-		Topics: fl.Topics(), Entrypoint: fl.Entrypoint(), Observed: fl.Observed()}
+		Topics: fl.Topics(model.Kafka), Entrypoint: fl.Entrypoint(), Observed: fl.Observed()}
 }
 
 func modes(p *plan.Plan) map[string]plan.Mode {
@@ -250,7 +251,7 @@ func TestConsumersAndWhoFeedsThem(t *testing.T) {
 		t.Errorf("warnings = %v", p.Warnings)
 	}
 	if !reflect.DeepEqual(p.Topics, map[string]int{"order-result": 3}) ||
-		!reflect.DeepEqual(p.Consumers, []plan.Consumer{{Service: "orders-api", Topic: "order-result"}}) {
+		!reflect.DeepEqual(p.Consumers, []plan.Consumer{{Service: "orders-api", From: model.Address{Broker: model.Kafka, Name: "order-result"}}}) {
 		t.Errorf("topics = %v, consumers = %v", p.Topics, p.Consumers)
 	}
 
@@ -282,5 +283,39 @@ func TestKafkaMocksStandInForPublishers(t *testing.T) {
 	}
 	if len(p.Warnings) != 1 || !strings.Contains(p.Warnings[0], "billing also runs for real") {
 		t.Errorf("warnings = %v", p.Warnings)
+	}
+}
+
+// queues is the workspace of examples/shipping.
+func queues(t *testing.T) *model.LoadedWorkspace {
+	t.Helper()
+	lw, err := load.Workspace(filepath.Join("..", "..", "examples", "shipping", "envyard-workspace.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lw
+}
+
+func TestQueuesInThePlan(t *testing.T) {
+	lw := queues(t)
+	p, err := plan.Make(lw, plan.Source{Flow: "x", Participants: []string{"shipping"}, RabbitMQ: true}, plan.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(p.Infra) != "map[rabbitmq:[shipping-orders] sqs:[labels]]" || len(p.Consumers) != 1 || len(p.Topics) != 0 || len(p.Warnings) != 0 {
+		t.Errorf("infra %v, consumers %v, topics %v, warnings %v", p.Infra, p.Consumers, p.Topics, p.Warnings)
+	}
+	// nobody sends what printer reads, unless the scenarios do
+	for _, c := range []struct {
+		sent     []string
+		warnings int
+	}{{nil, 1}, {[]string{"labels"}, 0}} {
+		p, err = plan.Make(lw, plan.Source{Flow: "x", Participants: []string{"printer"}, Queues: c.sent, SentQueues: c.sent}, plan.Options{Local: []string{"all"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(p.Warnings) != c.warnings || fmt.Sprint(p.Infra) != "map[sqs:[labels labels-printed.fifo]]" {
+			t.Errorf("%v: infra %v, warnings %v", c.sent, p.Infra, p.Warnings)
+		}
 	}
 }

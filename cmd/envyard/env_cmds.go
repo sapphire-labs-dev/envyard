@@ -83,7 +83,7 @@ func (f *planFlags) makePlan(args []string) (*model.LoadedWorkspace, *plan.Plan,
 	if len(args) == 0 {
 		args = []string{lw.Root()}
 	}
-	cat, err := flowyard.Load(lw, args, rel)
+	cat, err := flowyard.Load(lw, args, rel, f.flow)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -183,8 +183,11 @@ func printPlan(lw *model.LoadedWorkspace, p *plan.Plan) {
 			dbs := ""
 			if len(p.Infra[cap]) > 0 {
 				what := "databases"
-				if cap == "s3" {
+				switch cap {
+				case "s3":
 					what = "buckets"
+				case model.RabbitMQ, model.SQS:
+					what = "queues"
 				}
 				dbs = "  (" + what + ": " + strings.Join(p.Infra[cap], ", ") + ")"
 			}

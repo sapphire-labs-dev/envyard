@@ -1,5 +1,5 @@
 <script>
-  // The workspace as a map: services, who calls whom (HTTP), what they publish and read (Kafka topics) and the
+  // The workspace as a map: services, who calls whom (HTTP), what they publish and read (topics, exchanges and queues) and the
   // infra they need. Choosing a flow paints the plan: what runs for real, what becomes a mock, what is left out.
   import { untrack } from 'svelte';
   import { SvelteFlow, Controls, Background, MiniMap, MarkerType } from '@xyflow/svelte';
@@ -7,6 +7,7 @@
   import ServiceNode from '../nodes/ServiceNode.svelte';
   import ResourceNode from '../nodes/ResourceNode.svelte';
   import { get } from '../lib/api.js';
+  import { TECH, kindOf } from '../lib/tech.js';
 
   let { workspace, initialFlow = '' } = $props();
   const nodeTypes = { service: ServiceNode, resource: ResourceNode };
@@ -36,7 +37,9 @@
   }
 
   const dim = 'opacity: .2;';
-  const topicWidth = (name) => Math.max(170, 70 + 7 * name.length);
+  const addressWidth = (a) => 70 + 7 * (kindOf(a).length + a.name.length);
+  const idOf = (a) => `${a.broker}:${a.name}`;
+  const names = (list) => list.map((a) => `${a.name} (${TECH[a.broker].label})`).join(', ');
   function build(ws, plan) {
     const g = new dagre.graphlib.Graph();
     g.setGraph({ rankdir: 'LR', nodesep: 30, ranksep: 96 });
@@ -44,8 +47,16 @@
     const nodes = [], edges = [];
     const inPlan = (name) => !plan || !!plan.services[name];
     const add = (n, w, h) => { nodes.push(n); g.setNode(n.id, { width: w, height: h }); };
-    const link = (e) => { edges.push(e); g.setEdge(e.source, e.target); };
+    const link = (e) => { if (edges.some((x) => x.id === e.id)) return; edges.push(e); g.setEdge(e.source, e.target); };
     const used = new Set();
+    const address = (a) => {
+      const id = 't:' + idOf(a);
+      if (!used.has(id)) {
+        used.add(id);
+        add({ id, type: 'resource', position: { x: 0, y: 0 }, data: { kind: kindOf(a), tech: a.broker, name: a.name, id: idOf(a) } }, addressWidth(a), 30);
+      }
+      return id;
+    };
     const arrow = { type: MarkerType.ArrowClosed, width: 14, height: 14, color: 'rgba(165,177,204,.45)' };
 
     // topics make cycles (request and reply): the layout starts them at the first node, so APIs go before workers
@@ -59,19 +70,19 @@
       }
       const topics = [...(s.publishes || []).map((t) => [t, true]), ...(s.consumes || []).map((t) => [t, false])];
       for (const [t, publishes] of topics) {
-        const topic = 't:' + t;
-        if (!used.has(topic)) {
-          used.add(topic);
-          add({ id: topic, type: 'resource', position: { x: 0, y: 0 }, data: { kind: 'topic', name: t } }, topicWidth(t), 28);
+        const topic = address(t);
+        for (const from of t.feeds || []) {
+          link({ id: `${idOf(from)}>>${idOf(t)}`, source: address(from), target: topic, markerEnd: { ...arrow, color: 'rgba(61,220,190,.6)' },
+            style: `stroke-dasharray: 5 4; stroke: rgba(61,220,190,.5); ${plan && !inPlan(s.name) ? dim : ''}` });
         }
-        link({ id: `${s.name}${publishes ? '=>' : '<='}${t}`, source: publishes ? s.name : topic, target: publishes ? topic : s.name,
+        link({ id: `${s.name}${publishes ? '=>' : '<='}${idOf(t)}`, source: publishes ? s.name : topic, target: publishes ? topic : s.name,
           markerEnd: { ...arrow, color: 'rgba(61,220,190,.6)' },
           style: `stroke-dasharray: 5 4; stroke: rgba(61,220,190,.5); ${plan && !inPlan(s.name) ? dim : ''}` });
       }
       for (const i of s.infra || []) {
         if (!used.has('i:' + i)) {
           used.add('i:' + i);
-          add({ id: 'i:' + i, type: 'resource', position: { x: 0, y: 0 }, data: { kind: 'infra', name: i } }, 120, 28);
+          add({ id: 'i:' + i, type: 'resource', position: { x: 0, y: 0 }, data: { kind: 'infra', tech: i, name: i } }, 130, 38);
         }
         link({ id: `${s.name}~${i}`, source: s.name, target: 'i:' + i,
           style: `stroke-dasharray: 2 4; ${plan && !inPlan(s.name) ? dim : ''}` });
@@ -80,9 +91,9 @@
     if (plan) {
       for (const n of nodes) {
         if (n.type !== 'resource') continue;
-        const { kind, name } = n.data;
+        const { kind, name, id } = n.data;
         const off = kind === 'infra' ? !plan.infra?.includes(name)
-          : !ws.services.some((s) => inPlan(s.name) && (s.publishes.includes(name) || s.consumes.includes(name)));
+          : !ws.services.some((s) => inPlan(s.name) && [...s.publishes, ...s.consumes, ...s.consumes.flatMap((c) => c.feeds)].some((a) => idOf(a) === id));
         n.data = { ...n.data, off };
       }
     }
@@ -147,9 +158,9 @@
         <dt>Port</dt><dd>{svc.port || 'none (worker)'}</dd>
         {#if svc.openapi}<dt>HTTP contract</dt><dd class="mono">{svc.openapi}</dd>{/if}
         <dt>Calls</dt><dd>{svc.calls.join(', ') || '—'}</dd>
-        <dt>Publishes</dt><dd>{svc.publishes.join(', ') || '—'}</dd>
-        <dt>Reads</dt><dd>{svc.consumes.join(', ') || '—'}</dd>
-        <dt>Infra</dt><dd>{svc.infra.join(', ') || '—'}</dd>
+        <dt>Publishes</dt><dd>{names(svc.publishes) || '—'}</dd>
+        <dt>Reads</dt><dd>{names(svc.consumes) || '—'}</dd>
+        <dt>Infra</dt><dd>{svc.infra.map((i) => TECH[i]?.label ?? i).join(', ') || '—'}</dd>
         {#if svc.port}<dt>Mockable</dt><dd>{svc.mockable ? 'yes' : 'no (no contract)'}</dd>{/if}
       </dl>
     {:else if flowInfo}

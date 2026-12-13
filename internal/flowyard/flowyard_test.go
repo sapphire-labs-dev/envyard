@@ -2,6 +2,7 @@ package flowyard_test
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -51,14 +52,14 @@ func TestParseExample(t *testing.T) {
 		t.Fatalf("amount = %#v", amt)
 	}
 	kafka := s.Thens[3]
-	if kafka.Kind != flowyard.KafkaOutput || kafka.Topic != "payment-processed" || kafka.Service != "payments" {
+	if kafka.Kind != flowyard.MessageOutput || kafka.Topic != "payment-processed" || kafka.Service != "payments" {
 		t.Fatalf("kafka step = %+v", kafka)
 	}
 	if want := []string{"inventory", "gateway", "orders", "payments"}; !reflect.DeepEqual(f.Participants(), want) {
 		t.Fatalf("participants = %v", f.Participants())
 	}
-	if !reflect.DeepEqual(f.Topics(), []string{"payment-processed"}) {
-		t.Fatalf("topics = %v", f.Topics())
+	if !reflect.DeepEqual(f.Topics(model.Kafka), []string{"payment-processed"}) {
+		t.Fatalf("topics = %v", f.Topics(model.Kafka))
 	}
 }
 
@@ -270,7 +271,7 @@ Scenario: s
 	if !strings.Contains(s.Thens[1].SQL, "a with b") || !s.Thens[1].HasBody || len(s.Thens) != 3 {
 		t.Errorf("sql = %+v", s.Thens[1])
 	}
-	if got := f.Topics(); !reflect.DeepEqual(got, []string{"in", "out", "t"}) {
+	if got := f.Topics(model.Kafka); !reflect.DeepEqual(got, []string{"in", "out", "t"}) {
 		t.Errorf("topics = %v", got)
 	}
 }
@@ -434,7 +435,13 @@ func TestS3InstructionsAreChecked(t *testing.T) {
 		`When [S3] inputs to (review-files/a) headers { "Trace": "1" } with [1]`:                         "header 'Trace' is not one an object keeps",
 		`When [S3] inputs to (other-files/a) with [1]`:                                                   "no service declares bucket 'other-files'",
 		`When [S3] inputs to (review-files/*) with [1]`:                                                  "cannot have *",
-		`When [S3] inputs to (review-files/a)`:                                                           "needs 'with' and its content",
+		`When [S3] inputs to (review-files/a)`:                                                           "needs its content",
+		`When [S3] inputs to (review-files/a) from "testdata/nothing.pdf"`:                               "file not found",
+		`When [S3] inputs to (review-files/a) headers { "Content-Type": "x/y" } from "flowyard_test.go"`: "",
+		`When [S3] inputs to (review-files/a) from "/etc/passwd"`:                                        "relative to the folder",
+		`When [S3] inputs to (review-files/a) with [1] from "a"`:                                         "not both",
+		`When [S3] inputs to (review-files/a) from "a" with [1]`:                                         "cannot understand",
+		get + `Then [reviews] [S3] outputs to (review-files/a) from "a.pdf"`:                             "'from' is for writing",
 		`When [S3] inputs to (review-files) with [1]`:                                                    "cannot understand",
 		get + `Then [reviews] [S3] outputs to (other-files/a)`:                                           "[reviews] does not declare bucket 'other-files'",
 		get + `Then [S3] outputs to (review-files/a)`:                                                    "needs the service",
@@ -447,6 +454,68 @@ func TestS3InstructionsAreChecked(t *testing.T) {
 		}
 		if (want == "" && len(diags) > 0) || !strings.Contains(all.String(), want) {
 			t.Errorf("%s\n  got: %s  want: %s", src, all.String(), want)
+		}
+	}
+}
+
+// Running one flow must not need the contracts of the others.
+func TestOnlyTheChosenFlowIsChecked(t *testing.T) {
+	lw, err := load.Workspace(filepath.Join("..", "..", "examples", "acme", "envyard-workspace.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	for _, flow := range []string{"one", "two"} {
+		src := "@flow('" + flow + "')\n\nScenario: s\n  When [HTTP] GET /nothing inputs [" + flow + "]\n  Then [" + flow + "] [HTTP] responds 200\n"
+		if err := os.WriteFile(filepath.Join(dir, flow+".flowyard"), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cat, err := flowyard.Load(lw, []string{dir}, nil, "one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cat.Flows) != 2 || len(cat.Errors("one")) == 0 || len(cat.Errors("two")) != 0 {
+		t.Errorf("flows %v, diagnostics %v", cat.Names(), cat.Diagnostics)
+	}
+}
+
+// queues is the workspace of examples/shipping.
+func queues(t *testing.T) *model.LoadedWorkspace {
+	t.Helper()
+	lw, err := load.Workspace(filepath.Join("..", "..", "examples", "shipping", "envyard-workspace.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lw
+}
+
+func TestQueueInstructions(t *testing.T) {
+	lw := queues(t)
+	const order, when = `{ "orderId": "o-1", "items": 3 }`, "When [SQS] inputs to (labels) with { \"orderId\": \"o\", \"parcels\": 1 }\n  "
+	for src, want := range map[string]string{
+		`When [RABBITMQ] inputs to (orders/order.created) headers { "tenant": "a" } with ` + order: "",
+		`When [RABBITMQ] inputs to (orders/order.created) with { "orderId": 1, "items": 3 }`:       "does not match the AsyncAPI of [orders]",
+		`When [RABBITMQ] inputs to (shipping-orders) with {}`:                                      "no service declares rabbitmq (shipping-orders)",
+		`When [RABBITMQ] inputs to (orders/*) with {}`:                                             "only a [RABBITMQ] check can have *",
+		`When [RABBITMQ] inputs to (orders/order.created)`:                                         "needs 'with",
+		`When [SQS] inputs to (labels) with { "orderId": "o" }`:                                    "does not match the AsyncAPI of [shipping]",
+		when + `Then [orders] [RABBITMQ] outputs to (orders/*) with { "items": 3 }`:                "",
+		when + `Then [orders] [RABBITMQ] outputs to (orders/*) with { "items": "x" }`:              "does not match the AsyncAPI",
+		when + `Then [orders] [RABBITMQ] outputs to (other/order.created)`:                         "[orders] does not declare rabbitmq (other/order.created) in provides.events (declared: orders/order.created)",
+		when + `Then [shipping] [SQS] outputs to (labels)`:                                         "",
+		when + `Then [shipping] [SQS] outputs to (lab*)`:                                           "only a [RABBITMQ] check can have *",
+		when + `Then [shipping] [SQS] inputs to (labels)`:                                          "Then [svc] [SQS] outputs to (labels)",
+		when + `Then [SQS] outputs to (labels)`:                                                    "needs the publisher",
+	} {
+		f, diags := flowyard.Parse("t.flowyard", "@flow('x')\n\nScenario: s\n  "+src+"\n")
+		diags = append(diags, flowyard.Check(lw, f)...)
+		got := ""
+		for _, d := range diags {
+			got += d.String() + "\n"
+		}
+		if (want == "") != (got == "") || !strings.Contains(got, want) {
+			t.Errorf("%s\n  got: %s\n  want: %s", src, got, want)
 		}
 	}
 }

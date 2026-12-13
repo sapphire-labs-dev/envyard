@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/sapphire-labs-dev/envyard/internal/contract"
 	"github.com/sapphire-labs-dev/envyard/internal/infra"
 	"github.com/sapphire-labs-dev/envyard/internal/k8s"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
@@ -37,9 +38,7 @@ type Options struct {
 func Render(lw *model.LoadedWorkspace, p *plan.Plan, opt Options) ([]k8s.Object, error) {
 	out := []k8s.Object{k8s.NamespaceObject(p.Flow)}
 	if opt.RuntimeImage != "" {
-		_, kafka := p.Infra["kafka"]
-		_, s3 := p.Infra["s3"]
-		out = append(out, agent(opt.RuntimeImage, kafka, s3)...)
+		out = append(out, agent(opt.RuntimeImage, p.Infra)...)
 	}
 
 	for _, name := range model.SortedKeys(p.Infra) {
@@ -47,7 +46,11 @@ func Render(lw *model.LoadedWorkspace, p *plan.Plan, opt Options) ([]k8s.Object,
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, c.Resources(p.Infra[name])...)
+		objs := c.Resources(p.Infra[name])
+		if opt.RuntimeImage != "" && name == model.SQS { // its proxy tells which messages were sent
+			objs = withProxy(objs, proxied{infra.SQSHost, "infra", infra.SQSPort, 0, "sqs"}, opt.RuntimeImage)
+		}
+		out = append(out, objs...)
 	}
 
 	for _, ps := range p.Services {
@@ -70,7 +73,7 @@ func Render(lw *model.LoadedWorkspace, p *plan.Plan, opt Options) ([]k8s.Object,
 			return nil, err
 		}
 		if opt.RuntimeImage != "" && !s.Manifest.Worker {
-			objs = withProxy(objs, s, opt.RuntimeImage, nodePort)
+			objs = withProxy(objs, proxied{s.Name, "proxy", s.Manifest.Port, nodePort, ""}, opt.RuntimeImage)
 		}
 		out = append(out, objs...)
 	}
@@ -241,13 +244,21 @@ func pullPolicy(m plan.Mode) string {
 	return "Always"
 }
 
-// withProxy puts the recording proxy in front of a service (real or mock): "<svc>" (what callers use)
+// proxied is what goes behind a proxy.
+type proxied struct {
+	name, role string
+	port       int
+	nodePort   int    // 0: only inside the cluster
+	record     string // which requests to record; "": all
+}
+
+// withProxy puts the recording proxy in front of a service (real, mock or SQS): "<svc>" (what callers use)
 // -> proxy -> "<svc>-real" -> the pod. The proxy records requests and answers the scenario's Mock lines.
-func withProxy(objs []k8s.Object, s *model.LoadedService, image string, nodePort int) []k8s.Object {
-	port := s.Manifest.Port
+func withProxy(objs []k8s.Object, s proxied, image string) []k8s.Object {
+	port := s.port
 	for _, o := range objs {
-		if k8s.Kind(o) == "Service" && k8s.Name(o) == s.Name {
-			o["metadata"].(k8s.Object)["name"] = s.Name + "-real"
+		if k8s.Kind(o) == "Service" && k8s.Name(o) == s.name {
+			o["metadata"].(k8s.Object)["name"] = s.name + "-real"
 			spec := o["spec"].(k8s.Object)
 			spec["type"] = "ClusterIP"
 			for _, p := range spec["ports"].([]any) {
@@ -255,14 +266,15 @@ func withProxy(objs []k8s.Object, s *model.LoadedService, image string, nodePort
 			}
 		}
 	}
-	proxyName := s.Name + "-proxy"
+	proxyName := s.name + "-proxy"
 	pc := k8s.Object{
 		"name":            "proxy",
 		"image":           image,
 		"imagePullPolicy": "IfNotPresent",
 		"args":            []string{"proxy"},
 		"env": k8s.EnvList(map[string]string{
-			"TARGET": fmt.Sprintf("http://%s-real:%d", s.Name, port),
+			"TARGET": fmt.Sprintf("http://%s-real:%d", s.name, port),
+			"RECORD": s.record,
 			"LISTEN": fmt.Sprintf(":%d", port),
 			"ADMIN":  fmt.Sprintf(":%d", runtime.AdminPort),
 		}),
@@ -270,21 +282,27 @@ func withProxy(objs []k8s.Object, s *model.LoadedService, image string, nodePort
 		"readinessProbe": k8s.Object{"httpGet": k8s.Object{"path": "/health", "port": runtime.AdminPort}, "periodSeconds": 2},
 		"resources":      k8s.Resources("64Mi", ""),
 	}
-	front := k8s.Service(s.Name, "proxy", proxyName, port, port, nodePort)
+	front := k8s.Service(s.name, s.role, proxyName, port, port, s.nodePort)
 	spec := front["spec"].(k8s.Object)
 	spec["ports"] = append(spec["ports"].([]any),
 		k8s.Object{"name": "admin", "port": runtime.AdminPort, "targetPort": runtime.AdminPort})
-	return append(objs, k8s.Deployment(proxyName, "proxy", proxyName, pc, nil, nil), front)
+	return append(objs, k8s.Deployment(proxyName, s.role, proxyName, pc, nil, nil), front)
 }
 
 // agent is the in-cluster helper of `envyard test`, allowed to list pods to identify callers.
-func agent(image string, kafka, s3 bool) []k8s.Object {
+func agent(image string, needs map[string][]string) []k8s.Object {
 	env := map[string]string{"NAMESPACE": k8s.Namespace}
-	if kafka {
+	if _, ok := needs[model.RabbitMQ]; ok {
+		env["RABBITMQ"] = infra.RabbitURL
+	}
+	if _, ok := needs[model.SQS]; ok {
+		env["SQS"] = infra.SQSURL
+	}
+	if _, ok := needs[model.Kafka]; ok {
 		env["KAFKA"] = infra.KafkaBootstrap
 		env["SCHEMA_REGISTRY"] = infra.SchemaRegistryURL
 	}
-	if s3 {
+	if _, ok := needs["s3"]; ok {
 		env["S3_ENDPOINT"] = infra.S3Address
 		env["S3_ACCESS_KEY"] = infra.S3AccessKey
 		env["S3_SECRET_KEY"] = infra.S3SecretKey
@@ -347,18 +365,11 @@ func wiremock(s *model.LoadedService, nodePort int) ([]k8s.Object, error) {
 
 func prism(s *model.LoadedService, nodePort int) ([]k8s.Object, error) {
 	mockName := s.Name + "-mock"
-	spec, err := s.Contract(s.Manifest.OpenAPIPath())
+	text, err := contract.OpenAPIText(contract.Of(s, s.Manifest.OpenAPIPath()))
 	if err != nil {
-		return nil, err
+		return nil, model.Errorf("%v", err)
 	}
-	data, err := os.ReadFile(spec)
-	if err != nil {
-		return nil, model.Errorf("cannot read %s: %v", spec, err)
-	}
-	fileName := filepath.Base(spec)
-	if filepath.Ext(s.Manifest.OpenAPIPath()) == "" || strings.HasPrefix(s.Manifest.OpenAPIPath(), model.ContractPrefix) {
-		fileName = "openapi.yaml" // Prism goes by the extension; JSON is YAML too
-	}
+	const fileName = "openapi.yaml" // Prism goes by the extension; JSON is YAML too
 	c := k8s.Object{
 		"name":            "prism",
 		"image":           PrismImage,
@@ -371,7 +382,7 @@ func prism(s *model.LoadedService, nodePort int) ([]k8s.Object, error) {
 		"resources":      k8s.Resources("256Mi", ""),
 	}
 	return []k8s.Object{
-		k8s.ConfigMap(mockName, "mock", map[string]string{fileName: string(data)}),
+		k8s.ConfigMap(mockName, "mock", map[string]string{fileName: text}),
 		k8s.Deployment(mockName, "mock", mockName, c,
 			[]any{k8s.Object{"name": "spec", "configMap": k8s.Object{"name": mockName}}}, nil),
 		k8s.Service(s.Name, "mock", mockName, s.Manifest.Port, 4010, nodePort),

@@ -80,10 +80,10 @@ func (c *checker) step(st Step, sc *Scenario) {
 		c.httpRequest(st)
 	case HTTPResponds:
 		c.httpResponds(st, sc)
-	case KafkaOutput:
-		c.kafkaOutput(st)
-	case KafkaInput:
-		c.kafkaInput(st)
+	case MessageOutput:
+		c.messageOutput(st)
+	case MessageInput:
+		c.message(st.Line, model.Address{Broker: st.Broker, Name: st.Topic}, st.Body, contract.Full)
 	case HTTPMock:
 		c.httpMock(st)
 	case KafkaMock:
@@ -138,6 +138,9 @@ func (c *checker) mongo(st Step) {
 	}
 }
 
+// maxObject is the biggest file that a scenario can write to S3.
+const maxObject = 50 << 20
+
 func (c *checker) s3(st Step) {
 	owners := c.lw.BucketOwners(st.Bucket)
 	if st.Kind == S3Output {
@@ -148,6 +151,14 @@ func (c *checker) s3(st Step) {
 			c.err(st.Line, "[%s] does not declare bucket '%s' in requires.infra.s3.buckets", st.Service, st.Bucket)
 		}
 		return
+	}
+	if st.File != "" {
+		switch info, err := os.Stat(st.File); {
+		case err != nil || info.IsDir():
+			c.err(st.Line, "file not found: %s", st.File)
+		case info.Size() > maxObject:
+			c.err(st.Line, "%s has %d MB: the limit is %d MB", st.File, info.Size()>>20, maxObject>>20)
+		}
 	}
 	if len(owners) == 0 {
 		c.err(st.Line, "no service declares bucket '%s' in requires.infra.s3.buckets", st.Bucket)
@@ -252,16 +263,6 @@ func (c *checker) httpResponds(st Step, sc *Scenario) {
 	}
 }
 
-// loadContract loads a contract of a service, fetching it first if it is not in its repository.
-func loadContract[T any](s *model.LoadedService, ref string, load func(path string) (T, error)) (T, error) {
-	path, err := s.Contract(ref)
-	if err != nil {
-		var none T
-		return none, err
-	}
-	return load(path)
-}
-
 // operation finds the OpenAPI operation; line < 0 suppresses diagnostics.
 func (c *checker) operation(line int, s *model.LoadedService, method, path string) *contract.Operation {
 	spec := s.Manifest.OpenAPIPath()
@@ -271,7 +272,7 @@ func (c *checker) operation(line int, s *model.LoadedService, method, path strin
 		}
 		return nil
 	}
-	doc, err := loadContract(s, spec, contract.LoadOpenAPI)
+	doc, err := contract.LoadOpenAPI(contract.Of(s, spec))
 	if err != nil {
 		if line >= 0 {
 			c.err(line, "%v", err)
@@ -288,54 +289,79 @@ func (c *checker) operation(line int, s *model.LoadedService, method, path strin
 	return op
 }
 
-func (c *checker) kafkaOutput(st Step) {
+func (c *checker) messageOutput(st Step) {
 	pub := c.service(st.Line, st.Service)
 	if pub == nil {
 		return
 	}
-	ev, ok := pub.Manifest.PublishesTopic(st.Topic)
-	if !ok {
-		var topics []string
+	evs := pub.Manifest.Publishes(model.Address{Broker: st.Broker, Name: st.Topic})
+	if len(evs) == 0 {
+		var names []string
 		for _, e := range pub.Manifest.Provides.Events {
-			topics = append(topics, e.Topic)
+			if a := e.Address(); a.Broker == st.Broker {
+				names = append(names, a.Name)
+			}
 		}
-		c.err(st.Line, "[%s] does not declare topic (%s) in provides.events (declared: %s)",
-			st.Service, st.Topic, orNone(topics))
+		what := "topic"
+		if st.Broker != model.Kafka {
+			what = st.Broker
+		}
+		c.err(st.Line, "[%s] does not declare %s (%s) in provides.events (declared: %s)",
+			st.Service, what, st.Topic, orNone(names))
 		return
 	}
 	if st.HasBody {
-		c.validateMessage(st.Line, st.Topic, st.Body, pub, ev, contract.Partial)
+		c.validateAny(st.Line, st.Topic, st.Body, pub, evs, contract.Partial)
 	}
-}
-
-func (c *checker) kafkaInput(st Step) {
-	c.message(st.Line, st.Topic, st.Body, contract.Full)
 }
 
 func (c *checker) kafkaMock(st Step) {
 	if st.HasBody {
-		c.message(st.Line, st.Topic, st.Body, contract.Partial)
+		c.message(st.Line, model.Address{Broker: model.Kafka, Name: st.Topic}, st.Body, contract.Partial)
 	}
-	c.message(st.Line, st.Reply.Topic, st.Reply.Body, contract.Template)
+	c.message(st.Line, model.Address{Broker: model.Kafka, Name: st.Reply.Topic}, st.Reply.Body, contract.Template)
 }
 
-// message validates what goes through a topic against the AsyncAPI of whoever publishes it in the catalog.
-func (c *checker) message(line int, topic string, body any, m contract.Mode) {
-	if s, ev, ok := c.lw.Publisher(topic); ok {
-		c.validateMessage(line, topic, body, s, ev, m)
+// message validates what goes through a topic or queue against the contract of whoever publishes it in the catalog.
+func (c *checker) message(line int, to model.Address, body any, m contract.Mode) {
+	if s, evs := c.lw.Publisher(to); s != nil {
+		c.validateAny(line, to.Name, body, s, evs, m)
 		return
 	}
-	c.warn(line, "no service declares topic (%s) in provides.events; the message cannot be validated", topic)
+	what := "topic"
+	if to.Broker != model.Kafka {
+		what = to.Broker
+	}
+	c.warn(line, "no service declares %s (%s) in provides.events; the message cannot be validated", what, to.Name)
+}
+
+// validateAny accepts a message that matches one of the events. Otherwise it reports the problems with the first.
+func (c *checker) validateAny(line int, topic string, body any, s *model.LoadedService, evs []model.Event, m contract.Mode) {
+	before := len(c.diags)
+	var first []Diagnostic
+	for i, ev := range evs {
+		c.validateMessage(line, topic, body, s, ev, m)
+		got := slices.Clone(c.diags[before:])
+		c.diags = c.diags[:before]
+		if !hasErrors(got) {
+			c.diags = append(c.diags, got...)
+			return
+		}
+		if i == 0 {
+			first = got
+		}
+	}
+	c.diags = append(c.diags, first...)
 }
 
 func (c *checker) validateMessage(line int, topic string, body any, s *model.LoadedService, ev model.Event, m contract.Mode) {
 	if ev.Avro != "" || ev.Proto != "" {
 		kind := "Avro"
-		load := func() (*openapi3.Schema, error) { return loadContract(s, ev.Avro, contract.LoadAvro) }
+		load := func() (*openapi3.Schema, error) { return contract.LoadAvro(contract.Of(s, ev.Avro)) }
 		if ev.Proto != "" {
 			kind = "Protobuf"
 			load = func() (*openapi3.Schema, error) {
-				return loadContract(s, ev.Proto, func(path string) (*openapi3.Schema, error) { return contract.LoadProto(path, ev.Message) })
+				return contract.LoadProto(contract.Of(s, ev.Proto), ev.Message)
 			}
 		}
 		schema, err := load()
@@ -352,15 +378,15 @@ func (c *checker) validateMessage(line int, topic string, body any, s *model.Loa
 		c.warn(line, "[%s] declares (%s) without asyncapi, avro or proto; the message cannot be validated", s.Name, topic)
 		return
 	}
-	doc, err := loadContract(s, ev.AsyncAPI, contract.LoadAsyncAPI)
+	doc, err := contract.LoadAsyncAPI(contract.Of(s, ev.AsyncAPI))
 	if err != nil {
 		c.err(line, "%v", err)
 		return
 	}
-	payloads, ok := doc.Payloads[topic]
+	payloads, ok := doc.Payloads[ev.ChannelName()]
 	if !ok {
 		c.err(line, "topic (%s) is not in %s of [%s] (declares: %s)",
-			topic, ev.AsyncAPI, s.Name, orNone(doc.Topics()))
+			ev.ChannelName(), ev.AsyncAPI, s.Name, orNone(doc.Topics()))
 		return
 	}
 	if len(payloads) == 0 {

@@ -28,3 +28,8 @@ Scenario: the customer asks for a printed receipt by email
     outputs to (receipt-requested) with { "paymentId": "$payment", "channel": "EMAIL", "email": "ana@example.com" }
   When [KAFKA_MESSAGE] inputs to (receipt-requested) with { "paymentId": "pay-3", "channel": "PRINT" }
   Then [receipts] [KAFKA_MESSAGE] outputs to (receipt-issued) with { "paymentId": "pay-3", "sentTo": "ana@example.com" }
+
+# print-requested and print-job have no Schema Registry: Envyard reads them with the .proto of their topic.
+Scenario: a receipt is sent to the printer
+  When [KAFKA_MESSAGE] inputs to (print-requested) with { "receiptId": "r-1", "copies": 2 }
+  Then [receipts] [KAFKA_MESSAGE] outputs to (print-job) with { "receiptId": "r-1", "copies": 2, "printer": "front-desk" }

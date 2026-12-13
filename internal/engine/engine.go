@@ -110,7 +110,8 @@ func (e *Engine) done(flow, name string, err error) {
 func PlanFor(lw *model.LoadedWorkspace, fl *flowyard.Flow, opt plan.Options) (*plan.Plan, error) {
 	return plan.Make(lw, plan.Source{
 		Flow: fl.Name, Origin: fl.Origin(), Participants: fl.Participants(),
-		Topics: fl.Topics(), Buckets: fl.Buckets(), Sent: fl.Sent(),
+		Topics: fl.Topics(model.Kafka), Buckets: fl.Buckets(), Sent: fl.Sent(model.Kafka),
+		Queues: fl.Topics(model.SQS), SentQueues: fl.Sent(model.SQS), RabbitMQ: len(fl.Topics(model.RabbitMQ)) > 0,
 		MockedOn: fl.MockedOn(), MockedTo: fl.MockedTo(), Entrypoint: fl.Entrypoint(), Observed: fl.Observed(),
 	}, opt)
 }
@@ -235,8 +236,8 @@ func (e *Engine) apply(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan
 	if err := e.logins(cl, p, work); err != nil {
 		return "", nil, err
 	}
-	_, kafka := p.Infra["kafka"]
-	if _, s3 := p.Infra["s3"]; kafka || s3 {
+	needs := func(cap string) bool { _, ok := p.Infra[cap]; return ok }
+	if slices.ContainsFunc([]string{"s3", model.Kafka, model.RabbitMQ, model.SQS}, needs) {
 		// before the services: one that gets there first would create its topics with the broker's defaults, and
 		// would not find its buckets or schemas
 		base := render.Base(objs)
@@ -281,8 +282,8 @@ func (e *Engine) schemas(lw *model.LoadedWorkspace, agent *runner.AgentClient, p
 	}
 	for _, t := range topics {
 		schema, err := runner.SchemaOf(lw, t)
-		if err == nil && schema == nil {
-			continue // its messages are JSON
+		if err == nil && (schema == nil || schema.Raw) {
+			continue // its messages are JSON, or have no registry
 		}
 		if err == nil {
 			err = agent.RegisterSchema(t, *schema)
@@ -295,7 +296,32 @@ func (e *Engine) schemas(lw *model.LoadedWorkspace, agent *runner.AgentClient, p
 	}
 }
 
-// prepare creates the topics and buckets, and registers the schemas.
+// definitions creates the exchanges, queues and bindings of the definitions files of the real services.
+func (e *Engine) definitions(lw *model.LoadedWorkspace, agent *runner.AgentClient, p *plan.Plan) error {
+	for _, s := range p.Services {
+		svc := lw.MustService(s.Name)
+		file := svc.Manifest.Requires.Infra[model.RabbitMQ].Definitions
+		if s.Mode.IsMock() || file == "" {
+			continue
+		}
+		b, err := os.ReadFile(svc.Resolve(file))
+		if err != nil {
+			return err
+		}
+		d, err := runtime.ParseDefinitions(b)
+		if err == nil {
+			err = agent.CreateDefinitions(*d)
+		}
+		if err != nil {
+			return model.Errorf("%s: %s: %v", s.Name, file, err)
+		}
+		fmt.Fprintf(e.out(), "  rabbitmq: %d exchange(s), %d queue(s) and %d binding(s) of %s\n",
+			len(d.Exchanges), len(d.Queues), len(d.Bindings), s.Name)
+	}
+	return nil
+}
+
+// prepare creates the topics, queues and buckets, and registers the schemas.
 func (e *Engine) prepare(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan) error {
 	base, stop, err := runner.PortForward(cl.Context())
 	if err != nil {
@@ -311,7 +337,18 @@ func (e *Engine) prepare(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Pl
 			fmt.Fprintf(e.out(), "  bucket %s\n", b)
 		}
 	}
-	if _, ok := p.Infra["kafka"]; !ok {
+	if queues := p.Infra[model.SQS]; len(queues) > 0 {
+		if err := agent.CreateQueues(queues); err != nil {
+			return err
+		}
+		for _, q := range queues {
+			fmt.Fprintf(e.out(), "  queue %s\n", q)
+		}
+	}
+	if err := e.definitions(lw, agent, p); err != nil {
+		return err
+	}
+	if _, ok := p.Infra[model.Kafka]; !ok {
 		return nil
 	}
 	e.schemas(lw, agent, p)
@@ -341,13 +378,24 @@ func (e *Engine) consumers(agent *runner.AgentClient, p *plan.Plan) error {
 	if len(p.Consumers) == 0 {
 		return nil
 	}
-	var want []runtime.Consumer
+	want := map[string][]runtime.Consumer{}
 	for _, c := range p.Consumers {
-		want = append(want, runtime.Consumer{Service: c.Service, Topic: c.Topic})
+		want[c.From.Broker] = append(want[c.From.Broker], runtime.Consumer{Service: c.Service, Topic: c.From.Name})
 	}
-	fmt.Fprintln(e.out(), "  waiting for the Kafka consumers")
+	fmt.Fprintln(e.out(), "  waiting for the consumers")
 	start := time.Now()
-	left, err := runner.WaitConsumers(func() ([]string, error) { return agent.PendingConsumers(want) },
+	pending := func() ([]string, error) {
+		var out []string
+		for _, broker := range model.SortedKeys(want) {
+			p, err := agent.PendingConsumers(broker, want[broker])
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, p...)
+		}
+		return out, nil
+	}
+	left, err := runner.WaitConsumers(pending,
 		consumersTimeout, 500*time.Millisecond)
 	if err != nil {
 		return err
@@ -583,7 +631,13 @@ func (e *Engine) run(lw *model.LoadedWorkspace, fl *flowyard.Flow, p *plan.Plan,
 			recorded = append(recorded, s.Name) // every other service, real or mock, is behind a proxy
 		}
 	}
-	r := &runner.Runner{LW: lw, Agent: agent, Out: e.out(),
+	var brokers []string
+	for _, b := range []string{model.RabbitMQ, model.SQS} {
+		if _, ok := p.Infra[b]; ok {
+			brokers = append(brokers, b)
+		}
+	}
+	r := &runner.Runner{Brokers: brokers, LW: lw, Agent: agent, Out: e.out(),
 		Recorded: recorded, Workers: workers, ResetAll: reset, Reset: ResetFor(p),
 		Progress: func(pr runner.Progress) { e.emit(Event{Type: "progress", Flow: fl.Name, Progress: &pr}) }}
 	res := r.RunFlow(fl)
@@ -595,7 +649,7 @@ func (e *Engine) run(lw *model.LoadedWorkspace, fl *flowyard.Flow, p *plan.Plan,
 	return res, nil
 }
 
-// ResetFor lists what a reset cleans in this plan: every database, S3, Redis, and the Kafka consumers' lag.
+// ResetFor lists what a reset cleans in this plan: every database, S3, Redis, the queues and the Kafka consumers' lag.
 func ResetFor(p *plan.Plan) runtime.ResetRequest {
 	var req runtime.ResetRequest
 	for _, name := range infra.Databases(infra.AnyLanguage) {
@@ -609,5 +663,7 @@ func ResetFor(p *plan.Plan) runtime.ResetRequest {
 	}
 	_, req.Kafka = p.Infra["kafka"]
 	_, req.S3 = p.Infra["s3"]
+	req.RabbitMQ = p.Infra[model.RabbitMQ]
+	_, req.SQS = p.Infra[model.SQS]
 	return req
 }

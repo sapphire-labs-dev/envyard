@@ -1,5 +1,7 @@
 package com.acme.auditor;
 
+import com.acme.common.Reviewer;
+import com.acme.common.ReviewerKind;
 import com.acme.ledger.EntryRecorded;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
@@ -34,6 +36,7 @@ class Auditor {
                 .setAmount(entry.getAmount())
                 .setReviewedAt(Instant.now())
                 .setTags(Map.of("kind", entry.getKind().name()))
+                .setReviewer(new Reviewer("auditor", ReviewerKind.SYSTEM))
                 .build());
     }
 }

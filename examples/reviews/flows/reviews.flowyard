@@ -45,3 +45,8 @@ Scenario: a file left in the bucket is imported
   Then [reviews] [MONGO] query (ratings) { "_id": "mouse" } with [ { "total": 5, "count": 2 } ]
   Then [reviews] [S3] outputs to (review-files/imported/december.json) with [ { "customerId": "caio" }, { "customerId": "duda" } ]
   Then not [reviews] [S3] outputs to (review-files/exports/*)
+
+# The content may also be a file, of any type, next to this one.
+Scenario: a file of this folder is imported
+  When [S3] inputs to (review-files/imports/january.json) from "files/january.json"
+  Then [reviews] [MONGO] query (ratings) { "_id": "lamp" } with [ { "total": 8, "count": 2 } ]

@@ -4,6 +4,7 @@
     { "name": "entryId", "type": "string" },
     { "name": "amount", "type": ["null", { "type": "bytes", "logicalType": "decimal", "precision": 12, "scale": 2 }], "default": null },
     { "name": "reviewedAt", "type": ["null", { "type": "long", "logicalType": "timestamp-millis" }], "default": null },
-    { "name": "tags", "type": { "type": "map", "values": "string" }, "default": {} }
+    { "name": "tags", "type": { "type": "map", "values": "string" }, "default": {} },
+    { "name": "reviewer", "type": ["null", "com.acme.common.Reviewer"], "default": null }
   ]
 }

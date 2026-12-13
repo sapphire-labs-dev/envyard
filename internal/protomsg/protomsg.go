@@ -100,12 +100,8 @@ func Message(f protoreflect.FileDescriptor, name string) (protoreflect.MessageDe
 
 // Encode turns JSON (numbers as json.Number) into a message, after the indexes that say which one of its file it is.
 func Encode(md protoreflect.MessageDescriptor, v any) ([]byte, error) {
-	b, err := json.Marshal(v)
+	b, err := EncodeRaw(md, v)
 	if err != nil {
-		return nil, err
-	}
-	m := dynamicpb.NewMessage(md)
-	if err := protojson.Unmarshal(b, m); err != nil {
 		return nil, err
 	}
 	var path []int
@@ -115,7 +111,20 @@ func Encode(md protoreflect.MessageDescriptor, v any) ([]byte, error) {
 		}
 		path = append([]int{d.Index()}, path...)
 	}
-	return proto.MarshalOptions{Deterministic: true}.MarshalAppend(indexes(path), m)
+	return append(indexes(path), b...), nil
+}
+
+// EncodeRaw turns JSON (numbers as json.Number) into just a message.
+func EncodeRaw(md protoreflect.MessageDescriptor, v any) ([]byte, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	m := dynamicpb.NewMessage(md)
+	if err := protojson.Unmarshal(b, m); err != nil {
+		return nil, err
+	}
+	return proto.MarshalOptions{Deterministic: true}.Marshal(m)
 }
 
 // indexes is the position of a message: its length and the index at each level. The first message is just a 0.
@@ -165,6 +174,11 @@ func Decode(f protoreflect.FileDescriptor, data []byte) (any, error) {
 	if md == nil {
 		return nil, errors.New("invalid message indexes")
 	}
+	return DecodeRaw(md, data)
+}
+
+// DecodeRaw turns just a message into JSON (numbers as json.Number).
+func DecodeRaw(md protoreflect.MessageDescriptor, data []byte) (any, error) {
 	m := dynamicpb.NewMessage(md)
 	if err := proto.Unmarshal(data, m); err != nil {
 		return nil, err

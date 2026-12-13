@@ -30,12 +30,18 @@ const registryHeader = 5
 type codec interface {
 	decode(data []byte) (any, error)
 	encode(v any) ([]byte, error)
+	// raw messages are those of topics without a registry
+	decodeRaw(data []byte) (any, error)
+	encodeRaw(v any) ([]byte, error)
 }
 
 type avroCodec struct{ schema avro.Schema }
 
 func (c avroCodec) decode(data []byte) (any, error) { return avrojson.Decode(c.schema, data) }
 func (c avroCodec) encode(v any) ([]byte, error)    { return avrojson.Encode(c.schema, v) }
+
+func (c avroCodec) decodeRaw(data []byte) (any, error) { return c.decode(data) }
+func (c avroCodec) encodeRaw(v any) ([]byte, error)    { return c.encode(v) }
 
 // protoCodec reads any message of the file and writes one of them.
 type protoCodec struct {
@@ -46,11 +52,17 @@ type protoCodec struct {
 func (c protoCodec) decode(data []byte) (any, error) { return protomsg.Decode(c.file, data) }
 func (c protoCodec) encode(v any) ([]byte, error)    { return protomsg.Encode(c.message, v) }
 
+func (c protoCodec) decodeRaw(data []byte) (any, error) { return protomsg.DecodeRaw(c.message, data) }
+func (c protoCodec) encodeRaw(v any) ([]byte, error)    { return protomsg.EncodeRaw(c.message, v) }
+
 // jsonCodec is for JSON Schema: the messages are plain JSON.
 type jsonCodec struct{}
 
 func (jsonCodec) decode(data []byte) (any, error) { return jsonmatch.Decode(string(data)) }
 func (jsonCodec) encode(v any) ([]byte, error)    { return json.Marshal(v) }
+
+func (c jsonCodec) decodeRaw(data []byte) (any, error) { return c.decode(data) }
+func (c jsonCodec) encodeRaw(v any) ([]byte, error)    { return c.encode(v) }
 
 func newCodec(s Schema, refs []reference) (codec, error) {
 	switch s.Type {
@@ -83,6 +95,7 @@ type schemaCache struct {
 	mu         sync.Mutex
 	byID       map[uint32]codec
 	registered map[string]registered // by topic and schema
+	raw        map[string]codec      // by topic
 }
 
 type registered struct {
@@ -90,8 +103,20 @@ type registered struct {
 	codec codec
 }
 
-// decode returns the JSON of a message value. Values that do not come from a registry are returned as they are.
-func (a *Agent) decode(ctx context.Context, value []byte) (string, error) {
+// decode returns the JSON of a message value. Values that do not come from a registry are returned as they are,
+// except on raw topics.
+func (a *Agent) decode(ctx context.Context, topic string, value []byte) (string, error) {
+	a.schemas.mu.Lock()
+	raw := a.schemas.raw[topic]
+	a.schemas.mu.Unlock()
+	if raw != nil && value != nil { // nil: it deletes the key
+		v, err := raw.decodeRaw(value)
+		if err != nil {
+			return "", fmt.Errorf("it does not match the contract of the topic, which has no registry: %w", err)
+		}
+		b, err := json.Marshal(v)
+		return string(b), err
+	}
 	if len(value) < registryHeader || value[0] != 0 {
 		return string(value), nil
 	}
@@ -113,11 +138,18 @@ func (a *Agent) encode(ctx context.Context, topic string, schema *Schema, value 
 	if schema == nil {
 		return value, nil
 	}
-	id, c, err := a.register(ctx, topic, schema)
+	v, err := jsonmatch.Decode(string(value))
 	if err != nil {
 		return nil, err
 	}
-	v, err := jsonmatch.Decode(string(value))
+	if schema.Raw {
+		c, err := newCodec(*schema, schema.files())
+		if err != nil {
+			return nil, err
+		}
+		return c.encodeRaw(v)
+	}
+	id, c, err := a.register(ctx, topic, schema)
 	if err != nil {
 		return nil, err
 	}
@@ -130,22 +162,46 @@ func (a *Agent) encode(ctx context.Context, topic string, schema *Schema, value 
 
 // register adds a schema to the registry for the values of a topic, as the usual serializers do.
 func (a *Agent) register(ctx context.Context, topic string, schema *Schema) (uint32, codec, error) {
-	key := strings.Join([]string{topic, schema.Type, schema.Message, schema.Text}, "\n")
+	files, _ := json.Marshal(schema.Files)
+	key := strings.Join([]string{topic, schema.Type, schema.Message, schema.Text, string(files)}, "\n")
 	a.schemas.mu.Lock()
 	r, ok := a.schemas.registered[key]
 	a.schemas.mu.Unlock()
 	if ok {
 		return r.id, r.codec, nil
 	}
-	c, err := newCodec(*schema, nil)
+	c, err := newCodec(*schema, schema.files())
 	if err != nil {
 		return 0, nil, err
 	}
-	body, _ := json.Marshal(map[string]string{"schema": schema.Text, "schemaType": schema.Type})
+	// imports go first, with their path as the subject: that is what the usual serializers do
+	versions := map[string]int{}
+	post := func(path, text string, imports []string, out any) error {
+		req := registrySchema{Type: schema.Type, Schema: text}
+		for _, i := range imports {
+			req.References = append(req.References, registryReference{Name: i, Subject: i, Version: versions[i]})
+		}
+		body, _ := json.Marshal(req)
+		return a.registry(ctx, http.MethodPost, "/subjects/"+path, body, out)
+	}
+	for _, f := range schema.Files {
+		var res struct {
+			Version int `json:"version"`
+		}
+		subject := url.PathEscape(f.Name)
+		err := post(subject+"/versions", f.Text, f.Imports, &struct{}{})
+		if err == nil {
+			err = post(subject, f.Text, f.Imports, &res) // which version it is
+		}
+		if err != nil {
+			return 0, nil, fmt.Errorf("%s: %w", f.Name, err)
+		}
+		versions[f.Name] = res.Version
+	}
 	var res struct {
 		ID uint32 `json:"id"`
 	}
-	if err := a.registry(ctx, http.MethodPost, "/subjects/"+url.PathEscape(topic+"-value")+"/versions", body, &res); err != nil {
+	if err := post(url.PathEscape(topic+"-value")+"/versions", schema.Text, schema.Imports, &res); err != nil {
 		return 0, nil, err
 	}
 	a.schemas.mu.Lock()
@@ -155,6 +211,28 @@ func (a *Agent) register(ctx context.Context, topic string, schema *Schema) (uin
 	}
 	a.schemas.registered[key] = registered{res.ID, c}
 	return res.ID, c, nil
+}
+
+// handleRaw replaces the topics without a registry.
+func (a *Agent) handleRaw(w http.ResponseWriter, r *http.Request) {
+	var req RawRequest
+	if err := decode(r, &req); err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	raw := map[string]codec{}
+	for topic, s := range req.Topics {
+		c, err := newCodec(s, s.files())
+		if err != nil {
+			fail(w, http.StatusBadRequest, fmt.Errorf("messages of %s: %w", topic, err))
+			return
+		}
+		raw[topic] = c
+	}
+	a.schemas.mu.Lock()
+	a.schemas.raw = raw
+	a.schemas.mu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // handleSchema registers a schema before the services run.
@@ -188,17 +266,27 @@ func (a *Agent) handleSchema(w http.ResponseWriter, r *http.Request) {
 }
 
 type registrySchema struct {
-	Type       string `json:"schemaType"` // empty: AVRO
-	Schema     string `json:"schema"`
-	References []struct {
-		Name    string `json:"name"`
-		Subject string `json:"subject"`
-		Version int    `json:"version"`
-	} `json:"references"`
+	Type       string              `json:"schemaType,omitempty"` // empty: AVRO
+	Schema     string              `json:"schema"`
+	References []registryReference `json:"references,omitempty"`
+}
+
+type registryReference struct {
+	Name    string `json:"name"`
+	Subject string `json:"subject"`
+	Version int    `json:"version"`
 }
 
 // reference is a schema another one uses: by type name in Avro, by import path in Protobuf.
 type reference struct{ name, schema string }
+
+func (s Schema) files() []reference {
+	var out []reference
+	for _, f := range s.Files {
+		out = append(out, reference{f.Name, f.Text})
+	}
+	return out
+}
 
 func (a *Agent) codecByID(ctx context.Context, id uint32) (codec, error) {
 	a.schemas.mu.Lock()

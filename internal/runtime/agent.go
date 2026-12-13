@@ -27,8 +27,12 @@ type Agent struct {
 
 	S3 S3Config
 
+	Rabbit string // AMQP URL; empty when the flow has no RabbitMQ
+	SQS    string // URL of the proxy in front of SQS; empty without one
+
 	schemas schemaCache
 	objects s3State
+	rabbit  rabbitState
 
 	http    *http.Client // proxies' admin API
 	actions *http.Client // scenario actions: each one has its own timeout
@@ -62,6 +66,7 @@ func (a *Agent) Handler() http.Handler {
 	mux.HandleFunc("POST /kafka/mark", a.handleMark)
 	mux.HandleFunc("POST /kafka/topics", a.handleTopics)
 	mux.HandleFunc("POST /kafka/schema", a.handleSchema)
+	mux.HandleFunc("POST /kafka/raw", a.handleRaw)
 	mux.HandleFunc("POST /kafka/mocks", a.handleKafkaMocks)
 	mux.HandleFunc("POST /kafka/consumers", a.handleConsumers)
 	mux.HandleFunc("GET /kafka/messages", a.handleMessages)
@@ -73,7 +78,14 @@ func (a *Agent) Handler() http.Handler {
 	mux.HandleFunc("POST /s3/buckets", s3Call(a, time.Minute, a.createBuckets))
 	mux.HandleFunc("POST /s3/mark", s3Call(a, 15*time.Second, a.markBuckets))
 	mux.HandleFunc("POST /s3/put", s3Call(a, 15*time.Second, a.putObject))
+	mux.HandleFunc("POST /s3/file", a.handlePutFile)
 	mux.HandleFunc("POST /s3/objects", s3Call(a, 15*time.Second, a.changedObjects))
+	mux.HandleFunc("POST /rabbitmq/definitions", a.handleDefinitions)
+	mux.HandleFunc("POST /rabbitmq/consumers", a.handleRabbitConsumers)
+	mux.HandleFunc("POST /sqs/queues", a.handleQueues)
+	mux.HandleFunc("POST /brokers/{broker}/send", a.brokerCall(brokerSend))
+	mux.HandleFunc("POST /brokers/{broker}/mark", a.brokerCall(brokerMark))
+	mux.HandleFunc("GET /brokers/{broker}/messages", a.brokerCall(a.brokerMessages))
 	mux.HandleFunc("POST /reset", a.handleReset)
 	return mux
 }
@@ -251,7 +263,7 @@ func (a *Agent) handleMessages(w http.ResponseWriter, r *http.Request) {
 		fetches := cl.PollFetches(ctx)
 		fetches.EachRecord(func(rec *kgo.Record) {
 			if end, ok := remaining[rec.Partition]; ok && rec.Offset < end {
-				value, err := a.decode(ctx, rec.Value)
+				value, err := a.decode(ctx, rec.Topic, rec.Value)
 				problem := ""
 				if err != nil {
 					problem = err.Error()
@@ -270,15 +282,9 @@ func (a *Agent) handleMessages(w http.ResponseWriter, r *http.Request) {
 
 func (a *Agent) handleRecords(w http.ResponseWriter, r *http.Request) {
 	svc := r.URL.Query().Get("service")
-	resp, err := a.http.Get(fmt.Sprintf("http://%s:%d/records", svc, AdminPort))
+	recs, err := a.proxyRecords(r.Context(), svc)
 	if err != nil {
-		fail(w, http.StatusBadGateway, fmt.Errorf("proxy of %s: %w", svc, err))
-		return
-	}
-	defer resp.Body.Close()
-	var recs []Record
-	if err := json.NewDecoder(resp.Body).Decode(&recs); err != nil {
-		fail(w, http.StatusBadGateway, fmt.Errorf("proxy of %s: %w", svc, err))
+		fail(w, http.StatusBadGateway, err)
 		return
 	}
 	pods, err := a.pods(r.Context())
@@ -303,16 +309,36 @@ func (a *Agent) handleClear(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, svc := range req.Services {
-		hreq, _ := http.NewRequestWithContext(r.Context(), http.MethodDelete,
-			fmt.Sprintf("http://%s:%d/records", svc, AdminPort), nil)
-		resp, err := a.http.Do(hreq)
-		if err != nil {
-			fail(w, http.StatusBadGateway, fmt.Errorf("proxy of %s: %w", svc, err))
+		if err := a.clearProxy(r.Context(), svc); err != nil {
+			fail(w, http.StatusBadGateway, err)
 			return
 		}
-		resp.Body.Close()
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *Agent) proxyRecords(ctx context.Context, svc string) ([]Record, error) {
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://%s:%d/records", svc, AdminPort), nil)
+	resp, err := a.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("proxy of %s: %w", svc, err)
+	}
+	defer resp.Body.Close()
+	var recs []Record
+	if err := json.NewDecoder(resp.Body).Decode(&recs); err != nil {
+		return nil, fmt.Errorf("proxy of %s: %w", svc, err)
+	}
+	return recs, nil
+}
+
+func (a *Agent) clearProxy(ctx context.Context, svc string) error {
+	req, _ := http.NewRequestWithContext(ctx, http.MethodDelete, fmt.Sprintf("http://%s:%d/records", svc, AdminPort), nil)
+	resp, err := a.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("proxy of %s: %w", svc, err)
+	}
+	resp.Body.Close()
+	return nil
 }
 
 // pod is a pod of the flow that has an IP.

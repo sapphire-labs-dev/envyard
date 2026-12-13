@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/sapphire-labs-dev/envyard/internal/jsonmatch"
+	"github.com/sapphire-labs-dev/envyard/internal/model"
 )
 
 // Extension of scenario files.
@@ -29,18 +32,18 @@ type Kind int
 
 // Instruction kinds, with the syntax each one comes from.
 const (
-	HTTPRequest  Kind = iota // [caller] [HTTP] METHOD path inputs [target] with json
-	HTTPResponds             // [svc] [HTTP] responds status with json
-	KafkaInput               // [KAFKA_MESSAGE] inputs to (topic) with json
-	KafkaOutput              // [svc] [KAFKA_MESSAGE] outputs to (topic) with json
-	HTTPMock                 // Mock [svc] [HTTP] METHOD path responds status with json
-	SQLExec                  // [SQL] executes "statement" on [svc]
-	SQLQuery                 // [svc] [SQL] query "select" with [rows]
-	MongoExec                // [MONGO] executes {command} on [svc]
-	MongoQuery               // [svc] [MONGO] query (collection) {filter} with [documents]
-	S3Input                  // [S3] inputs to (bucket/key) with content
-	S3Output                 // [svc] [S3] outputs to (bucket/key) with content
-	KafkaMock                // Mock on (topic) with json outputs to (topic) with json
+	HTTPRequest   Kind = iota // [caller] [HTTP] METHOD path inputs [target] with json
+	HTTPResponds              // [svc] [HTTP] responds status with json
+	MessageInput              // [KAFKA_MESSAGE] inputs to (topic) with json; also [RABBITMQ] and [SQS]
+	MessageOutput             // [svc] [KAFKA_MESSAGE] outputs to (topic) with json; also [RABBITMQ] and [SQS]
+	HTTPMock                  // Mock [svc] [HTTP] METHOD path responds status with json
+	SQLExec                   // [SQL] executes "statement" on [svc]
+	SQLQuery                  // [svc] [SQL] query "select" with [rows]
+	MongoExec                 // [MONGO] executes {command} on [svc]
+	MongoQuery                // [svc] [MONGO] query (collection) {filter} with [documents]
+	S3Input                   // [S3] inputs to (bucket/key) with content
+	S3Output                  // [svc] [S3] outputs to (bucket/key) with content
+	KafkaMock                 // Mock on (topic) with json outputs to (topic) with json
 )
 
 // Headers may come before the json of every HTTP and Kafka instruction: headers {...} with {...}
@@ -60,11 +63,12 @@ type Step struct {
 	Text    string // the instruction as written (keyword included), for reports
 	Role    Role
 	Kind    Kind
-	Service string // HTTPRequest: caller (Then only); HTTPResponds/KafkaOutput: the service
+	Service string // HTTPRequest: caller (Then only); HTTPResponds/MessageOutput: the service
 	Target  string // HTTPRequest: receiver
 	Method  string
 	Path    string
-	Topic   string // KafkaMock: the topic it listens to
+	Broker  string // MessageInput and MessageOutput: model.Kafka, RabbitMQ or SQS
+	Topic   string // of a message: its address in the broker; KafkaMock: the topic it listens to
 	Status  int
 	SQL     string
 	// Collection and Document are for MongoDB. Document is the filter of a query or the command, as JSON text: the
@@ -73,6 +77,7 @@ type Step struct {
 	Document   string
 	Bucket     string // S3
 	Key        string // S3: in an output, * is any text
+	File       string // S3Input: the content, instead of Body
 	Negated    bool   // Then not ...
 	HasBody    bool
 	Body       any // decoded JSON (numbers as json.Number)
@@ -177,7 +182,9 @@ var (
 	mongoExecRe  = regexp.MustCompile(`(?s)^\[MONGO\]\s+executes\s+(\{.*\})\s+on\s+` + svc + `$`)
 	mongoQueryRe = regexp.MustCompile(`(?s)^` + svc + `\s+\[MONGO\]\s+query\s+\(([^)]+)\)(?:\s+(\{.*\}))?$`)
 	s3Re         = regexp.MustCompile(`(?s)^(?:` + svc + `\s+)?\[S3\]\s+(inputs|outputs)\s+to\s+\(\s*([^/()\s]+)/([^()]+)\)(?:\s+with\s+(.*))?$`)
-	kafkaRe      = regexp.MustCompile(`(?s)^(?:` + svc + `\s+)?\[KAFKA_MESSAGE\]\s+(inputs|outputs)\s+to\s+\(([^)]+)\)(?:\s+with\s+(.*))?$`)
+	fromRe       = regexp.MustCompile(`\s+from\s+"([^"\n]+)"$`)
+	kafkaRe      = regexp.MustCompile(`(?s)^(?:` + svc + `\s+)?\[(KAFKA_MESSAGE|RABBITMQ|SQS)\]\s+(inputs|outputs)\s+to\s+\(([^)]+)\)(?:\s+with\s+(.*))?$`)
+	brokers      = map[string]string{"KAFKA_MESSAGE": model.Kafka, "RABBITMQ": model.RabbitMQ, "SQS": model.SQS}
 	methods      = []string{"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
 )
 
@@ -200,11 +207,11 @@ const (
 )
 
 // Parse parses the content of a .flowyard file. It keeps going after errors to report as many as possible.
-func Parse(path, content string) (*File, []Diagnostic) {
-	f := &File{Path: path}
+func Parse(file, content string) (*File, []Diagnostic) {
+	f := &File{Path: file}
 	var diags []Diagnostic
 	errAt := func(line int, format string, a ...any) {
-		diags = append(diags, Diagnostic{File: path, Line: line, Msg: fmt.Sprintf(format, a...)})
+		diags = append(diags, Diagnostic{File: file, Line: line, Msg: fmt.Sprintf(format, a...)})
 	}
 
 	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
@@ -300,6 +307,9 @@ func Parse(path, content string) (*File, []Diagnostic) {
 		display := strings.TrimSpace(keyword + " " + instr)
 		parseAt := func(text string, role Role) (Step, string) {
 			st, err := parseInstruction(text, role, lineNo)
+			if st.File != "" {
+				st.File = filepath.Join(filepath.Dir(file), st.File)
+			}
 			st.Text = display
 			return st, err
 		}
@@ -351,7 +361,7 @@ func Parse(path, content string) (*File, []Diagnostic) {
 					continue
 				}
 				if negated {
-					if st.Kind != HTTPRequest && st.Kind != KafkaOutput && st.Kind != S3Output {
+					if st.Kind != HTTPRequest && st.Kind != MessageOutput && st.Kind != S3Output {
 						errAt(lineNo, "'Then not' works with HTTP calls, Kafka outputs and S3 outputs only")
 						continue
 					}
@@ -457,6 +467,9 @@ func parseInstruction(text string, role Role, line int) (Step, string) {
 	st := Step{Line: line, Role: role}
 	var body string
 
+	if m := fromRe.FindStringSubmatch(text); m != nil && strings.Contains(text, "[S3]") {
+		st.File, text = m[1], strings.TrimSuffix(text, m[0])
+	}
 	head, headers, with, errText := cutTail(text)
 	if errText != "" {
 		return st, errText
@@ -571,37 +584,48 @@ func parseInstruction(text string, role Role, line int) (Step, string) {
 			return st, fmt.Sprintf("an action is performed by Envyard; drop the service [%s]", st.Service)
 		case st.Kind == S3Output && st.Service == "":
 			return st, "an S3 output check needs the service: Then [svc] [S3] outputs to (bucket/key)"
-		case st.Kind == S3Input && strings.TrimSpace(body) == "":
-			return st, "writing an S3 object needs 'with' and its content: {...} or \"text\""
+		case st.Kind == S3Output && st.File != "":
+			return st, "'from' is for writing objects; a check compares the content with 'with'"
+		case st.File != "" && (path.IsAbs(filepath.ToSlash(st.File)) || filepath.IsAbs(st.File)):
+			return st, "the file of 'from' is relative to the folder of the .flowyard file"
+		case st.File != "" && strings.TrimSpace(body) != "":
+			return st, "an S3 object has one content: 'with' or 'from', not both"
+		case st.Kind == S3Input && st.File == "" && strings.TrimSpace(body) == "":
+			return st, "writing an S3 object needs its content: with {...}, with \"text\" or from \"file\""
 		case st.Kind == S3Input && strings.Contains(st.Key, "*"):
 			return st, "the key of an object to write cannot have *"
 		}
 	case kafkaRe.MatchString(text):
 		m := kafkaRe.FindStringSubmatch(text)
-		st.Service, st.Topic, body = m[1], strings.TrimSpace(m[3]), m[4]
-		if m[2] == "inputs" {
-			st.Kind = KafkaInput
+		st.Service, st.Broker, st.Topic, body = m[1], brokers[m[2]], strings.TrimSpace(m[4]), m[5]
+		tag := "[" + m[2] + "]"
+		if m[3] == "inputs" {
+			st.Kind = MessageInput
 			if role == Expectation {
-				return st, "a Then Kafka check uses 'outputs': Then [svc] [KAFKA_MESSAGE] outputs to (topic) with {...}"
+				return st, "a Then message check uses 'outputs': Then [svc] " + tag + " outputs to (" + st.Topic + ") with {...}"
 			}
 			if st.Service != "" {
 				return st, fmt.Sprintf("an action is performed by Envyard; drop the publisher [%s]", st.Service)
 			}
 		} else {
-			st.Kind = KafkaOutput
+			st.Kind = MessageOutput
 			if role == Action {
-				return st, "'outputs' is a check: use it with Then (to publish, use [KAFKA_MESSAGE] inputs to (topic))"
+				return st, "'outputs' is a check: use it with Then (to publish, use " + tag + " inputs to (" + st.Topic + "))"
 			}
 			if st.Service == "" {
-				return st, "a Kafka output check needs the publisher: Then [svc] [KAFKA_MESSAGE] outputs to (topic)"
+				return st, "a message check needs the publisher: Then [svc] " + tag + " outputs to (" + st.Topic + ")"
 			}
 		}
-		if st.Kind == KafkaInput && strings.TrimSpace(body) == "" {
-			return st, "publishing a Kafka message needs 'with {...}'"
+		if st.Kind == MessageInput && strings.TrimSpace(body) == "" {
+			return st, "publishing a message needs 'with {...}'"
+		}
+		if strings.Contains(st.Topic, "*") && (st.Kind == MessageInput || st.Broker != model.RabbitMQ) {
+			return st, "only a [RABBITMQ] check can have * in its name"
 		}
 	default:
 		return st, "cannot understand instruction: " + short(text) +
 			" (expected [HTTP] ... inputs [svc], [svc] [HTTP] responds NNN, [KAFKA_MESSAGE] inputs|outputs to (topic), " +
+			"[RABBITMQ] inputs|outputs to (exchange/routing.key) or (queue), [SQS] inputs|outputs to (queue), " +
 			"Mock [svc] [HTTP] ... responds NNN, Mock on (topic) ... outputs to (topic), [SQL] executes \"...\" on [svc], [svc] [SQL] query \"...\", " +
 			"[MONGO] executes {...} on [svc], [svc] [MONGO] query (collection) {...}, " +
 			"[S3] inputs to (bucket/key) or [svc] [S3] outputs to (bucket/key))"
@@ -854,7 +878,7 @@ func (f *File) Participants() []string {
 			if !st.Negated { // "not called" is observed through the proxy, even in front of a mock
 				add(st.Target)
 			}
-		case HTTPResponds, KafkaOutput, SQLExec, SQLQuery, MongoExec, MongoQuery, S3Output:
+		case HTTPResponds, MessageOutput, SQLExec, SQLQuery, MongoExec, MongoQuery, S3Output:
 			add(st.Service) // a database only exists for real services
 		}
 	}
@@ -875,8 +899,8 @@ func (f *File) Participants() []string {
 	return out
 }
 
-// Topics are the Kafka topics the file publishes to, checks or mocks.
-func (f *File) Topics() []string {
+// Topics are the topics, queues or exchanges of a broker that the file publishes to, checks or mocks.
+func (f *File) Topics(broker string) []string {
 	var out []string
 	add := func(t string) {
 		if !slices.Contains(out, t) {
@@ -885,11 +909,15 @@ func (f *File) Topics() []string {
 	}
 	visit := func(st Step) {
 		switch st.Kind {
-		case KafkaInput, KafkaOutput:
-			add(st.Topic)
+		case MessageInput, MessageOutput:
+			if st.Broker == broker {
+				add(st.Topic)
+			}
 		case KafkaMock:
-			add(st.Topic)
-			add(st.Reply.Topic)
+			if broker == model.Kafka {
+				add(st.Topic)
+				add(st.Reply.Topic)
+			}
 		}
 	}
 	for _, st := range append(append([]Step{}, f.BeforeFlow...), f.BeforeScenario...) {

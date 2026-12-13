@@ -9,7 +9,7 @@ Scenario: the auditor acknowledges what the ledger records
   }
   Then [ledger] [KAFKA_MESSAGE] outputs to (entry-recorded) with { "entryId": "$entry", "paymentId": "pay-1" }
   Then [auditor] [KAFKA_MESSAGE] outputs to (entry-acknowledged) with {
-    "entryId": "$entry", "amount": 39.80, "tags": { "kind": "CREDIT" }
+    "entryId": "$entry", "amount": 39.80, "tags": { "kind": "CREDIT" }, "reviewer": { "name": "auditor", "kind": "SYSTEM" }
   }
   Then [ledger] [SQL] query "SELECT payment_id, acknowledged FROM entries" with [ { "payment_id": "pay-1", "acknowledged": 1 } ]
 

@@ -133,6 +133,19 @@ func (a *Agent) handleReset(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
+	// first the messages that wait: nobody should write to a database that was just emptied
+	if len(req.RabbitMQ) > 0 {
+		if err := a.rabbitPurge(req.RabbitMQ); err != nil {
+			fail(w, http.StatusBadGateway, fmt.Errorf("reset rabbitmq: %w", err))
+			return
+		}
+	}
+	if req.SQS {
+		if err := a.sqsPurge(ctx); err != nil {
+			fail(w, http.StatusBadGateway, fmt.Errorf("reset sqs: %w", err))
+			return
+		}
+	}
 	for _, u := range req.Databases {
 		name, empty := "postgres", truncateAll
 		switch {

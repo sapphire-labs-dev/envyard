@@ -1,9 +1,13 @@
 package contract
 
 import (
+	"bytes"
 	"fmt"
-	"os"
+	"strings"
 
+	"github.com/bufbuild/protocompile/ast"
+	"github.com/bufbuild/protocompile/parser"
+	"github.com/bufbuild/protocompile/reporter"
 	"github.com/getkin/kin-openapi/openapi3"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
@@ -12,20 +16,78 @@ import (
 
 // LoadProto loads a message of a .proto file (the first one if the name is empty) as a schema for Validate, in the
 // JSON of package protomsg. No field is required: that is how Protobuf works.
-func LoadProto(path, message string) (*openapi3.Schema, error) {
-	data, err := os.ReadFile(path)
+func LoadProto(src Source, message string) (*openapi3.Schema, error) {
+	files, err := ProtoFiles(src)
 	if err != nil {
 		return nil, err
 	}
-	f, err := protomsg.Parse(string(data), nil)
-	if err != nil {
-		return nil, fmt.Errorf("cannot parse Protobuf %s (it may only import google/protobuf/*): %v", path, err)
+	last := len(files) - 1
+	imports := map[string]string{}
+	for _, f := range files[:last] {
+		imports[f.Name] = f.Text
 	}
-	md, err := protomsg.Message(f, message)
+	var md protoreflect.MessageDescriptor
+	f, err := protomsg.Parse(files[last].Text, imports)
+	if err == nil {
+		md, err = protomsg.Message(f, message)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("Protobuf %s: %v", path, err)
+		return nil, fmt.Errorf("Protobuf %s of [%s]: %v", src, src.svc.Name, err)
 	}
 	return fromProto(md, map[protoreflect.FullName]*openapi3.Schema{}), nil
+}
+
+// ProtoFile is a .proto file and the names of those it imports, without google/protobuf/*: everybody has them.
+type ProtoFile struct {
+	Name    string // as others import it
+	Text    string
+	Imports []string
+}
+
+// ProtoFiles returns a .proto file, the last one, and everything it imports, each after its own imports.
+func ProtoFiles(src Source) ([]ProtoFile, error) {
+	return load(src, "Protobuf", func(r *reader) ([]ProtoFile, error) {
+		var out []ProtoFile
+		state := map[string]bool{} // false: its imports are being read
+		var add func(name string, text []byte) error
+		add = func(name string, text []byte) error {
+			node, err := parser.Parse(name, bytes.NewReader(text), reporter.NewHandler(nil))
+			if err != nil {
+				return err
+			}
+			f := ProtoFile{Name: name, Text: string(text)}
+			for _, d := range node.Decls {
+				imp, ok := d.(*ast.ImportNode)
+				if !ok || strings.HasPrefix(imp.Name.AsString(), "google/protobuf/") {
+					continue
+				}
+				dep := imp.Name.AsString()
+				f.Imports = append(f.Imports, dep)
+				if done, seen := state[dep]; seen {
+					if !done {
+						return fmt.Errorf("%s and %s import each other", name, dep)
+					}
+					continue
+				}
+				state[dep] = false
+				b, err := r.proto(dep)
+				if err == nil {
+					err = add(dep, b)
+				}
+				if err != nil {
+					return err
+				}
+				state[dep] = true
+			}
+			out = append(out, f)
+			return nil
+		}
+		b, err := r.main()
+		if err == nil {
+			err = add(r.name, b)
+		}
+		return out, err
+	})
 }
 
 // fromProto converts a message; named has those seen so far, which may be recursive.

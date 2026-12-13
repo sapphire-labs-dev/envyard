@@ -1,0 +1,13 @@
+{
+  "exchanges": [
+    { "name": "orders", "vhost": "/", "type": "topic", "durable": true, "auto_delete": false, "internal": false, "arguments": {} }
+  ],
+  "queues": [
+    { "name": "shipping-orders", "vhost": "/", "durable": true, "auto_delete": false,
+      "arguments": { "x-dead-letter-exchange": "", "x-dead-letter-routing-key": "shipping-orders-dead" } },
+    { "name": "shipping-orders-dead", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {} }
+  ],
+  "bindings": [
+    { "source": "orders", "vhost": "/", "destination": "shipping-orders", "destination_type": "queue", "routing_key": "order.*", "arguments": {} }
+  ]
+}

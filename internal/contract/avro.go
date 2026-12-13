@@ -1,8 +1,9 @@
 package contract
 
 import (
-	"fmt"
-	"os"
+	"encoding/json"
+	"slices"
+	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/hamba/avro/v2"
@@ -12,16 +13,152 @@ import (
 
 // LoadAvro loads an .avsc file as a schema for Validate, in the JSON of package avrojson. Fields with a default
 // are optional.
-func LoadAvro(path string) (*openapi3.Schema, error) {
-	data, err := os.ReadFile(path)
+func LoadAvro(src Source) (*openapi3.Schema, error) {
+	return load(src, "Avro", func(r *reader) (*openapi3.Schema, error) {
+		text, err := avroText(r)
+		if err != nil {
+			return nil, err
+		}
+		s, err := avrojson.Parse(text)
+		if err != nil {
+			return nil, err
+		}
+		return fromAvro(s, map[string]*openapi3.Schema{}), nil
+	})
+}
+
+// AvroText is an Avro schema with the types it uses from other files inside, which is also what the serializers of
+// the services send to a Schema Registry.
+func AvroText(src Source) (string, error) { return load(src, "Avro schema", avroText) }
+
+func avroText(r *reader) (string, error) {
+	data, err := r.main()
 	if err != nil {
-		return nil, err
+		return "", err
 	}
-	s, err := avrojson.Parse(string(data))
+	v, err := decodeJSON(data)
 	if err != nil {
-		return nil, fmt.Errorf("cannot parse Avro %s: %v", path, err)
+		return "", err
 	}
-	return fromAvro(s, map[string]*openapi3.Schema{}), nil
+	in := avroInliner{r: r, known: map[string]bool{}}
+	in.define(v, "")
+	out, err := in.inline(v, "")
+	if err != nil {
+		return "", err
+	}
+	if len(r.files) == 1 {
+		return string(data), nil
+	}
+	var b strings.Builder
+	e := json.NewEncoder(&b)
+	e.SetEscapeHTML(false)
+	err = e.Encode(out)
+	return strings.TrimSpace(b.String()), err
+}
+
+// avroInliner puts the definition of a type where it is first used. Avro has no imports: a schema just uses names.
+type avroInliner struct {
+	r     *reader
+	known map[string]bool // types defined so far, by full name
+}
+
+var avroPrimitives = []string{"null", "boolean", "int", "long", "float", "double", "bytes", "string"}
+
+func avroName(name, space string) string {
+	if space == "" || strings.Contains(name, ".") {
+		return name
+	}
+	return space + "." + name
+}
+
+// spaceOf returns the full name of a definition and the namespace inside it.
+func spaceOf(def map[string]any, space string) (full, inner string) {
+	if s, ok := def["namespace"].(string); ok {
+		space = s
+	}
+	name, _ := def["name"].(string)
+	full = avroName(name, space)
+	if i := strings.LastIndex(full, "."); i >= 0 {
+		return full, full[:i]
+	}
+	return full, ""
+}
+
+func isDefinition(m map[string]any) bool {
+	t, _ := m["type"].(string)
+	return slices.Contains([]string{"record", "error", "enum", "fixed"}, t)
+}
+
+// define finds the types that a schema defines, anywhere in it.
+func (in *avroInliner) define(v any, space string) {
+	switch t := v.(type) {
+	case []any:
+		for _, x := range t {
+			in.define(x, space)
+		}
+	case map[string]any:
+		if isDefinition(t) {
+			var full string
+			full, space = spaceOf(t, space)
+			in.known[full] = true
+		}
+		for _, k := range []string{"type", "items", "values"} {
+			in.define(t[k], space)
+		}
+		if fields, ok := t["fields"].([]any); ok {
+			in.define(fields, space)
+		}
+	}
+}
+
+func (in *avroInliner) inline(v any, space string) (any, error) {
+	switch t := v.(type) {
+	case string:
+		full := avroName(t, space)
+		if slices.Contains(avroPrimitives, t) || in.known[full] {
+			return t, nil
+		}
+		def, err := in.r.avro(full)
+		if err != nil {
+			return nil, err
+		}
+		in.define(def, "")
+		def["name"] = full // its namespace is not the one around it
+		delete(def, "namespace")
+		return in.inline(def, "")
+	case []any:
+		for i, x := range t {
+			var err error
+			if t[i], err = in.inline(x, space); err != nil {
+				return nil, err
+			}
+		}
+	case map[string]any:
+		keys := []string{"type", "items", "values"}
+		if isDefinition(t) {
+			_, space = spaceOf(t, space)
+			keys = nil
+			fields, _ := t["fields"].([]any)
+			for _, f := range fields {
+				if m, ok := f.(map[string]any); ok {
+					var err error
+					if m["type"], err = in.inline(m["type"], space); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+		for _, k := range keys {
+			if t[k] == nil || k == "type" && (t[k] == "array" || t[k] == "map") {
+				continue
+			}
+			var err error
+			if t[k], err = in.inline(t[k], space); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return v, nil
 }
 
 func typed(types ...string) *openapi3.Schema {

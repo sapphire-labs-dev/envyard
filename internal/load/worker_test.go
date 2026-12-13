@@ -1,6 +1,7 @@
 package load_test
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -34,7 +35,7 @@ func TestWorkerHasNoPort(t *testing.T) {
 	got := strings.Join(load.Validate(lw).Errors, "\n")
 	for _, want := range []string{"stock: a worker has no HTTP port", "orders-api: requires.services.billing: it is a worker",
 		"stock: consumes[order-result].partitions is 2, but orders-api says 3",
-		"stock: consumes: 'topic' is required", "billing: consumes needs kafka"} {
+		"stock: consumes: one of topic, rabbitmq and sqs is required", "billing: consumes[stock-reserved] needs kafka"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in:\n%s", want, got)
 		}
@@ -58,5 +59,33 @@ func TestAvroAndDatabases(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %q in:\n%s", want, got)
 		}
+	}
+}
+
+func TestQueuesAreChecked(t *testing.T) {
+	lw := &model.LoadedWorkspace{Workspace: &model.Workspace{}, Services: map[string]*model.LoadedService{}}
+	lw.Workspace.ApplyDefaults()
+	m := &model.Service{Name: "a", Worker: true, Image: &model.Image{Repository: "r/a"}}
+	m.ApplyDefaults()
+	m.Provides.Events = []model.Event{{RabbitMQ: "ex/key", AsyncAPI: "none.yaml"}, {SQS: "q", Topic: "t"}, {SQS: "a b"}, {SQS: "q2", Avro: "x.avsc"},
+		{RabbitMQ: "x/y", Channel: "c"}, {}}
+	m.Consumes = []model.Consumption{{RabbitMQ: "q"}, {SQS: "q"}, {RabbitMQ: "q.*"}, {SQS: "q", Partitions: 2}, {SQS: "q3", From: "ex/key"}, {RabbitMQ: "q4", From: "ex"}}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "defs.json"), []byte(`{"queues": [{"name": "q", "vhost": "shop"}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m.Requires.Infra = map[string]model.InfraRequirement{"rabbitmq": {Definitions: "defs.json"}, "kafka": {Definitions: "defs.json"}}
+	lw.Services["a"] = &model.LoadedService{Name: "a", Dir: dir, Manifest: m}
+	got := strings.Join(load.Validate(lw).Errors, "\n")
+	for _, want := range []string{"provides.events[ex/key].asyncapi file not found", "provides.events[q]: only one of topic, rabbitmq and sqs",
+		"invalid SQS queue name 'a b'", "provides.events[q2]: avro and proto are only for Kafka", "provides.events[x/y].channel is only for asyncapi",
+		"provides.events: one of topic, rabbitmq and sqs is required", "consumes[q] needs sqs in requires.infra", "consumes[q.*]: it is the name of a queue",
+		"consumes[q]: listed twice", "consumes[q3].from is only for RabbitMQ", "consumes[q4].from must be an exchange", "virtual host 'shop'", "definitions are only for rabbitmq"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "consumes[q] needs rabbitmq") {
+		t.Error(got)
 	}
 }

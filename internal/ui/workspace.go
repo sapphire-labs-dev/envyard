@@ -3,6 +3,7 @@ package ui
 import (
 	"cmp"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/sapphire-labs-dev/envyard/internal/flowyard"
@@ -26,19 +27,31 @@ type workspaceView struct {
 }
 
 type serviceView struct {
-	Name      string   `json:"name"`
-	Source    string   `json:"source"`
-	Git       bool     `json:"git"`
-	Image     string   `json:"image"`
-	Build     string   `json:"build"`
-	Tag       string   `json:"tag"`  // of the published image
-	Port      int      `json:"port"` // 0: a worker
-	OpenAPI   string   `json:"openapi"`
-	Publishes []string `json:"publishes"`
-	Consumes  []string `json:"consumes"`
-	Calls     []string `json:"calls"`
-	Infra     []string `json:"infra"`
-	Mockable  bool     `json:"mockable"`
+	Name      string         `json:"name"`
+	Source    string         `json:"source"`
+	Git       bool           `json:"git"`
+	Image     string         `json:"image"`
+	Build     string         `json:"build"`
+	Tag       string         `json:"tag"`  // of the published image
+	Port      int            `json:"port"` // 0: a worker
+	OpenAPI   string         `json:"openapi"`
+	Publishes []addressView  `json:"publishes"`
+	Consumes  []consumedView `json:"consumes"`
+	Calls     []string       `json:"calls"`
+	Infra     []string       `json:"infra"`
+	Mockable  bool           `json:"mockable"`
+}
+
+// addressView is a topic, queue or exchange and the broker that has it.
+type addressView struct {
+	Broker string `json:"broker"`
+	Name   string `json:"name"`
+}
+
+// consumedView is what a service reads and, for a RabbitMQ queue, the exchanges that send messages to it.
+type consumedView struct {
+	addressView
+	Feeds []addressView `json:"feeds"`
 }
 
 type flowView struct {
@@ -76,7 +89,7 @@ type diagView struct {
 
 // loadAll loads the workspace and its .flowyard files. Validation problems are returned in the view (the
 // map is still useful with a broken scenario); only an unreadable workspace is an error.
-func (s *Server) loadAll(opt load.Options) (*model.LoadedWorkspace, *flowyard.Catalog, *workspaceView, error) {
+func (s *Server) loadAll(opt load.Options, flows ...string) (*model.LoadedWorkspace, *flowyard.Catalog, *workspaceView, error) {
 	lw, err := load.WorkspaceWith(s.cfg.WorkspaceFile, opt)
 	if err != nil {
 		return nil, nil, nil, err
@@ -86,8 +99,9 @@ func (s *Server) loadAll(opt load.Options) (*model.LoadedWorkspace, *flowyard.Ca
 		ImageTag: lw.Workspace.Defaults.ImageTag}
 	r := load.Validate(lw)
 	v.Warnings, v.Errors = nonNil(r.Warnings), nonNil(r.Errors)
+	routes := routesOf(lw)
 	for _, name := range lw.Names() {
-		v.Services = append(v.Services, viewOfService(lw, lw.Services[name]))
+		v.Services = append(v.Services, viewOfService(lw, routes, lw.Services[name]))
 	}
 	if !r.OK() {
 		return lw, nil, v, nil
@@ -99,7 +113,7 @@ func (s *Server) loadAll(opt load.Options) (*model.LoadedWorkspace, *flowyard.Ca
 		}
 		return p
 	}
-	cat, err := flowyard.Load(lw, []string{root}, func(p string) string { return p })
+	cat, err := flowyard.Load(lw, []string{root}, func(p string) string { return p }, flows...)
 	if err != nil {
 		return lw, nil, v, err
 	}
@@ -108,7 +122,7 @@ func (s *Server) loadAll(opt load.Options) (*model.LoadedWorkspace, *flowyard.Ca
 	}
 	for _, name := range cat.Names() {
 		fl := cat.Flows[name]
-		fv := flowView{Name: name, Participants: nonNil(fl.Participants()), Topics: nonNil(fl.Topics()),
+		fv := flowView{Name: name, Participants: nonNil(fl.Participants()), Topics: nonNil(slices.Concat(fl.Topics(model.Kafka), fl.Topics(model.RabbitMQ), fl.Topics(model.SQS))),
 			Entrypoint: fl.Entrypoint(), Errors: len(cat.Errors(name))}
 		for _, f := range fl.Files {
 			fv.Files = append(fv.Files, viewOfFile(f, relTo(f.Path)))
@@ -118,10 +132,10 @@ func (s *Server) loadAll(opt load.Options) (*model.LoadedWorkspace, *flowyard.Ca
 	return lw, cat, v, nil
 }
 
-func viewOfService(lw *model.LoadedWorkspace, s *model.LoadedService) serviceView {
+func viewOfService(lw *model.LoadedWorkspace, r *routes, s *model.LoadedService) serviceView {
 	m := s.Manifest
 	v := serviceView{Name: s.Name, Source: s.Source, Git: !s.FromPath && strings.HasPrefix(s.Source, "git "),
-		Port: m.Port, OpenAPI: m.OpenAPIPath(), Mockable: m.Mockable(), Publishes: []string{}, Consumes: []string{},
+		Port: m.Port, OpenAPI: m.OpenAPIPath(), Mockable: m.Mockable(), Publishes: []addressView{}, Consumes: []consumedView{},
 		Calls: model.SortedKeys(m.Requires.Services), Infra: model.SortedKeys(m.Requires.Infra)}
 	if m.Image != nil {
 		v.Image = m.Image.Repository
@@ -131,10 +145,10 @@ func viewOfService(lw *model.LoadedWorkspace, s *model.LoadedService) serviceVie
 		}
 	}
 	for _, e := range m.Provides.Events {
-		v.Publishes = append(v.Publishes, e.Topic)
+		v.Publishes = append(v.Publishes, addressView(e.Address()))
 	}
 	for _, c := range m.Consumes {
-		v.Consumes = append(v.Consumes, c.Topic)
+		v.Consumes = append(v.Consumes, consumedView{addressView(c.Address()), r.feeds(c)})
 	}
 	return v
 }

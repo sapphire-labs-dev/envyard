@@ -1,0 +1,15 @@
+# orders -> RabbitMQ -> shipping -> SQS -> printer. Envyard sees the messages without taking them from the queues.
+@flow('shipping')
+@reset
+
+Scenario: an order becomes printed labels
+  When [HTTP] POST /orders inputs [orders] with { "orderId": "o-1", "items": 5 }
+  Then [orders] [HTTP] responds 202
+  Then [orders] [RABBITMQ] outputs to (orders/order.created) headers { "correlation-id": "$trace" } with { "orderId": "o-1", "items": 5 }
+  Then [shipping] [SQS] outputs to (labels) headers { "correlationId": "$trace" } with { "orderId": "o-1", "parcels": 2 }
+  Then [printer] [SQS] outputs to (labels-printed.fifo) headers { "MessageGroupId": "o-1" } with { "orderId": "o-1", "printed": 2 }
+
+Scenario: an order without items is not shipped
+  When [HTTP] POST /orders inputs [orders] with { "orderId": "o-2", "items": 0 }
+  Then [orders] [RABBITMQ] outputs to (orders/*) with { "orderId": "o-2" }
+  Then not [shipping] [SQS] outputs to (labels)

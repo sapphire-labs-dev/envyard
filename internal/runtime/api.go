@@ -76,6 +76,18 @@ type Schema struct {
 	Type    string `json:"type"`
 	Text    string `json:"text"`
 	Message string `json:"message,omitempty"` // Protobuf: which message of the file; default: the first one
+	// Files are those that Text imports (Protobuf), each after its own imports, and Imports the names it uses.
+	Files   []SchemaFile `json:"files,omitempty"`
+	Imports []string     `json:"imports,omitempty"`
+	// Raw messages have no registry header: they are only the encoded value.
+	Raw bool `json:"raw,omitempty"`
+}
+
+// SchemaFile is a schema that others import by its name.
+type SchemaFile struct {
+	Name    string   `json:"name"`
+	Text    string   `json:"text"`
+	Imports []string `json:"imports,omitempty"`
 }
 
 // ProduceAction publishes a message.
@@ -116,6 +128,11 @@ type SchemaRequest struct {
 	Schema Schema `json:"schema"`
 }
 
+// RawRequest replaces the topics whose messages have no registry header, with their schemas.
+type RawRequest struct {
+	Topics map[string]Schema `json:"topics"`
+}
+
 // TopicsRequest creates topics (topic -> partitions). Existing ones get the partitions they lack.
 type TopicsRequest struct {
 	Topics map[string]int `json:"topics"`
@@ -126,7 +143,12 @@ type TopicsResult struct {
 	Warnings []string `json:"warnings,omitempty"`
 }
 
-// Consumer is a topic a service reads.
+// QueuesRequest creates SQS queues.
+type QueuesRequest struct {
+	Queues []string `json:"queues"`
+}
+
+// Consumer is a topic or a RabbitMQ queue a service reads.
 type Consumer struct {
 	Service string `json:"service"`
 	Topic   string `json:"topic"`
@@ -142,9 +164,9 @@ type ConsumersResult struct {
 	Pending []string `json:"pending,omitempty"`
 }
 
-// Message is a Kafka record read by the agent.
+// Message is one that the agent saw: a Kafka record, or what was published to RabbitMQ or SQS.
 type Message struct {
-	Topic     string            `json:"topic"`
+	Topic     string            `json:"topic"` // or the queue, or "exchange/routing key"
 	Partition int32             `json:"partition"`
 	Offset    int64             `json:"offset"`
 	Key       string            `json:"key,omitempty"`
@@ -152,7 +174,10 @@ type Message struct {
 	Error     string            `json:"error,omitempty"`   // why Value could not be read
 	Headers   map[string]string `json:"headers,omitempty"` // see headerText
 	Mocked    bool              `json:"mocked,omitempty"`  // published by a Mock line
+	From      string            `json:"from,omitempty"`    // the service that published it; Kafka does not tell
 	Time      time.Time         `json:"time"`
+
+	fromIP string
 }
 
 // ClearRequest empties the recordings of some services' proxies.
@@ -247,4 +272,6 @@ type ResetRequest struct {
 	S3        bool     `json:"s3,omitempty"`        // delete every object
 	Redis     string   `json:"redis,omitempty"`     // host:port: FLUSHALL
 	Kafka     bool     `json:"kafka"`               // wait until every consumer group has no lag
+	RabbitMQ  []string `json:"rabbitmq,omitempty"`  // queues to purge
+	SQS       bool     `json:"sqs,omitempty"`       // purge every queue
 }

@@ -75,6 +75,8 @@ var all = map[string]Capability{
 	"mysql":    mysql{},
 	"mongodb":  mongodb{},
 	"kafka":    kafka{},
+	"rabbitmq": rabbitmq{},
+	"sqs":      sqs{},
 	"redis":    redis{},
 	"s3":       s3{},
 }

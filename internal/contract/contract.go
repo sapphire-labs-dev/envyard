@@ -2,51 +2,56 @@
 package contract
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"os"
+	"net/url"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"gopkg.in/yaml.v3"
 )
 
-var (
-	cacheMu sync.Mutex
-	openAPI = map[string]*openapi3.T{}
-	async   = map[string]*AsyncAPI{}
-)
-
-// LoadOpenAPI loads (and caches) an OpenAPI 3 document with its local $refs resolved.
-func LoadOpenAPI(path string) (*openapi3.T, error) {
-	cacheMu.Lock()
-	defer cacheMu.Unlock()
-	key := cacheKey(path)
-	if doc, ok := openAPI[key]; ok {
-		return doc, nil
-	}
-	loader := openapi3.NewLoader()
-	// the default reader caches every file for the whole process, so a git checkout of another ref
-	// at the same path would keep returning the old contract; our cache is keyed by file version
-	loader.ReadFromURIFunc = openapi3.ReadFromURIPerLoader
-	doc, err := loader.LoadFromFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("cannot load OpenAPI %s: %v", path, err)
-	}
-	openAPI[key] = doc
-	return doc, nil
+// LoadOpenAPI loads (and caches) an OpenAPI 3 document with its $refs resolved, also those to other files.
+func LoadOpenAPI(src Source) (*openapi3.T, error) {
+	return load(src, "OpenAPI", openAPI)
 }
 
-// cacheKey identifies a version of a file: a git checkout replaces contracts at the same path.
-func cacheKey(path string) string {
-	st, err := os.Stat(path)
+func openAPI(r *reader) (*openapi3.T, error) {
+	data, err := r.main()
 	if err != nil {
-		return path
+		return nil, err
 	}
-	return fmt.Sprintf("%s|%d|%d", path, st.ModTime().UnixNano(), st.Size())
+	loader := openapi3.NewLoader()
+	loader.IsExternalRefsAllowed = true
+	loader.ReadFromURIFunc = func(_ *openapi3.Loader, u *url.URL) ([]byte, error) {
+		if u.Scheme != "" || u.Host != "" {
+			return nil, fmt.Errorf("$ref to %s: only files are supported", u)
+		}
+		return r.relative(strings.TrimPrefix(u.Path, "/"))
+	}
+	return loader.LoadFromDataWithPath(data, &url.URL{Path: "/" + r.name})
+}
+
+// OpenAPIText is an OpenAPI document in a single file, whatever it refers to.
+func OpenAPIText(src Source) (string, error) {
+	return load(src, "OpenAPI text of", func(r *reader) (string, error) {
+		doc, err := openAPI(r) // not the cached one: it changes below
+		if err != nil {
+			return "", err
+		}
+		if len(r.files) == 1 {
+			b, err := (&reader{Source: src}).main()
+			return string(b), err
+		}
+		doc.InternalizeRefs(context.Background(), nil)
+		b, err := doc.MarshalJSON()
+		return string(b), err
+	})
 }
 
 // Operation is an OpenAPI operation matched by method + concrete path.
@@ -170,29 +175,20 @@ func (a *AsyncAPI) Topics() []string {
 	return out
 }
 
-// LoadAsyncAPI loads an AsyncAPI 2.x or 3.x document (local $refs only).
-func LoadAsyncAPI(path string) (*AsyncAPI, error) {
-	cacheMu.Lock()
-	defer cacheMu.Unlock()
-	key := cacheKey(path)
-	if a, ok := async[key]; ok {
-		return a, nil
-	}
-	data, err := os.ReadFile(path)
+// LoadAsyncAPI loads an AsyncAPI 2.x or 3.x document with its $refs resolved, also those to other files.
+func LoadAsyncAPI(src Source) (*AsyncAPI, error) {
+	return load(src, "AsyncAPI", asyncAPI)
+}
+
+func asyncAPI(r *reader) (*AsyncAPI, error) {
+	refs := &refResolver{r: r, docs: map[string]map[string]any{}}
+	root, err := refs.doc(r.name)
 	if err != nil {
 		return nil, err
 	}
-	var raw any
-	if err := yaml.Unmarshal(data, &raw); err != nil {
-		return nil, fmt.Errorf("cannot parse AsyncAPI %s: %v", path, err)
-	}
-	root, ok := normalize(raw).(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf("AsyncAPI %s: not a document", path)
-	}
-	resolved, err := inlineRefs(root, root, 0)
+	resolved, err := refs.inline(root, r.name, 0)
 	if err != nil {
-		return nil, fmt.Errorf("AsyncAPI %s: %v", path, err)
+		return nil, err
 	}
 	doc := resolved.(map[string]any)
 	version := fmt.Sprint(doc["asyncapi"])
@@ -246,9 +242,8 @@ func LoadAsyncAPI(path string) (*AsyncAPI, error) {
 			}
 		}
 	default:
-		return nil, fmt.Errorf("AsyncAPI %s: unsupported version '%s' (2.x or 3.x)", path, version)
+		return nil, fmt.Errorf("unsupported version '%s' (2.x or 3.x)", version)
 	}
-	async[key] = a
 	return a, nil
 }
 
@@ -298,23 +293,60 @@ func normalize(v any) any {
 	return v
 }
 
-// inlineRefs replaces local {"$ref": "#/a/b"} nodes with copies of their targets.
-func inlineRefs(node any, root map[string]any, depth int) (any, error) {
+// refResolver replaces $refs with copies of their targets: "#/a/b", "other.yaml#/a/b" or "other.yaml".
+type refResolver struct {
+	r    *reader
+	docs map[string]map[string]any // by path
+}
+
+func (x *refResolver) doc(name string) (map[string]any, error) {
+	if d, ok := x.docs[name]; ok {
+		return d, nil
+	}
+	data, err := x.r.relative(name)
+	if err != nil {
+		return nil, err
+	}
+	var raw any
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		return nil, fmt.Errorf("%s: %v", name, err)
+	}
+	d, ok := normalize(raw).(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("%s: not a document", name)
+	}
+	x.docs[name] = d
+	return d, nil
+}
+
+// inline resolves a node of the document in, which its relative $refs start from.
+func (x *refResolver) inline(node any, in string, depth int) (any, error) {
 	if depth > 32 {
 		return nil, fmt.Errorf("$ref nesting too deep (cycle?)")
 	}
 	switch t := node.(type) {
 	case map[string]any:
 		if ref, ok := t["$ref"].(string); ok {
-			target, err := lookup(root, ref)
-			if err != nil {
-				return nil, err
+			file, pointer, _ := strings.Cut(ref, "#")
+			if strings.Contains(file, "://") {
+				return nil, fmt.Errorf("$ref to %s: only files are supported", ref)
 			}
-			return inlineRefs(target, root, depth+1)
+			if file != "" {
+				in = path.Join(path.Dir(in), file)
+			}
+			root, err := x.doc(in)
+			if err != nil {
+				return nil, fmt.Errorf("$ref %s: %w", ref, err)
+			}
+			target, err := lookup(root, pointer)
+			if err != nil {
+				return nil, fmt.Errorf("$ref %s not found", ref)
+			}
+			return x.inline(target, in, depth+1)
 		}
 		out := make(map[string]any, len(t))
 		for k, v := range t {
-			r, err := inlineRefs(v, root, depth)
+			r, err := x.inline(v, in, depth)
 			if err != nil {
 				return nil, err
 			}
@@ -324,7 +356,7 @@ func inlineRefs(node any, root map[string]any, depth int) (any, error) {
 	case []any:
 		out := make([]any, len(t))
 		for i, v := range t {
-			r, err := inlineRefs(v, root, depth)
+			r, err := x.inline(v, in, depth)
 			if err != nil {
 				return nil, err
 			}
@@ -335,19 +367,22 @@ func inlineRefs(node any, root map[string]any, depth int) (any, error) {
 	return node, nil
 }
 
-func lookup(root map[string]any, ref string) (any, error) {
-	if !strings.HasPrefix(ref, "#/") {
-		return nil, fmt.Errorf("only local $refs are supported (got %s)", ref)
+var errNotFound = errors.New("not found")
+
+// lookup follows a JSON pointer ("/a/b"); an empty one is the whole document.
+func lookup(root map[string]any, pointer string) (any, error) {
+	if pointer == "" {
+		return root, nil
 	}
 	var cur any = root
-	for _, part := range strings.Split(ref[2:], "/") {
+	for _, part := range strings.Split(strings.TrimPrefix(pointer, "/"), "/") {
 		part = strings.ReplaceAll(strings.ReplaceAll(part, "~1", "/"), "~0", "~")
 		m, ok := cur.(map[string]any)
 		if !ok {
-			return nil, fmt.Errorf("$ref %s not found", ref)
+			return nil, errNotFound
 		}
 		if cur, ok = m[part]; !ok {
-			return nil, fmt.Errorf("$ref %s not found", ref)
+			return nil, errNotFound
 		}
 	}
 	return cur, nil

@@ -1,0 +1,13 @@
+apiVersion: envyard.io/v1alpha1
+kind: Workspace
+name: shipping
+
+# Its own cluster: it does not replace the flow you have running from another workspace.
+cluster:
+  name: envyard-shipping
+  hostPort: 30084
+
+services:
+  orders:   { path: services/orders }   # Node.js: HTTP in, RabbitMQ out
+  shipping: { path: services/shipping } # Spring: RabbitMQ in, SQS out
+  printer:  { path: services/printer }  # Python: SQS in and out

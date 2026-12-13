@@ -1,0 +1,4 @@
+[
+  { "productId": "lamp", "customerId": "caio", "stars": 5 },
+  { "productId": "lamp", "customerId": "duda", "stars": 3 }
+]

@@ -1,0 +1,32 @@
+apiVersion: envyard.io/v1alpha1
+kind: Service
+name: printer
+
+image:
+  build:
+    type: dockerfile
+    context: app
+    dockerfile: app/Dockerfile
+
+worker: true
+resources: { memory: 128Mi }
+
+provides:
+  events:
+    - sqs: labels-printed.fifo
+      asyncapi: asyncapi.yaml
+      channel: labels-printed # its name in asyncapi.yaml
+
+consumes:
+  - sqs: labels
+
+requires:
+  infra:
+    sqs:
+      env:
+        AWS_ENDPOINT_URL_SQS: "{{url}}"
+        AWS_DEFAULT_REGION: "{{region}}"
+        AWS_ACCESS_KEY_ID: "{{accessKey}}"
+        AWS_SECRET_ACCESS_KEY: "{{secretKey}}"
+        LABELS_QUEUE: "{{queuesUrl}}/labels"
+        PRINTED_QUEUE: "{{queuesUrl}}/labels-printed.fifo"
