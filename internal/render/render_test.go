@@ -61,7 +61,7 @@ func TestOrdersEnvIsResolvedFromInfraAndServices(t *testing.T) {
 
 func TestOrdersOnlyRendersMocksBehindRealServiceNames(t *testing.T) {
 	lw := loadAcme(t)
-	src := plan.Source{Flow: "orders", Participants: []string{"orders"}, Topics: []string{"order-created"}, Entrypoint: "orders"}
+	src := plan.Source{Flow: "orders", Participants: []string{"orders"}, Uses: map[string][]string{"kafka": nil}, Entrypoint: "orders"}
 	p, err := plan.Make(lw, src, plan.Options{Local: []string{"orders"}})
 	if err != nil {
 		t.Fatal(err)

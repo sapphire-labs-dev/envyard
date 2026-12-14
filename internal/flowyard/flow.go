@@ -70,6 +70,23 @@ func (fl *Flow) Buckets() []string {
 	return out
 }
 
+// Uses is the infrastructure that the scenarios use, with the buckets and queues that it has to have.
+func (fl *Flow) Uses() map[string][]string {
+	out := map[string][]string{}
+	for _, broker := range []string{model.Kafka, model.RabbitMQ} { // what they need to have comes from the services
+		if len(fl.Topics(broker)) > 0 {
+			out[broker] = nil
+		}
+	}
+	if queues := fl.Topics(model.SQS); len(queues) > 0 {
+		out[model.SQS] = queues
+	}
+	if buckets := fl.Buckets(); len(buckets) > 0 {
+		out["s3"] = buckets
+	}
+	return out
+}
+
 // Sent is the union of the topics or queues of a broker Envyard itself publishes to in When lines and hooks.
 func (fl *Flow) Sent(broker string) []string {
 	return fl.topics(func(st Step) string {

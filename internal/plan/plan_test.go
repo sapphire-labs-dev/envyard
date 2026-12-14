@@ -36,7 +36,7 @@ func source(t *testing.T, lw *model.LoadedWorkspace, flow string) plan.Source {
 		t.Fatal(err)
 	}
 	return plan.Source{Flow: fl.Name, Origin: fl.Origin(), Participants: fl.Participants(),
-		Topics: fl.Topics(model.Kafka), Entrypoint: fl.Entrypoint(), Observed: fl.Observed()}
+		Uses: fl.Uses(), Entrypoint: fl.Entrypoint(), Observed: fl.Observed()}
 }
 
 func modes(p *plan.Plan) map[string]plan.Mode {
@@ -108,7 +108,7 @@ func TestOrdersFlowMocksWhatScenariosDoNotObserve(t *testing.T) {
 func TestKafkaComesFromScenariosEvenWithoutServiceRequirement(t *testing.T) {
 	lw := loadAcme(t)
 	// inventory needs no infra, but the scenario reads a topic
-	p, err := plan.Make(lw, plan.Source{Flow: "x", Participants: []string{"inventory"}, Topics: []string{"t"}}, plan.Options{})
+	p, err := plan.Make(lw, plan.Source{Flow: "x", Participants: []string{"inventory"}, Uses: map[string][]string{"kafka": nil}}, plan.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +258,7 @@ func TestConsumersAndWhoFeedsThem(t *testing.T) {
 	if p := make(plan.Source{Flow: "order", Participants: []string{"orders-api", "stock", "billing"}}); len(p.Warnings) != 0 {
 		t.Errorf("the whole chain runs, but: %v", p.Warnings)
 	}
-	if p := make(plan.Source{Flow: "order", Participants: []string{"stock"}, Sent: []string{"order-requested"}}); len(p.Warnings) != 0 {
+	if p := make(plan.Source{Flow: "order", Participants: []string{"stock"}, Sent: map[string][]string{"kafka": {"order-requested"}}}); len(p.Warnings) != 0 {
 		t.Errorf("Envyard publishes the topic itself, but: %v", p.Warnings)
 	}
 }
@@ -277,7 +277,7 @@ func TestKafkaMocksStandInForPublishers(t *testing.T) {
 		t.Errorf("warnings = %v, topics = %v", p.Warnings, p.Topics)
 	}
 	src.Participants = []string{"orders-api", "billing"}
-	src.Sent = []string{"stock-reserved"}
+	src.Sent = map[string][]string{"kafka": {"stock-reserved"}}
 	if p, err = plan.Make(lw, src, plan.Options{Local: []string{"all"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -298,7 +298,7 @@ func queues(t *testing.T) *model.LoadedWorkspace {
 
 func TestQueuesInThePlan(t *testing.T) {
 	lw := queues(t)
-	p, err := plan.Make(lw, plan.Source{Flow: "x", Participants: []string{"shipping"}, RabbitMQ: true}, plan.Options{})
+	p, err := plan.Make(lw, plan.Source{Flow: "x", Participants: []string{"shipping"}, Uses: map[string][]string{"rabbitmq": nil}}, plan.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +310,7 @@ func TestQueuesInThePlan(t *testing.T) {
 		sent     []string
 		warnings int
 	}{{nil, 1}, {[]string{"labels"}, 0}} {
-		p, err = plan.Make(lw, plan.Source{Flow: "x", Participants: []string{"printer"}, Queues: c.sent, SentQueues: c.sent}, plan.Options{Local: []string{"all"}})
+		p, err = plan.Make(lw, plan.Source{Flow: "x", Participants: []string{"printer"}, Uses: map[string][]string{"sqs": c.sent}, Sent: map[string][]string{"sqs": c.sent}}, plan.Options{Local: []string{"all"}})
 		if err != nil {
 			t.Fatal(err)
 		}

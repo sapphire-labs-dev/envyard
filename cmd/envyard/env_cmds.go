@@ -12,6 +12,7 @@ import (
 	"github.com/sapphire-labs-dev/envyard/internal/execx"
 	"github.com/sapphire-labs-dev/envyard/internal/flowyard"
 	"github.com/sapphire-labs-dev/envyard/internal/k8s"
+	"github.com/sapphire-labs-dev/envyard/internal/infra"
 	"github.com/sapphire-labs-dev/envyard/internal/load"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 	"github.com/sapphire-labs-dev/envyard/internal/plan"
@@ -182,14 +183,7 @@ func printPlan(lw *model.LoadedWorkspace, p *plan.Plan) {
 		for _, cap := range model.SortedKeys(p.Infra) {
 			dbs := ""
 			if len(p.Infra[cap]) > 0 {
-				what := "databases"
-				switch cap {
-				case "s3":
-					what = "buckets"
-				case model.RabbitMQ, model.SQS:
-					what = "queues"
-				}
-				dbs = "  (" + what + ": " + strings.Join(p.Infra[cap], ", ") + ")"
+				dbs = "  (" + infra.ContentName(cap) + ": " + strings.Join(p.Infra[cap], ", ") + ")"
 			}
 			fmt.Printf("    - %s%s\n", cap, dbs)
 		}

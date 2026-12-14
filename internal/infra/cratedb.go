@@ -2,8 +2,11 @@ package infra
 
 import (
 	"fmt"
+	"os"
 
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 	"github.com/sapphire-labs-dev/envyard/internal/k8s"
+	"github.com/sapphire-labs-dev/envyard/internal/model"
 )
 
 type cratedb struct{}
@@ -55,30 +58,44 @@ func (cratedb) Resources([]string) []k8s.Object {
 	return []k8s.Object{k8s.Deployment(crateHost, "infra", crateHost, c, nil, nil), svc}
 }
 
-type consul struct{}
-
-const (
-	// ConsulHost is where the services find Consul, and ConsulPort its HTTP API.
-	ConsulHost = "consul"
-	ConsulPort = 8500
-)
-
-func (consul) Name() string          { return "consul" }
-func (consul) OutputNames() []string { return []string{"host", "port", "url"} }
-
-func (consul) Outputs(string, string) map[string]string {
-	return map[string]string{
-		"host": ConsulHost,
-		"port": fmt.Sprint(ConsulPort),
-		"url":  fmt.Sprintf("http://%s:%d", ConsulHost, ConsulPort),
-	}
+// Contents are the databases of the services.
+func (cratedb) Contents(services []*model.LoadedService) []string {
+	return databasesOf("cratedb", services)
 }
 
-func (consul) Resources([]string) []k8s.Object {
-	c := container(ConsulHost, "hashicorp/consul:2.1.1", ConsulPort, nil, []string{"agent", "-dev", "-client=0.0.0.0"}, "192Mi")
-	c["readinessProbe"] = k8s.Object{"httpGet": k8s.Object{"path": "/v1/status/leader", "port": ConsulPort}, "periodSeconds": 2}
-	return []k8s.Object{
-		k8s.Deployment(ConsulHost, "infra", ConsulHost, c, nil, nil),
-		k8s.Service(ConsulHost, "infra", ConsulHost, ConsulPort, ConsulPort, 0),
+// Reset empties the databases.
+func (c cratedb) Reset(f Flow, req *agentapi.ResetRequest) error {
+	for _, db := range f.Contents {
+		req.Databases = append(req.Databases, c.URL("", db))
 	}
+	return nil
+}
+
+// Prepare runs the .sql files of the services.
+func (c cratedb) Prepare(agent Agent, f Flow) error {
+	for _, s := range f.Real {
+		req := s.Manifest.Requires.Infra["cratedb"]
+		for _, file := range req.Scripts {
+			b, err := os.ReadFile(s.Resolve(file))
+			if err == nil {
+				_, err = agent.SQL(agentapi.SQLRequest{URL: c.URL(s.Name, req.Database), SQL: string(b), Script: true})
+			}
+			if err != nil {
+				return model.Errorf("%s: %s: %v", s.Name, file, err)
+			}
+			f.Say("cratedb: %s of %s", file, s.Name)
+		}
+	}
+	return nil
+}
+
+// Check looks for the .sql files.
+func (cratedb) Check(s *model.LoadedService, req model.InfraRequirement) []string {
+	var out []string
+	for _, f := range req.Scripts {
+		if st, err := os.Stat(s.Resolve(f)); err != nil || st.IsDir() {
+			out = append(out, fmt.Sprintf("requires.infra.cratedb.scripts file not found: %s", f))
+		}
+	}
+	return out
 }

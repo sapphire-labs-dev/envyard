@@ -8,7 +8,7 @@ import (
 	"github.com/sapphire-labs-dev/envyard/internal/render"
 )
 
-var ordersFlow = plan.Source{Flow: "orders", Participants: []string{"orders"}, Topics: []string{"order-created"}, Entrypoint: "orders"}
+var ordersFlow = plan.Source{Flow: "orders", Participants: []string{"orders"}, Uses: map[string][]string{"kafka": nil}, Entrypoint: "orders"}
 
 func TestShape(t *testing.T) {
 	lw := loadAcme(t)

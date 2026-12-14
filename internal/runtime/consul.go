@@ -59,9 +59,12 @@ func (a *Agent) ConsulHandler() (http.Handler, error) {
 		if status.code >= 300 {
 			return
 		}
+		// the service may hang up as soon as it has its answer
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+		defer cancel()
 		for _, s := range a.ConsulServices { // it is there twice: the entry of the service has its tags and its health
 			if s.Name == name {
-				if err := a.consulDo(r.Context(), http.MethodPut, "/v1/agent/service/deregister/"+consulID(s), nil, nil); err != nil {
+				if err := a.consulDo(ctx, http.MethodPut, "/v1/agent/service/deregister/"+consulID(s), nil, nil); err != nil {
 					log.Printf("consul: %v", err)
 				}
 			}

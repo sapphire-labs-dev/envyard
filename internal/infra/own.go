@@ -67,6 +67,9 @@ func (o own) Resources([]string) []k8s.Object {
 	return append(out, d, svc)
 }
 
+// Prepare has nothing to create, but the services find it ready.
+func (own) Prepare(Agent, Flow) error { return nil }
+
 func (o own) file(target string) string {
 	return filepath.Join(o.dir, filepath.FromSlash(o.spec.Files[target]))
 }

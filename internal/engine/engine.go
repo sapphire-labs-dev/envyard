@@ -20,7 +20,6 @@ import (
 	"github.com/sapphire-labs-dev/envyard/internal/flowyard"
 	"github.com/sapphire-labs-dev/envyard/internal/infra"
 	"github.com/sapphire-labs-dev/envyard/internal/k8s"
-	"github.com/sapphire-labs-dev/envyard/internal/load"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 	"github.com/sapphire-labs-dev/envyard/internal/plan"
 	"github.com/sapphire-labs-dev/envyard/internal/render"
@@ -173,8 +172,7 @@ func (e *Engine) done(flow, name string, err error) {
 func PlanFor(lw *model.LoadedWorkspace, fl *flowyard.Flow, opt plan.Options) (*plan.Plan, error) {
 	return plan.Make(lw, plan.Source{
 		Flow: fl.Name, Origin: fl.Origin(), Participants: fl.Participants(),
-		Topics: fl.Topics(model.Kafka), Buckets: fl.Buckets(), Sent: fl.Sent(model.Kafka),
-		Queues: fl.Topics(model.SQS), SentQueues: fl.Sent(model.SQS), RabbitMQ: len(fl.Topics(model.RabbitMQ)) > 0,
+		Uses: fl.Uses(), Sent: map[string][]string{model.Kafka: fl.Sent(model.Kafka), model.SQS: fl.Sent(model.SQS)},
 		MockedOn: fl.MockedOn(), MockedTo: fl.MockedTo(), Entrypoint: fl.Entrypoint(), Observed: fl.Observed(),
 	}, opt)
 }
@@ -363,9 +361,7 @@ func (e *Engine) apply(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan
 	if err := e.putSecrets(cl, objs[0], work, templates); err != nil {
 		return "", err
 	}
-	needs := func(cap string) bool { _, ok := p.Infra[cap]; return ok }
-	first := append([]string{"s3", model.Kafka, model.RabbitMQ, model.SQS, model.Consul, "cratedb"}, model.SortedKeys(lw.Workspace.Infra)...)
-	if slices.ContainsFunc(first, needs) {
+	if first := preparers(lw, p); len(first) > 0 {
 		// before the services: one that gets there first would create its topics with the broker's defaults, and
 		// would not find its buckets or schemas
 		base := render.Base(objs)
@@ -375,7 +371,7 @@ func (e *Engine) apply(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan
 		if err := e.rollouts(cl, base, timeout); err != nil {
 			return "", err
 		}
-		if err := e.prepare(lw, cl, p); err != nil {
+		if err := e.prepare(lw, cl, p, first); err != nil {
 			return "", err
 		}
 	}
@@ -394,104 +390,39 @@ func applyTo(cl execx.Cluster, file string, objs []k8s.Object) error {
 	return cl.Apply(file)
 }
 
-// schemas registers the contracts of the topics that the flow reads or writes: where the CI does that, services expect
-// to find them. One that the registry refuses is only a warning: the flow may not use it.
-func (e *Engine) schemas(lw *model.LoadedWorkspace, agent *runner.AgentClient, p *plan.Plan) {
-	topics := model.SortedKeys(p.Topics)
-	for _, s := range p.Services {
-		if s.Mode != plan.Local && s.Mode != plan.Image {
-			continue
-		}
-		for _, ev := range lw.MustService(s.Name).Manifest.Provides.Events {
-			if !slices.Contains(topics, ev.Topic) {
-				topics = append(topics, ev.Topic)
+// flowFor is what a capability has to know of the flow that runs.
+func (e *Engine) flowFor(lw *model.LoadedWorkspace, p *plan.Plan, capability string) infra.Flow {
+	f := p.ForInfra(lw, capability)
+	f.Secrets = e.secrets.Fill
+	f.Log = func(line string) { fmt.Fprintln(e.out(), "  "+line) }
+	f.Schemas = infra.Schemas{Of: func(topic string) (*agentapi.Schema, error) { return runner.SchemaOf(lw, topic) }}
+	// those that the flow reads or writes: where the CI registers them, services expect to find them
+	f.Schemas.Topics = model.SortedKeys(p.Topics)
+	for _, s := range f.Real {
+		for _, ev := range s.Manifest.Provides.Events {
+			if ev.Topic != "" && !slices.Contains(f.Schemas.Topics, ev.Topic) {
+				f.Schemas.Topics = append(f.Schemas.Topics, ev.Topic)
 			}
 		}
 	}
-	for _, t := range topics {
-		schema, err := runner.SchemaOf(lw, t)
-		if err == nil && (schema == nil || schema.Raw) {
-			continue // its messages are JSON, or have no registry
-		}
-		if err == nil {
-			err = agent.RegisterSchema(t, *schema)
-		}
-		if err != nil {
-			fmt.Fprintf(e.out(), "  warning: the schema of %s was not registered: %v\n", t, err)
-			continue
-		}
-		fmt.Fprintf(e.out(), "  schema %s-value\n", t)
-	}
+	return f
 }
 
-// definitions creates the exchanges, queues and bindings of the definitions files of the real services.
-func (e *Engine) definitions(lw *model.LoadedWorkspace, agent *runner.AgentClient, p *plan.Plan) error {
-	for _, s := range p.Services {
-		svc := lw.MustService(s.Name)
-		file := svc.Manifest.Requires.Infra[model.RabbitMQ].Definitions
-		if s.Mode.IsMock() || file == "" {
-			continue
-		}
-		b, err := os.ReadFile(svc.Resolve(file))
-		if err != nil {
-			return err
-		}
-		d, err := agentapi.ParseDefinitions(b)
-		if err == nil {
-			err = agent.CreateDefinitions(*d)
-		}
-		if err != nil {
-			return model.Errorf("%s: %s: %v", s.Name, file, err)
-		}
-		fmt.Fprintf(e.out(), "  rabbitmq: %d exchange(s), %d queue(s) and %d binding(s) of %s\n",
-			len(d.Exchanges), len(d.Queues), len(d.Bindings), s.Name)
-	}
-	return nil
-}
-
-// scripts runs the .sql files of the real services in CrateDB.
-func (e *Engine) scripts(lw *model.LoadedWorkspace, agent *runner.AgentClient, p *plan.Plan) error {
-	for _, s := range p.Services {
-		svc := lw.MustService(s.Name)
-		req := svc.Manifest.Requires.Infra["cratedb"]
-		if s.Mode.IsMock() || len(req.Scripts) == 0 {
-			continue
-		}
-		db, name, _ := infra.DatabaseOf(svc, infra.Crate)
-		for _, f := range req.Scripts {
-			b, err := os.ReadFile(svc.Resolve(f))
-			if err == nil {
-				_, err = agent.SQL(agentapi.SQLRequest{URL: db.URL(s.Name, name), SQL: string(b), Script: true})
+// preparers are the capabilities of a plan that have something to do before the services start, by name.
+func preparers(lw *model.LoadedWorkspace, p *plan.Plan) map[string]infra.Preparer {
+	out := map[string]infra.Preparer{}
+	for name := range p.Infra {
+		if c, err := infra.In(lw, name); err == nil {
+			if pr, ok := infra.As[infra.Preparer](c); ok {
+				out[name] = pr
 			}
-			if err != nil {
-				return model.Errorf("%s: %s: %v", s.Name, f, err)
-			}
-			fmt.Fprintf(e.out(), "  cratedb: %s of %s\n", f, s.Name)
 		}
 	}
-	return nil
+	return out
 }
 
-// consulKV are the keys that the real services ask for (Validate makes sure they agree).
-func (e *Engine) consulKV(lw *model.LoadedWorkspace, p *plan.Plan) (map[string][]byte, error) {
-	out := map[string][]byte{}
-	for _, s := range p.Services {
-		if s.Mode.IsMock() {
-			continue
-		}
-		kv, err := load.ConsulKV(lw.MustService(s.Name))
-		if err != nil {
-			return nil, err
-		}
-		for k, v := range kv {
-			out[k] = []byte(e.secrets.Fill(string(v)))
-		}
-	}
-	return out, nil
-}
-
-// prepare creates the topics, queues and buckets, and registers the schemas.
-func (e *Engine) prepare(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan) error {
+// prepare creates what the services expect to find: topics, queues, buckets, schemas, keys...
+func (e *Engine) prepare(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan, first map[string]infra.Preparer) error {
 	base, stop, err := runner.PortForward(cl.Context())
 	if err != nil {
 		return err
@@ -501,54 +432,10 @@ func (e *Engine) prepare(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Pl
 	if err := agent.Reach(infraAddresses(lw, p)); err != nil {
 		return err
 	}
-	if buckets := p.Infra["s3"]; len(buckets) > 0 {
-		if err := agent.CreateBuckets(buckets); err != nil {
+	for _, name := range model.SortedKeys(first) {
+		if err := first[name].Prepare(agent, e.flowFor(lw, p, name)); err != nil {
 			return err
 		}
-		for _, b := range buckets {
-			fmt.Fprintf(e.out(), "  bucket %s\n", b)
-		}
-	}
-	if queues := p.Infra[model.SQS]; len(queues) > 0 {
-		if err := agent.CreateQueues(queues); err != nil {
-			return err
-		}
-		for _, q := range queues {
-			fmt.Fprintf(e.out(), "  queue %s\n", q)
-		}
-	}
-	if err := e.definitions(lw, agent, p); err != nil {
-		return err
-	}
-	if err := e.scripts(lw, agent, p); err != nil {
-		return err
-	}
-	if _, ok := p.Infra[model.Consul]; ok {
-		kv, err := e.consulKV(lw, p)
-		if err == nil {
-			err = agent.SetUpConsul(agentapi.ConsulRequest{KV: kv})
-		}
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(e.out(), "  consul: %d key(s)\n", len(kv))
-	}
-	if _, ok := p.Infra[model.Kafka]; !ok {
-		return nil
-	}
-	e.schemas(lw, agent, p)
-	if len(p.Topics) == 0 {
-		return nil
-	}
-	warnings, err := agent.CreateTopics(p.Topics)
-	if err != nil {
-		return err
-	}
-	for _, t := range model.SortedKeys(p.Topics) {
-		fmt.Fprintf(e.out(), "  topic %s (%d partition(s))\n", t, p.Topics[t])
-	}
-	for _, w := range warnings {
-		fmt.Fprintln(e.out(), "  warning:", w)
 	}
 	return nil
 }
@@ -866,14 +753,10 @@ func (e *Engine) run(lw *model.LoadedWorkspace, fl *flowyard.Flow, p *plan.Plan,
 			brokers = append(brokers, b)
 		}
 	}
-	clean := ResetFor(p)
-	if _, ok := p.Infra[model.Consul]; ok {
-		kv, err := e.consulKV(lw, p)
-		if err != nil {
-			e.done(fl.Name, StageRun, err)
-			return runner.Result{}, err
-		}
-		clean.Consul = &agentapi.ConsulRequest{KV: kv}
+	clean, err := e.resetFor(lw, p)
+	if err != nil {
+		e.done(fl.Name, StageRun, err)
+		return runner.Result{}, err
 	}
 	r := &runner.Runner{Brokers: brokers, LW: lw, Agent: agent, Out: e.out(),
 		Recorded: recorded, Workers: workers, ResetAll: reset, Reset: clean,
@@ -938,21 +821,19 @@ func (e *Engine) saveLogs(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.P
 	}
 }
 
-// ResetFor lists what a reset cleans in this plan: every database, S3, Redis, the queues and the Kafka consumers' lag.
-func ResetFor(p *plan.Plan) agentapi.ResetRequest {
+// resetFor lists what a reset cleans in this plan.
+func (e *Engine) resetFor(lw *model.LoadedWorkspace, p *plan.Plan) (agentapi.ResetRequest, error) {
 	var req agentapi.ResetRequest
-	for _, name := range infra.Databases(infra.AnyLanguage) {
-		c, _ := infra.Find(name)
-		for _, db := range p.Infra[name] {
-			req.Databases = append(req.Databases, c.(infra.Database).URL("", db))
+	for _, name := range model.SortedKeys(p.Infra) {
+		c, err := infra.In(lw, name)
+		if err != nil {
+			return req, err
+		}
+		if r, ok := infra.As[infra.Resetter](c); ok {
+			if err := r.Reset(e.flowFor(lw, p, name), &req); err != nil {
+				return req, err
+			}
 		}
 	}
-	if _, ok := p.Infra["redis"]; ok {
-		req.Redis = infra.RedisAddress
-	}
-	_, req.Kafka = p.Infra["kafka"]
-	_, req.S3 = p.Infra["s3"]
-	req.RabbitMQ = p.Infra[model.RabbitMQ]
-	_, req.SQS = p.Infra[model.SQS]
-	return req
+	return req, nil
 }

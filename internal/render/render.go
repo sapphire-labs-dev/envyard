@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,7 +65,11 @@ func shape(root string, objs []k8s.Object) string {
 func objects(lw *model.LoadedWorkspace, p *plan.Plan, opt Options) ([]k8s.Object, error) {
 	var out []k8s.Object
 	if opt.RuntimeImage != "" {
-		out = append(out, agent(opt.RuntimeImage, p.Infra, consulServices(lw, p))...)
+		more, err := agent(lw, p, opt.RuntimeImage)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, more...)
 	}
 
 	for _, name := range model.SortedKeys(p.Infra) {
@@ -73,12 +78,8 @@ func objects(lw *model.LoadedWorkspace, p *plan.Plan, opt Options) ([]k8s.Object
 			return nil, err
 		}
 		objs := c.Resources(p.Infra[name])
-		if opt.RuntimeImage != "" && name == model.SQS { // its proxy tells which messages were sent
-			objs = withProxy(objs, proxied{infra.SQSHost, "infra", infra.SQSPort, nil, 0, "sqs"}, opt.RuntimeImage)
-		}
-		if opt.RuntimeImage != "" && name == model.Consul { // the agent answers in its place: see runtime.ConsulHandler
-			rename(objs, infra.ConsulHost, infra.ConsulHost+"-real")
-			objs = append(objs, k8s.Service(infra.ConsulHost, "infra", agentapi.AgentName, infra.ConsulPort, agentapi.ConsulPort, 0))
+		if f, ok := infra.As[infra.Fronted](c); ok && opt.RuntimeImage != "" {
+			objs = inFront(objs, f.Front(), opt.RuntimeImage)
 		}
 		out = append(out, objs...)
 	}
@@ -338,40 +339,26 @@ func rename(objs []k8s.Object, from, to string) {
 	}
 }
 
-// consulServices are the services of the flow, real or mock, that others can find in Consul.
-func consulServices(lw *model.LoadedWorkspace, p *plan.Plan) []agentapi.ConsulService {
-	var out []agentapi.ConsulService
-	for _, s := range p.Services {
-		if svc := lw.MustService(s.Name); !svc.Manifest.Worker {
-			out = append(out, agentapi.ConsulService{Service: s.Name, Port: svc.Manifest.Port, Name: svc.ConsulName()})
-		}
+// inFront puts something between the services and a capability.
+func inFront(objs []k8s.Object, f infra.Front, image string) []k8s.Object {
+	if f.AgentPort == 0 {
+		return withProxy(objs, proxied{name: f.Host, role: "infra", port: f.Port, record: f.Record}, image)
 	}
-	return out
+	rename(objs, f.Host, f.Host+"-real")
+	return append(objs, k8s.Service(f.Host, "infra", agentapi.AgentName, f.Port, f.AgentPort, 0))
 }
 
 // agent is the in-cluster helper of `envyard test`, allowed to list pods to identify callers.
-func agent(image string, needs map[string][]string, found []agentapi.ConsulService) []k8s.Object {
+func agent(lw *model.LoadedWorkspace, p *plan.Plan, image string) ([]k8s.Object, error) {
 	env := map[string]string{"NAMESPACE": k8s.Namespace}
-	if _, ok := needs[model.RabbitMQ]; ok {
-		env["RABBITMQ"] = infra.RabbitURL
-	}
-	if _, ok := needs[model.SQS]; ok {
-		env["SQS"] = infra.SQSURL
-	}
-	if _, ok := needs[model.Consul]; ok {
-		services, _ := json.Marshal(found)
-		env["CONSUL"] = fmt.Sprintf("http://%s-real:%d", infra.ConsulHost, infra.ConsulPort)
-		env["CONSUL_SERVICES"] = string(services)
-	}
-	if _, ok := needs[model.Kafka]; ok {
-		env["KAFKA"] = infra.KafkaBootstrap
-		env["SCHEMA_REGISTRY"] = infra.SchemaRegistryURL
-	}
-	if _, ok := needs["s3"]; ok {
-		env["S3_ENDPOINT"] = infra.S3Address
-		env["S3_ACCESS_KEY"] = infra.S3AccessKey
-		env["S3_SECRET_KEY"] = infra.S3SecretKey
-		env["S3_REGION"] = infra.S3Region
+	for name := range p.Infra {
+		c, err := infra.In(lw, name)
+		if err != nil {
+			return nil, err
+		}
+		if u, ok := infra.As[infra.AgentUser](c); ok {
+			maps.Copy(env, u.AgentEnv(p.ForInfra(lw, name)))
+		}
 	}
 	c := k8s.Object{
 		"name":            "agent",
@@ -397,7 +384,7 @@ func agent(image string, needs map[string][]string, found []agentapi.ConsulServi
 			"subjects": []any{k8s.Object{"kind": "ServiceAccount", "name": agentapi.AgentName, "namespace": k8s.Namespace}}},
 		dep,
 		k8s.Service(agentapi.AgentName, "agent", agentapi.AgentName, agentapi.AgentPort, agentapi.AgentPort, 0),
-	}
+	}, nil
 }
 
 func wiremock(s *model.LoadedService, nodePort int) ([]k8s.Object, error) {

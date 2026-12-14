@@ -75,21 +75,32 @@ func (p *Plan) Local() []Service {
 	return out
 }
 
+// ForInfra is what a capability has to know of the flow.
+func (p *Plan) ForInfra(lw *model.LoadedWorkspace, capability string) infra.Flow {
+	f := infra.Flow{Contents: p.Infra[capability], Topics: p.Topics}
+	for _, s := range p.Services {
+		svc := lw.MustService(s.Name)
+		f.Services = append(f.Services, svc)
+		if !s.Mode.IsMock() {
+			f.Real = append(f.Real, svc)
+		}
+	}
+	return f
+}
+
 // Source is what a flow needs, as derived from its scenarios (see flowyard.Flow).
 type Source struct {
 	Flow         string
 	Origin       string   // human description (files)
 	Participants []string // services that must run for real
-	Topics       []string // Kafka topics used by the scenarios
-	Buckets      []string // S3 buckets used by the scenarios
-	Sent         []string // those of Topics that Envyard itself publishes to
-	Queues       []string // SQS queues used by the scenarios
-	SentQueues   []string // those of Queues that Envyard itself publishes to
-	RabbitMQ     bool     // the scenarios use RabbitMQ
-	MockedOn     []string // topics the Kafka mocks listen to
-	MockedTo     []string // topics the Kafka mocks answer on
-	Entrypoint   string   // exposed on the host; may be ""
-	Observed     []string // services whose behavior is checked (mocking them breaks checks)
+	// Uses is the infrastructure that the scenarios use, with the buckets and queues that it has to have.
+	Uses map[string][]string
+	// Sent are the topics and queues that Envyard itself publishes to, by broker.
+	Sent       map[string][]string
+	MockedOn   []string // topics the Kafka mocks listen to
+	MockedTo   []string // topics the Kafka mocks answer on
+	Entrypoint string   // exposed on the host; may be ""
+	Observed   []string // services whose behavior is checked (mocking them breaks checks)
 }
 
 // Options are the user's adjustments.
@@ -113,7 +124,7 @@ func Make(lw *model.LoadedWorkspace, src Source, opt Options) (*Plan, error) {
 			return nil, err
 		}
 	}
-	p := &Plan{Flow: src.Flow, Origin: src.Origin, Infra: map[string][]string{}}
+	p := &Plan{Flow: src.Flow, Origin: src.Origin}
 
 	// 1. real set (ordered)
 	var real []string
@@ -202,60 +213,18 @@ func Make(lw *model.LoadedWorkspace, src Source, opt Options) (*Plan, error) {
 		}
 	}
 
-	// 5. infra: real services' requirements, plus Kafka and S3 when the scenarios use them
+	// 5. infra: what the real services ask for, plus what the scenarios use
+	var services []*model.LoadedService
 	for _, s := range real {
-		reqs := lw.MustService(s).Manifest.Requires.Infra
-		for _, cap := range model.SortedKeys(reqs) {
-			dbs := p.Infra[cap]
-			if c, _ := infra.Find(cap); isDatabase(c) {
-				db := infra.DatabaseName(s, reqs[cap].Database)
-				if !slices.Contains(dbs, db) {
-					dbs = append(dbs, db)
-					sort.Strings(dbs)
-				}
-			}
-			for _, b := range reqs[cap].Buckets {
-				if !slices.Contains(dbs, b) {
-					dbs = append(dbs, b)
-					sort.Strings(dbs)
-				}
-			}
-			p.Infra[cap] = dbs
-		}
+		services = append(services, lw.MustService(s))
 	}
-	for _, b := range src.Buckets {
-		if !slices.Contains(p.Infra["s3"], b) {
-			p.Infra["s3"] = append(p.Infra["s3"], b)
-			sort.Strings(p.Infra["s3"])
-		}
-	}
-	if _, ok := p.Infra["kafka"]; !ok && len(src.Topics) > 0 {
-		p.Infra["kafka"] = nil
+	p.Infra = infra.Needed(services)
+	for name, contents := range src.Uses {
+		p.Infra[name] = concat(p.Infra[name], contents)
+		sort.Strings(p.Infra[name])
 	}
 
-	if _, ok := p.Infra[model.RabbitMQ]; !ok && src.RabbitMQ {
-		p.Infra[model.RabbitMQ] = nil
-	}
-	queues := map[string][]string{model.SQS: src.Queues}
-	for _, s := range real {
-		m := lw.MustService(s).Manifest
-		for _, c := range m.Consumes {
-			queues[c.Address().Broker] = append(queues[c.Address().Broker], c.Address().Name)
-		}
-		for _, e := range m.Provides.Events {
-			if e.SQS != "" {
-				queues[model.SQS] = append(queues[model.SQS], e.SQS)
-			}
-		}
-	}
-	for _, broker := range []string{model.RabbitMQ, model.SQS} { // RabbitMQ: those that are read; SQS: all of them, to create
-		if len(queues[broker]) > 0 {
-			p.Infra[broker] = concat(queues[broker])
-			sort.Strings(p.Infra[broker])
-		}
-	}
-
-	p.consumers(lw, real, map[string][]string{model.Kafka: concat(src.Sent, src.MockedTo), model.SQS: src.SentQueues})
+	p.consumers(lw, real, map[string][]string{model.Kafka: concat(src.Sent[model.Kafka], src.MockedTo), model.SQS: src.Sent[model.SQS]})
 	for _, t := range concat(src.MockedOn, src.MockedTo) {
 		p.Topics[t] = partitions(lw, t) // a mock can only listen to a topic that exists
 	}
@@ -329,8 +298,6 @@ func partitions(lw *model.LoadedWorkspace, topic string) int {
 	}
 	return 1
 }
-
-func isDatabase(c infra.Capability) bool { _, ok := c.(infra.Database); return ok }
 
 func (p *Plan) has(name string) bool {
 	for _, s := range p.Services {

@@ -214,8 +214,6 @@ func infraName(name string) bool { _, ok := infra.Find(name); return ok }
 // imageTag is what registries accept as a tag.
 var imageTag = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
 
-var bucketName = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
-
 // checkPorts checks the ports of a service other than the main one.
 func checkPorts(r *Result, where string, m *model.Service) {
 	errf := func(f string, a ...any) { r.Errors = append(r.Errors, where+fmt.Sprintf(f, a...)) }
@@ -245,17 +243,12 @@ func Validate(lw *model.LoadedWorkspace) Result {
 		service    string
 		partitions int
 	}
-	type keyValue struct {
-		service string
-		value   []byte
-	}
 	for _, name := range model.SortedKeys(lw.Workspace.Infra) {
 		if err := checkName(name); err != nil && !infraName(name) {
 			errf("infra: %v", strings.ReplaceAll(err.Error(), "service name", "name"))
 		}
 	}
 	r.Errors = append(r.Errors, infra.Check(lw)...)
-	keys := map[string]keyValue{}       // of Consul -> who first said its value
 	inConsul := map[string]string{}     // name in Consul -> service
 	partitions := map[string]declared{} // topic -> who first said how many partitions it has
 
@@ -364,48 +357,8 @@ func Validate(lw *model.LoadedWorkspace) Result {
 				errf("%srequires.infra: %v", p, err)
 				continue
 			}
-			buckets := m.Requires.Infra[cap].Buckets
-			if len(buckets) > 0 && cap != "s3" {
-				errf("%srequires.infra.%s: buckets are only for s3", p, cap)
-			}
-			if f := m.Requires.Infra[cap].Definitions; f != "" {
-				if cap != model.RabbitMQ {
-					errf("%srequires.infra.%s: definitions are only for rabbitmq", p, cap)
-				} else if b, err := os.ReadFile(s.Resolve(f)); err != nil {
-					errf("%srequires.infra.rabbitmq.definitions file not found: %s", p, f)
-				} else if _, err := agentapi.ParseDefinitions(b); err != nil {
-					errf("%srequires.infra.rabbitmq.definitions: %s: %v", p, f, err)
-				}
-			}
-			req := m.Requires.Infra[cap]
-			if len(req.Scripts) > 0 && cap != "cratedb" {
-				errf("%srequires.infra.%s: scripts are only for cratedb", p, cap)
-			}
-			for _, f := range req.Scripts {
-				if !isFile(s.Resolve(f)) {
-					errf("%srequires.infra.%s.scripts file not found: %s", p, cap, f)
-				}
-			}
-			if (len(req.KV) > 0 || req.KVFile != "") && cap != model.Consul {
-				errf("%srequires.infra.%s: kv and kvFile are only for consul", p, cap)
-			}
-			if cap == model.Consul {
-				kv, err := ConsulKV(s)
-				if err != nil {
-					errf("%v", err)
-				}
-				for _, k := range model.SortedKeys(kv) {
-					if first, ok := keys[k]; !ok {
-						keys[k] = keyValue{name, kv[k]}
-					} else if !bytes.Equal(first.value, kv[k]) {
-						errf("%srequires.infra.consul: the key '%s' has another value in %s", p, k, first.service)
-					}
-				}
-			}
-			for _, b := range buckets {
-				if !bucketName.MatchString(b) {
-					errf("%srequires.infra.s3: invalid bucket name '%s' (3 to 63 lowercase letters, digits, dots and hyphens)", p, b)
-				}
+			for _, e := range infra.CheckRequirement(s, c) {
+				errf("%s%s", p, e)
 			}
 			checkTemplates(&r, p+"requires.infra."+cap, m.Requires.Infra[cap].Env, c.OutputNames())
 		}
@@ -494,6 +447,7 @@ func Validate(lw *model.LoadedWorkspace) Result {
 		}
 	}
 
+	r.Errors = append(r.Errors, infra.CheckAgreement(lw)...)
 	if lw.Workspace.LegacyFlows != nil {
 		r.Warnings = append(r.Warnings, "'flows:' in the workspace is no longer used and is ignored: "+
 			"flows now come from @flow('name') in .flowyard files (see docs/reference.md)")
@@ -502,28 +456,6 @@ func Validate(lw *model.LoadedWorkspace) Result {
 }
 
 var consulName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
-
-// ConsulKV are the keys that a service asks for; those of kv win over those of kvFile.
-func ConsulKV(s *model.LoadedService) (map[string][]byte, error) {
-	req := s.Manifest.Requires.Infra[model.Consul]
-	out := map[string][]byte{}
-	if req.KVFile != "" {
-		b, err := os.ReadFile(s.Resolve(req.KVFile))
-		if err != nil {
-			return nil, model.Errorf("%s: requires.infra.consul.kvFile file not found: %s", s.Name, req.KVFile)
-		}
-		if out, err = agentapi.ParseKV(b); err != nil {
-			return nil, model.Errorf("%s: requires.infra.consul.kvFile: %s: %v (it is what 'consul kv export' writes)", s.Name, req.KVFile, err)
-		}
-	}
-	for k, v := range req.KV {
-		if strings.HasPrefix(k, "/") || k == "" {
-			return nil, model.Errorf("%s: requires.infra.consul.kv: the key '%s' must not be empty or start with '/'", s.Name, k)
-		}
-		out[k] = []byte(v)
-	}
-	return out, nil
-}
 
 var queueName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,75}(\.fifo)?$`)
 
