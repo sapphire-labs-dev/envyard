@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -140,27 +141,53 @@ func jsonValue(v any) any {
 // keepTables survive a reset: they record which schema migrations ran.
 var keepTables = []string{"flyway_schema_history", "databasechangelog", "databasechangeloglock", "schema_migrations"}
 
+// ResetTimeout is for the messages that wait, and then again for all the rest.
+const ResetTimeout = 30 * time.Second
+
 func (a *Agent) handleReset(w http.ResponseWriter, r *http.Request) {
 	var req ResetRequest
 	if err := decode(r, &req); err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	defer cancel()
-	// first the messages that wait: nobody should write to a database that was just emptied
-	if len(req.RabbitMQ) > 0 {
-		if err := a.rabbitPurge(req.RabbitMQ); err != nil {
-			fail(w, http.StatusBadGateway, fmt.Errorf("reset rabbitmq: %w", err))
-			return
+	a.resetMu.Lock()
+	defer a.resetMu.Unlock()
+	for _, steps := range [][]resetStep{a.resetMessages(req), a.resetData(req)} {
+		ctx, cancel := context.WithTimeout(r.Context(), ResetTimeout)
+		defer cancel()
+		for _, s := range steps {
+			if err := s.run(ctx); err != nil {
+				fail(w, http.StatusBadGateway, fmt.Errorf("reset %s: %w", s.name, err))
+				return
+			}
 		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type resetStep struct {
+	name string
+	run  func(context.Context) error
+}
+
+// resetMessages comes before resetData: a service that still has messages to read writes to its database. The queues
+// are emptied again in the end, since what is read from Kafka may send messages to them.
+func (a *Agent) resetMessages(req ResetRequest) []resetStep {
+	var queues []resetStep
+	if len(req.RabbitMQ) > 0 {
+		queues = append(queues, resetStep{"rabbitmq", func(context.Context) error { return a.rabbitPurge(req.RabbitMQ) }})
 	}
 	if req.SQS {
-		if err := a.sqsPurge(ctx); err != nil {
-			fail(w, http.StatusBadGateway, fmt.Errorf("reset sqs: %w", err))
-			return
-		}
+		queues = append(queues, resetStep{"sqs", a.sqsPurge})
 	}
+	if !req.Kafka || len(a.Kafka) == 0 {
+		return queues
+	}
+	return slices.Concat(queues, []resetStep{{"kafka", a.waitNoLag}}, queues)
+}
+
+func (a *Agent) resetData(req ResetRequest) []resetStep {
+	var out []resetStep
 	for _, u := range req.Databases {
 		name, empty := "postgres", truncateAll
 		switch {
@@ -171,42 +198,24 @@ func (a *Agent) handleReset(w http.ResponseWriter, r *http.Request) {
 		case strings.HasPrefix(u, crateScheme):
 			name, empty = "cratedb", crateDeleteAll
 		}
-		if err := empty(ctx, u); err != nil {
-			fail(w, http.StatusBadGateway, fmt.Errorf("reset %s: %w", name, err))
-			return
-		}
+		out = append(out, resetStep{name, func(ctx context.Context) error { return empty(ctx, u) }})
 	}
 	if req.S3 {
-		cl, err := a.s3()
-		if err == nil {
-			err = emptyBuckets(ctx, cl)
-		}
-		if err != nil {
-			fail(w, http.StatusBadGateway, fmt.Errorf("reset s3: %w", err))
-			return
-		}
+		out = append(out, resetStep{"s3", func(ctx context.Context) error {
+			cl, err := a.s3()
+			if err != nil {
+				return err
+			}
+			return emptyBuckets(ctx, cl)
+		}})
 	}
 	if req.Consul != nil {
-		if err := a.consulReset(ctx, req.Consul.KV); err != nil {
-			fail(w, http.StatusBadGateway, fmt.Errorf("reset: %w", err))
-			return
-		}
+		out = append(out, resetStep{"consul", func(ctx context.Context) error { return a.consulReset(ctx, req.Consul.KV) }})
 	}
 	if req.Redis != "" {
-		if err := flushRedis(ctx, req.Redis); err != nil {
-			fail(w, http.StatusBadGateway, fmt.Errorf("reset redis: %w", err))
-			return
-		}
+		out = append(out, resetStep{"redis", func(ctx context.Context) error { return flushRedis(ctx, req.Redis) }})
 	}
-	if req.Kafka && len(a.Kafka) > 0 {
-		a.resetMu.Lock()
-		defer a.resetMu.Unlock()
-		if err := a.waitNoLag(ctx); err != nil {
-			fail(w, http.StatusBadGateway, fmt.Errorf("reset kafka: %w", err))
-			return
-		}
-	}
-	w.WriteHeader(http.StatusNoContent)
+	return out
 }
 
 func truncateAll(ctx context.Context, url string) error {
@@ -258,6 +267,7 @@ func (a *Agent) waitNoLag(ctx context.Context) error {
 	}
 	defer cl.Close()
 	adm := kadm.NewClient(cl)
+	waited := false
 	for {
 		listed, err := adm.ListGroups(ctx)
 		if err != nil {
@@ -267,7 +277,14 @@ func (a *Agent) waitNoLag(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		behind := a.lag.behind(lagParts(lags), time.Now())
+		parts := lagParts(lags)
+		if waited { // most of the time there is nothing to wait for, or it goes away at once
+			if parts, err = a.withMessages(ctx, parts); err != nil {
+				return err
+			}
+		}
+		waited = true
+		behind := a.lag.behind(parts, time.Now())
 		if len(behind) == 0 {
 			return nil
 		}
@@ -277,4 +294,22 @@ func (a *Agent) waitNoLag(ctx context.Context) error {
 		case <-time.After(300 * time.Millisecond):
 		}
 	}
+}
+
+// withMessages takes away the lag that has no message to read. Transactions leave it: the record that ends one has an
+// offset, which most consumers do not commit, and so do the messages of one that was rolled back.
+func (a *Agent) withMessages(ctx context.Context, parts []lagPart) ([]lagPart, error) {
+	for i, p := range parts {
+		if p.lag <= 0 || p.commit < 0 {
+			continue
+		}
+		recs, err := a.read(ctx, p.topic, map[int32]span{p.partition: {p.commit, p.end}})
+		if err != nil {
+			return nil, err
+		}
+		if len(recs) == 0 {
+			parts[i].lag = 0
+		}
+	}
+	return parts, nil
 }

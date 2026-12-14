@@ -104,7 +104,7 @@ func validateCmd() *cobra.Command {
 		GroupID: groupInspect,
 		Short:   "Validate the workspace and every service manifest",
 		RunE: func(*cobra.Command, []string) error {
-			lw, err := load.Workspace(workspaceFile)
+			lw, err := load.WorkspaceWith(workspaceFile, loadOpts)
 			if err != nil {
 				return err
 			}
@@ -297,12 +297,16 @@ func statusCmd() *cobra.Command {
 		GroupID: groupRun,
 		Short:   "Show the deployments, pods and services of the active flow",
 		RunE: func(*cobra.Command, []string) error {
-			lw, err := load.Workspace(workspaceFile)
+			lw, err := load.File(workspaceFile)
 			if err != nil {
 				return err
 			}
 			cl := execx.Cluster{Name: lw.Workspace.Cluster.Name}
-			if !cl.Exists() {
+			exists, err := cl.Exists()
+			if err != nil {
+				return err
+			}
+			if !exists {
 				fmt.Printf("cluster '%s' does not exist (run 'envyard up')\n", cl.Name)
 				return errSilent
 			}
@@ -322,7 +326,7 @@ func downCmd() *cobra.Command {
 		GroupID: groupRun,
 		Short:   "Delete the kind cluster (and everything in it)",
 		RunE: func(*cobra.Command, []string) error {
-			lw, err := load.Workspace(workspaceFile)
+			lw, err := load.File(workspaceFile)
 			if err != nil {
 				return err
 			}

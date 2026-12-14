@@ -131,7 +131,7 @@ func envSecrets(lw *model.LoadedWorkspace, p *plan.Plan) []string {
 }
 
 // putSecrets gives the cluster the values that the environment variables refer to.
-func (e *Engine) putSecrets(cl execx.Cluster, p *plan.Plan, work string, templates map[string]string) error {
+func (e *Engine) putSecrets(cl execx.Cluster, namespace k8s.Object, work string, templates map[string]string) error {
 	if len(templates) == 0 {
 		return nil
 	}
@@ -143,7 +143,7 @@ func (e *Engine) putSecrets(cl execx.Cluster, p *plan.Plan, work string, templat
 	if err != nil {
 		return err
 	}
-	if err := applyTo(cl, filepath.Join(work, "namespace.yaml"), []k8s.Object{k8s.NamespaceObject(p.Flow)}); err != nil {
+	if err := applyTo(cl, filepath.Join(work, "namespace.yaml"), []k8s.Object{namespace}); err != nil {
 		return err
 	}
 	return cl.ApplySecret([]byte(y))
@@ -186,6 +186,7 @@ func (e *Engine) deploy(lw *model.LoadedWorkspace, p *plan.Plan, skipBuild bool,
 	var (
 		runtimeImage, resources string
 		objs                    []k8s.Object
+		buildID                 = strconv.FormatInt(time.Now().UnixMilli(), 10)
 	)
 	steps := []struct {
 		name string
@@ -193,8 +194,14 @@ func (e *Engine) deploy(lw *model.LoadedWorkspace, p *plan.Plan, skipBuild bool,
 	}{
 		{StageCluster, func() error { return e.cluster(lw, cl, p.Flow) }},
 		{StageImages, func() (err error) { runtimeImage, err = e.images(lw, cl, p, skipBuild); return err }},
-		{StageNamespace, func() error { return e.namespace(cl, p.Flow) }},
-		{StageApply, func() (err error) { resources, objs, err = e.apply(lw, cl, p, runtimeImage, timeout); return err }},
+		{StageNamespace, func() (err error) {
+			objs, err = render.Render(lw, p, render.Options{BuildID: buildID, RuntimeImage: runtimeImage})
+			if err != nil {
+				return err
+			}
+			return e.namespace(cl, objs[0])
+		}},
+		{StageApply, func() (err error) { resources, err = e.apply(lw, cl, p, objs, buildID, timeout); return err }},
 		{StageRollout, func() error { return e.rollouts(cl, objs, timeout) }},
 	}
 	for i, s := range steps {
@@ -242,8 +249,8 @@ func (e *Engine) Down(lw *model.LoadedWorkspace) (bool, error) {
 	}
 	defer release()
 	cl := execx.Cluster{Name: lw.Workspace.Cluster.Name}
-	if !cl.Exists() {
-		return false, nil
+	if exists, err := cl.Exists(); err != nil || !exists {
+		return false, err
 	}
 	return true, cl.Delete()
 }
@@ -259,7 +266,11 @@ func (e *Engine) cluster(lw *model.LoadedWorkspace, cl execx.Cluster, flow strin
 			return err
 		}
 	}
-	if cl.Exists() {
+	exists, err := cl.Exists()
+	if err != nil {
+		return err
+	}
+	if exists {
 		fmt.Fprintf(e.out(), "  reusing kind cluster '%s'\n", cl.Name)
 	} else {
 		work, err := e.work(lw, flow)
@@ -316,30 +327,41 @@ func (e *Engine) images(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Pla
 	return runtimeImage, nil
 }
 
-func (e *Engine) namespace(cl execx.Cluster, flow string) error {
-	if active := cl.ActiveFlow(); active != "" && active != flow {
-		fmt.Fprintf(e.out(), "  flow '%s' is active; replacing it (one flow per cluster for now)\n", active)
-		return cl.DeleteNamespace()
+// namespace makes room for a flow: what is there stays only if the flow is the same and is made of the same things.
+func (e *Engine) namespace(cl execx.Cluster, want k8s.Object) error {
+	flow, shape := cl.Active()
+	why := replaces(flow, shape, want)
+	if why == "" {
+		return nil
 	}
-	return nil
+	fmt.Fprintf(e.out(), "  %s\n", why)
+	return cl.DeleteNamespace()
 }
 
-func (e *Engine) apply(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan, runtimeImage, timeout string) (string, []k8s.Object, error) {
-	buildID := strconv.FormatInt(time.Now().UnixMilli(), 10)
-	objs, err := render.Render(lw, p, render.Options{BuildID: buildID, RuntimeImage: runtimeImage})
-	if err != nil {
-		return "", nil, err
+// replaces says why the active flow cannot stay, or "".
+func replaces(flow, shape string, want k8s.Object) string {
+	switch {
+	case flow == "":
+		return ""
+	case flow != k8s.Annotation(want, k8s.AnnotationFlow):
+		return fmt.Sprintf("flow '%s' is active; replacing it (one flow per cluster for now)", flow)
+	case shape != k8s.Annotation(want, k8s.AnnotationShape):
+		return fmt.Sprintf("flow '%s' has other services or infrastructure than the last time; starting it from scratch", flow)
 	}
+	return ""
+}
+
+func (e *Engine) apply(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan, objs []k8s.Object, buildID, timeout string) (string, error) {
 	templates := render.TakeSecrets(objs, buildID)
 	work, err := e.work(lw, p.Flow)
 	if err != nil {
-		return "", nil, err
+		return "", err
 	}
-	if err := e.logins(lw, cl, p, work); err != nil {
-		return "", nil, err
+	if err := e.logins(lw, cl, p, objs[0], work); err != nil {
+		return "", err
 	}
-	if err := e.putSecrets(cl, p, work, templates); err != nil {
-		return "", nil, err
+	if err := e.putSecrets(cl, objs[0], work, templates); err != nil {
+		return "", err
 	}
 	needs := func(cap string) bool { _, ok := p.Infra[cap]; return ok }
 	first := append([]string{"s3", model.Kafka, model.RabbitMQ, model.SQS, model.Consul, "cratedb"}, model.SortedKeys(lw.Workspace.Infra)...)
@@ -348,17 +370,17 @@ func (e *Engine) apply(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan
 		// would not find its buckets or schemas
 		base := render.Base(objs)
 		if err := applyTo(cl, filepath.Join(work, "base.yaml"), base); err != nil {
-			return "", nil, err
+			return "", err
 		}
 		if err := e.rollouts(cl, base, timeout); err != nil {
-			return "", nil, err
+			return "", err
 		}
 		if err := e.prepare(lw, cl, p); err != nil {
-			return "", nil, err
+			return "", err
 		}
 	}
 	resources := filepath.Join(work, "resources.yaml")
-	return resources, objs, applyTo(cl, resources, objs)
+	return resources, applyTo(cl, resources, objs)
 }
 
 func applyTo(cl execx.Cluster, file string, objs []k8s.Object) error {
@@ -658,7 +680,7 @@ func (e *Engine) checkPublished(p *plan.Plan, local bool) error {
 
 // logins gives the cluster, which runs on this machine, the docker logins it needs to pull the published images of
 // the plan: only those of their registries.
-func (e *Engine) logins(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan, work string) error {
+func (e *Engine) logins(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan, namespace k8s.Object, work string) error {
 	var images []string
 	for _, s := range p.Services {
 		if s.Mode == plan.Image {
@@ -681,7 +703,7 @@ func (e *Engine) logins(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Pla
 	if err != nil {
 		return err
 	}
-	if err := applyTo(cl, filepath.Join(work, "namespace.yaml"), []k8s.Object{k8s.NamespaceObject(p.Flow)}); err != nil {
+	if err := applyTo(cl, filepath.Join(work, "namespace.yaml"), []k8s.Object{namespace}); err != nil {
 		return err
 	}
 	if err := cl.ApplySecret([]byte(secret)); err != nil {
@@ -848,6 +870,7 @@ func (e *Engine) run(lw *model.LoadedWorkspace, fl *flowyard.Flow, p *plan.Plan,
 	if _, ok := p.Infra[model.Consul]; ok {
 		kv, err := e.consulKV(lw, p)
 		if err != nil {
+			e.done(fl.Name, StageRun, err)
 			return runner.Result{}, err
 		}
 		clean.Consul = &runtime.ConsulRequest{KV: kv}

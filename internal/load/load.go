@@ -37,8 +37,8 @@ type Options struct {
 // Workspace reads a workspace file and every service manifest it references.
 func Workspace(file string) (*model.LoadedWorkspace, error) { return WorkspaceWith(file, Options{}) }
 
-// WorkspaceWith reads a workspace, cloning git services into .envyard/repos and applying overrides.
-func WorkspaceWith(file string, opt Options) (*model.LoadedWorkspace, error) {
+// File reads only the workspace file, without its services: enough for what only needs the cluster.
+func File(file string) (*model.LoadedWorkspace, error) {
 	abs, err := filepath.Abs(file)
 	if err != nil {
 		return nil, err
@@ -55,7 +55,16 @@ func WorkspaceWith(file string, opt Options) (*model.LoadedWorkspace, error) {
 		return nil, model.Errorf("%s: 'name' is required", abs)
 	}
 
-	lw := &model.LoadedWorkspace{File: abs, Workspace: &ws, Services: map[string]*model.LoadedService{}}
+	return &model.LoadedWorkspace{File: abs, Workspace: &ws, Services: map[string]*model.LoadedService{}}, nil
+}
+
+// WorkspaceWith reads a workspace, cloning git services into .envyard/repos and applying overrides.
+func WorkspaceWith(file string, opt Options) (*model.LoadedWorkspace, error) {
+	lw, err := File(file)
+	if err != nil {
+		return nil, err
+	}
+	ws := lw.Workspace
 	for _, k := range append(model.SortedKeys(opt.Refs), model.SortedKeys(opt.Paths)...) {
 		if _, ok := ws.Services[k]; !ok {
 			return nil, model.Errorf("'%s' is not in the workspace catalog (known: %s)", k, strings.Join(model.SortedKeys(ws.Services), ", "))
@@ -117,7 +126,7 @@ func serviceDir(lw *model.LoadedWorkspace, name string, ref model.ServiceRef, op
 		if err != nil {
 			return "", "", false, err
 		}
-		co, err := gitcache.Get(filepath.Join(repos, name), ref.Repo, want)
+		co, err := gitcache.Get(gitcache.Dir(repos, name, want), ref.Repo, want)
 		if err != nil {
 			return "", "", false, model.Errorf("services.%s: %v", name, err)
 		}

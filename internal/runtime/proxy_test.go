@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bufio"
 	"io"
 	"net"
 	"net/http"
@@ -153,5 +154,73 @@ func TestProxyRefusesWhatItCannotKeep(t *testing.T) {
 	}
 	if len(sizes) != 1 || sizes[0] != maxRequest {
 		t.Errorf("the service got %v", sizes)
+	}
+}
+
+func front(t *testing.T, h http.HandlerFunc) (*Proxy, string) {
+	t.Helper()
+	backend := httptest.NewServer(h)
+	p, _ := NewProxy(backend.URL)
+	f := httptest.NewServer(p.Handler())
+	t.Cleanup(func() { f.CloseClientConnections(); f.Close(); backend.CloseClientConnections(); backend.Close() })
+	return p, f.URL
+}
+
+func TestProxyStreamsEvents(t *testing.T) {
+	p, url := front(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		io.WriteString(w, "data: 1\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	})
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Get(url + "/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b := make([]byte, 7)
+	if _, err := io.ReadFull(resp.Body, b); err != nil || string(b) != "data: 1" {
+		t.Fatalf("got %q, %v", b, err)
+	}
+	if p.records[0].Status != 200 {
+		t.Errorf("record = %+v", p.records[0])
+	}
+}
+
+func TestProxyCarriesWebSockets(t *testing.T) {
+	p, url := front(t, func(w http.ResponseWriter, r *http.Request) {
+		c, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(5 * time.Second))
+		rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+		rw.Flush()
+		b := make([]byte, 4)
+		io.ReadFull(rw, b)
+		rw.WriteString("re:" + string(b))
+		rw.Flush()
+	})
+	c, err := net.Dial("tcp", strings.TrimPrefix(url, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	io.WriteString(c, "GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+	br := bufio.NewReader(c)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("%+v, %v", resp, err)
+	}
+	io.WriteString(c, "ping")
+	b := make([]byte, 7)
+	if _, err := io.ReadFull(br, b); err != nil || string(b) != "re:ping" {
+		t.Fatalf("got %q, %v", b, err)
+	}
+	if p.records[0].Status != http.StatusSwitchingProtocols {
+		t.Errorf("record = %+v", p.records[0])
 	}
 }

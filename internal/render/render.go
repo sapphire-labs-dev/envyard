@@ -2,6 +2,7 @@
 package render
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -35,9 +36,33 @@ type Options struct {
 	RuntimeImage string
 }
 
-// Render builds every object of the plan.
+// Render builds every object of the plan. The first one is the namespace.
 func Render(lw *model.LoadedWorkspace, p *plan.Plan, opt Options) ([]k8s.Object, error) {
-	out := []k8s.Object{k8s.NamespaceObject(p.Flow)}
+	out, err := objects(lw, p, opt)
+	if err != nil {
+		return nil, err
+	}
+	return append([]k8s.Object{k8s.NamespaceObject(p.Flow, shape(lw.Root(), out))}, out...), nil
+}
+
+// shape identifies what cannot change by applying the objects over those of another run: which ones there are (what is
+// no longer needed would keep running, and reading messages) and the infrastructure (a database that is up does not run
+// its initialization again). The workspace is part of it: another one may have a flow with the same name.
+func shape(root string, objs []k8s.Object) string {
+	h := sha256.New()
+	fmt.Fprintln(h, root)
+	for _, o := range objs {
+		fmt.Fprintln(h, k8s.Kind(o), k8s.Name(o))
+		if k8s.Role(o) == "infra" {
+			b, _ := json.Marshal(o) // the keys are sorted
+			fmt.Fprintln(h, string(b))
+		}
+	}
+	return fmt.Sprintf("%x", h.Sum(nil)[:8])
+}
+
+func objects(lw *model.LoadedWorkspace, p *plan.Plan, opt Options) ([]k8s.Object, error) {
+	var out []k8s.Object
 	if opt.RuntimeImage != "" {
 		out = append(out, agent(opt.RuntimeImage, p.Infra, consulServices(lw, p))...)
 	}
@@ -89,9 +114,7 @@ func Render(lw *model.LoadedWorkspace, p *plan.Plan, opt Options) ([]k8s.Object,
 func Base(objs []k8s.Object) []k8s.Object {
 	var out []k8s.Object
 	for _, o := range objs {
-		meta, _ := o["metadata"].(k8s.Object)
-		labels, _ := meta["labels"].(k8s.Object)
-		switch labels[k8s.LabelRole] {
+		switch k8s.Role(o) {
 		case "service", "mock", "proxy":
 		default:
 			out = append(out, o)

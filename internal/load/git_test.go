@@ -140,6 +140,22 @@ func TestGitCatalog(t *testing.T) {
 	}
 }
 
+// The UI reads the workspace while a run builds another ref of the same service.
+func TestARefDoesNotChangeTheFilesOfAnother(t *testing.T) {
+	wsFile, _ := gitWorkspace(t)
+	feature, err := load.WorkspaceWith(wsFile, load.Options{Refs: map[string]string{"payments": "feature-x"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := load.Workspace(wsFile); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(feature.Services["payments"].Dir, "api", "openapi.yaml"))
+	if err != nil || !strings.Contains(string(b), "required: [orderRef, total]") {
+		t.Errorf("the files are no longer those of feature-x: %v", err)
+	}
+}
+
 func TestGitCatalogErrors(t *testing.T) {
 	wsFile, repos := gitWorkspace(t)
 	_, err := load.WorkspaceWith(wsFile, load.Options{Refs: map[string]string{"payments": "nope"}})

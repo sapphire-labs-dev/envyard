@@ -28,6 +28,7 @@ type Record struct {
 	Caller      string    `json:"caller,omitempty"` // filled by the agent from the pod IP
 	Status      int       `json:"status"`
 	RequestBody string    `json:"requestBody,omitempty"`
+	RequestCut  bool      `json:"requestCut,omitempty"` // RequestBody is only the start of it
 	// RequestHeaders has repeated headers joined with ", ".
 	RequestHeaders map[string]string `json:"requestHeaders,omitempty"`
 	ResponseBody   string            `json:"responseBody,omitempty"`

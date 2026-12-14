@@ -4,6 +4,7 @@ package execx
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -73,18 +74,18 @@ type Cluster struct{ Name string }
 // Context is the kubectl context kind creates for the cluster.
 func (c Cluster) Context() string { return "kind-" + c.Name }
 
-// Exists reports whether kind knows the cluster.
-func (c Cluster) Exists() bool {
+// Exists reports whether kind knows the cluster. Not being able to tell is an error: the cluster may be there.
+func (c Cluster) Exists() (bool, error) {
 	out, ok := Capture("kind", "get", "clusters")
 	if !ok {
-		return false
+		return false, model.Errorf("cannot list the kind clusters; is Docker running? (%s)", cut(out, 300))
 	}
 	for _, l := range strings.Split(out, "\n") {
 		if strings.TrimSpace(l) == c.Name {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // Create creates the cluster from a kind config file and waits for its control plane.
@@ -97,12 +98,18 @@ func (c Cluster) Delete() error { return Run("", "kind", "delete", "cluster", "-
 
 // ActiveFlow is the flow deployed in the namespace ("" if none).
 func (c Cluster) ActiveFlow() string {
-	out, ok := Capture("kubectl", "--context", c.Context(), "get", "namespace", k8s.Namespace,
-		"-o", `jsonpath={.metadata.annotations.envyard\.io/flow}`)
-	if !ok {
-		return ""
+	flow, _ := c.Active()
+	return flow
+}
+
+// Active is the flow deployed in the namespace ("" if none) and its shape (see render.Render).
+func (c Cluster) Active() (flow, shape string) {
+	out, ok := c.kubectl("get", "namespace", k8s.Namespace, "-o", "json")
+	var ns k8s.Object
+	if !ok || json.Unmarshal([]byte(out), &ns) != nil {
+		return "", ""
 	}
-	return out
+	return k8s.Annotation(ns, k8s.AnnotationFlow), k8s.Annotation(ns, k8s.AnnotationShape)
 }
 
 // DeleteNamespace deletes the namespace of the active flow and waits until it is gone. Its pods get a second to stop:

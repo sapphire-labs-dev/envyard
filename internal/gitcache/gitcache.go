@@ -2,11 +2,13 @@
 package gitcache
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -35,6 +37,18 @@ func NewRun() {
 	defer mu.Unlock()
 	fetched = map[string]bool{}
 }
+
+// Dir is the folder of a ref of a service: each one has its own, so that reading one does not change the files of
+// another that is being built or tested.
+func Dir(repos, service, ref string) string {
+	if ref == "" {
+		return filepath.Join(repos, service)
+	}
+	sum := sha256.Sum256([]byte(ref)) // refs that differ only in what is replaced, or in case
+	return filepath.Join(repos, fmt.Sprintf("%s@%.40s-%x", service, unsafe.ReplaceAllString(ref, "_"), sum[:4]))
+}
+
+var unsafe = regexp.MustCompile(`[^A-Za-z0-9._-]`)
 
 // Get clones url into dir (or fetches it, once per process) and checks out ref: a branch of the remote,
 // a tag or a commit. An empty ref means the remote's default branch.

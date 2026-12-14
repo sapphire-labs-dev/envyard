@@ -61,7 +61,6 @@ func (o own) Resources([]string) []k8s.Object {
 	d := k8s.Deployment(o.name, "infra", o.name, c, volumes, nil)
 	pod := d["spec"].(k8s.Object)["template"].(k8s.Object)["spec"].(k8s.Object)
 	pod["imagePullSecrets"] = []any{k8s.Object{"name": k8s.PullSecret}}
-	pod["enableServiceLinks"] = false // NAME_PORT=tcp://... would be taken by images that read NAME_PORT
 	svc := k8s.Service(o.name, "infra", o.name, o.spec.Port, o.spec.Port, 0)
 	spec := svc["spec"].(k8s.Object)
 	for _, p := range o.spec.MorePorts {

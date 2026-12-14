@@ -322,5 +322,5 @@ func (c *AgentClient) Objects(bucket, key string) ([]runtime.Object, error) {
 
 // Reset cleans databases, Redis and Kafka consumer lag.
 func (c *AgentClient) Reset(req runtime.ResetRequest) error {
-	return c.do(http.MethodPost, "/reset", req, nil)
+	return c.doFor(runtime.ResetTimeout*2+callTimeout, http.MethodPost, "/reset", req, nil)
 }

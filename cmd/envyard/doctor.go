@@ -93,7 +93,9 @@ func doctorCmd() *cobra.Command {
 						}
 					}
 					cl := execx.Cluster{Name: lw.Workspace.Cluster.Name}
-					if cl.Exists() {
+					if exists, err := cl.Exists(); err != nil {
+						d.fail("cluster", err.Error())
+					} else if exists {
 						flow := cl.ActiveFlow()
 						if flow == "" {
 							flow = "no flow deployed"

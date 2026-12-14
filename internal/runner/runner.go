@@ -592,6 +592,10 @@ func (r *Runner) check(st flowyard.Step, resp *runtime.HTTPResult, vars jsonmatc
 				near = append(near, fmt.Sprintf("%s %s came from [%s], not [%s]", rec.Method, rec.Path, callerName(rec), st.Service))
 				continue
 			}
+			if rec.RequestCut && st.HasBody {
+				near = append(near, fmt.Sprintf("%s %s has a body over 1 MB, which cannot be compared; check it without 'with'", rec.Method, rec.Path))
+				continue
+			}
 			d, captured := diff(st, rec.RequestHeaders, rec.RequestBody, "request", vars)
 			if d == "" {
 				return "", captured, nil

@@ -35,9 +35,9 @@ services:                 # name -> where its envyard.yaml lives
 ```
 
 - `path`: a folder relative to the workspace file.
-- `repo` (with optional `ref` and `dir`): Envyard clones it into `.envyard/repos/<service>`, fetching
-  once per run (offline, it uses the cached clone with a warning), and checks out `ref`: a branch, a
-  tag or a commit; the default is the remote's default branch. `dir` is the service folder inside the
+- `repo` (with optional `ref` and `dir`): Envyard clones it into `.envyard/repos/`, with a folder for each
+  service and `ref`, fetching once per run (offline, it uses the cached clone with a warning), and checks out `ref`: a
+  branch, a tag or a commit; the default is the remote's default branch. `dir` is the service folder inside the
   repository (monorepos). The manifest, the contracts and, with `--local`, the build all come from
   that checkout.
 - `version`: the tag of the published image to run, e.g. `1.4.2` or `6.0.1-SNAPSHOT`. `ref` chooses the manifest and the
@@ -618,10 +618,12 @@ says what is using it. Workspaces with another `cluster.name` (and `cluster.host
 ### Reuse and reset
 
 - Every scenario of a `@flow` shares the same environment.
+- The environment stays up after a run. Running the same flow again keeps it, with its data, and replaces only what
+  changed in the services. If the flow now has other services, mocks or infrastructure, it starts from scratch.
 - Flows and scenarios run one at a time. A failed scenario does not stop the next one, and a flow that cannot be
   deployed (e.g. a service that does not build) counts as failed and the next flow runs.
 - `@reset` (on the file or a scenario) or `--reset` cleans state before the scenario, without
-  recreating anything:
+  recreating anything. The messages go first, so that no service writes to a database that was just emptied:
   - Postgres and MySQL: `TRUNCATE` (`RESTART IDENTITY CASCADE` on Postgres) on every table of every database of the flow,
     except migration history (Flyway, Liquibase, `schema_migrations`);
   - MongoDB: deletes every document of every collection, except those of Mongock. Indexes stay;
@@ -727,5 +729,8 @@ date fail before anything runs.
 - An **agent** inside the cluster performs the actions, reads Kafka, runs SQL, resets state and
   gathers the proxies' recordings. The CLI talks only to it, through `kubectl port-forward`.
 - The proxy keeps each request and response in memory: requests over 16 MB get a `413`, and a response reaches the caller
-  only when it is complete, so endless ones (server-sent events) do not work through it.
+  only when it is complete. WebSockets and server-sent events go through as they come, without their content in the
+  recording. Of each body, the recording has up to 1 MB. gRPC does not go through the proxy.
+- The response of a `When` is checked as the service sent it: a redirect is not followed. It may have up to 16 MB.
+- Kafka is read like a consumer with `read_committed`: a message counts when its transaction is committed.
 - Proxy and agent are the same small Go binary, `envyard-runtime`.

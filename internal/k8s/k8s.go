@@ -24,18 +24,20 @@ const (
 	LabelRole = "envyard.io/role"
 	// AnnotationFlow, on the namespace, names the deployed flow.
 	AnnotationFlow = "envyard.io/flow"
+	// AnnotationShape, on the namespace, identifies what the flow is made of (see render.Shape).
+	AnnotationShape = "envyard.io/shape"
 	// PullSecret has the registry logins that pods of published images pull with.
 	PullSecret = "envyard-registries"
 	// FlowSecret has the environment variables of the pods that come from {{secret.NAME}}.
 	FlowSecret = "envyard-secrets"
 )
 
-// NamespaceObject is the namespace that holds a flow, annotated with the flow name.
-func NamespaceObject(flow string) Object {
+// NamespaceObject is the namespace that holds a flow, annotated with its name and its shape.
+func NamespaceObject(flow, shape string) Object {
 	return Object{
 		"apiVersion": "v1",
 		"kind":       "Namespace",
-		"metadata":   Object{"name": Namespace, "annotations": Object{AnnotationFlow: flow}},
+		"metadata":   Object{"name": Namespace, "annotations": Object{AnnotationFlow: flow, AnnotationShape: shape}},
 	}
 }
 
@@ -87,7 +89,9 @@ func Deployment(name, role, selectorName string, container Object, volumes []any
 	if len(podAnnotations) > 0 {
 		podMeta["annotations"] = podAnnotations
 	}
-	podSpec := Object{"containers": []any{container}}
+	podSpec := Object{"containers": []any{container},
+		// without this, a pod gets REDIS_PORT=tcp://... for each Service, and an app that reads REDIS_PORT would take it
+		"enableServiceLinks": false}
 	if len(volumes) > 0 {
 		podSpec["volumes"] = volumes
 	}
@@ -186,5 +190,21 @@ func Kind(o Object) string { s, _ := o["kind"].(string); return s }
 func Name(o Object) string {
 	m, _ := o["metadata"].(Object)
 	s, _ := m["name"].(string)
+	return s
+}
+
+// Role returns an object's role: "service", "mock", "infra"... or "" for those without one.
+func Role(o Object) string {
+	m, _ := o["metadata"].(Object)
+	labels, _ := m["labels"].(Object)
+	s, _ := labels[LabelRole].(string)
+	return s
+}
+
+// Annotation returns an annotation of an object.
+func Annotation(o Object, name string) string {
+	m, _ := o["metadata"].(Object)
+	notes, _ := m["annotations"].(Object)
+	s, _ := notes[name].(string)
 	return s
 }

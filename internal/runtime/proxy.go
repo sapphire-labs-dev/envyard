@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -19,9 +20,10 @@ import (
 )
 
 const (
-	maxBody    = 1 << 20  // bodies kept per record
-	maxRequest = 16 << 20 // the proxy keeps a request in memory
-	maxRecords = 2000
+	maxBody     = 1 << 20  // bodies kept per record
+	maxRequest  = 16 << 20 // the proxy keeps a request in memory
+	maxResponse = 16 << 20 // of the trigger of a scenario
+	maxRecords  = 2000
 )
 
 // Proxy forwards every request to Target and records it.
@@ -56,6 +58,11 @@ func (p *Proxy) Handler() http.Handler {
 	rp.ModifyResponse = func(resp *http.Response) error {
 		rec, _ := resp.Request.Context().Value(recordKey{}).(*Record)
 		if rec == nil {
+			return nil
+		}
+		if endless(resp) { // it goes through as it comes
+			rec.Status = resp.StatusCode
+			p.add(*rec)
 			return nil
 		}
 		body, err := io.ReadAll(resp.Body)
@@ -98,6 +105,7 @@ func (p *Proxy) Handler() http.Handler {
 			Path:        r.URL.RequestURI(),
 			RemoteIP:    host,
 			RequestBody: truncate(body),
+			RequestCut:  len(body) > maxBody,
 
 			RequestHeaders: flatten(r.Header),
 		}
@@ -121,6 +129,12 @@ func (p *Proxy) Handler() http.Handler {
 		}
 		rp.ServeHTTP(w, r.WithContext(contextWith(r, rec)))
 	})
+}
+
+// endless tells the responses that do not end by themselves: WebSockets and server-sent events.
+func endless(resp *http.Response) bool {
+	kind, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	return resp.StatusCode == http.StatusSwitchingProtocols || kind == "text/event-stream"
 }
 
 // AdminHandler serves GET/DELETE /records and GET /health.

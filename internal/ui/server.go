@@ -158,14 +158,16 @@ func (s *Server) plan(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) cluster(w http.ResponseWriter, _ *http.Request) {
-	lw, err := load.Workspace(s.cfg.WorkspaceFile)
+	lw, err := load.File(s.cfg.WorkspaceFile) // the browser asks this all the time
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
 	cl := execx.Cluster{Name: lw.Workspace.Cluster.Name}
 	out := map[string]any{"name": cl.Name, "problems": engine.CheckTools(nil)}
-	if exists := cl.Exists(); exists {
+	if exists, err := cl.Exists(); err != nil {
+		out["exists"], out["problems"] = false, append(engine.CheckTools(nil), err.Error())
+	} else if exists {
 		out["exists"] = true
 		out["activeFlow"] = cl.ActiveFlow()
 	} else {

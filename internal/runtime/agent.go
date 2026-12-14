@@ -57,8 +57,10 @@ func NewAgent(namespace string, kafka []string) *Agent {
 		Namespace: namespace,
 		Kafka:     kafka,
 		http:      &http.Client{Timeout: 30 * time.Second},
-		actions:   &http.Client{},
-		marks:     map[string]map[int32]int64{},
+		actions: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse // the redirect is the response that a scenario checks
+		}},
+		marks: map[string]map[int32]int64{},
 	}
 	a.listPods = a.pods
 	return a
@@ -146,9 +148,17 @@ func (a *Agent) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if errors.Is(err, context.DeadlineExceeded) {
 		fail(w, http.StatusGatewayTimeout, fmt.Errorf("%s %s: the response did not end after %s", act.Method, url, act.Timeout()))
+		return
+	}
+	if err != nil {
+		fail(w, http.StatusBadGateway, fmt.Errorf("%s %s: the response was cut: %w", act.Method, url, err))
+		return
+	}
+	if len(b) > maxResponse {
+		fail(w, http.StatusBadGateway, fmt.Errorf("%s %s: the response has more than %d MB", act.Method, url, maxResponse>>20))
 		return
 	}
 	writeJSON(w, http.StatusOK, HTTPResult{Status: resp.StatusCode, Headers: flatten(resp.Header), Body: string(b)})
@@ -158,7 +168,8 @@ func (a *Agent) client(opts ...kgo.Opt) (*kgo.Client, error) {
 	if len(a.Kafka) == 0 {
 		return nil, errors.New("this flow has no Kafka")
 	}
-	return kgo.NewClient(append([]kgo.Opt{kgo.SeedBrokers(a.Kafka...), kgo.AllowAutoTopicCreation()}, opts...)...)
+	return kgo.NewClient(append([]kgo.Opt{kgo.SeedBrokers(a.Kafka...), kgo.AllowAutoTopicCreation(),
+		kgo.FetchIsolationLevel(kgo.ReadCommitted())}, opts...)...)
 }
 
 func (a *Agent) handleProduce(w http.ResponseWriter, r *http.Request) {
@@ -189,13 +200,22 @@ func (a *Agent) handleProduce(w http.ResponseWriter, r *http.Request) {
 
 // endOffsets returns the current end offset of every partition of the topics (missing topics are omitted).
 func (a *Agent) endOffsets(ctx context.Context, topics []string) (map[string]map[int32]int64, error) {
+	return a.offsets(ctx, topics, (*kadm.Client).ListEndOffsets)
+}
+
+// stableOffsets are the end offsets without the transactions that are still open.
+func (a *Agent) stableOffsets(ctx context.Context, topics []string) (map[string]map[int32]int64, error) {
+	return a.offsets(ctx, topics, (*kadm.Client).ListCommittedOffsets)
+}
+
+func (a *Agent) offsets(ctx context.Context, topics []string,
+	list func(*kadm.Client, context.Context, ...string) (kadm.ListedOffsets, error)) (map[string]map[int32]int64, error) {
 	cl, err := a.client()
 	if err != nil {
 		return nil, err
 	}
 	defer cl.Close()
-	adm := kadm.NewClient(cl)
-	ends, err := adm.ListEndOffsets(ctx, topics...)
+	ends, err := list(kadm.NewClient(cl), ctx, topics...)
 	if err != nil {
 		return nil, err
 	}
@@ -239,7 +259,7 @@ func (a *Agent) handleMessages(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
-	ends, err := a.endOffsets(ctx, []string{topic})
+	ends, err := a.stableOffsets(ctx, []string{topic})
 	if err != nil {
 		fail(w, http.StatusBadGateway, err)
 		return
@@ -248,45 +268,81 @@ func (a *Agent) handleMessages(w http.ResponseWriter, r *http.Request) {
 	marks := a.marks[topic]
 	a.mu.Unlock()
 
-	start := map[int32]kgo.Offset{}
-	remaining := map[int32]int64{}
+	parts := map[int32]span{}
 	for p, end := range ends[topic] {
 		from := marks[p] // 0 when the partition (or topic) appeared after the mark
 		if end > from {
-			start[p] = kgo.NewOffset().At(from)
-			remaining[p] = end
+			parts[p] = span{from, end}
 		}
 	}
-	msgs := []Message{}
-	if len(start) == 0 {
-		writeJSON(w, http.StatusOK, msgs)
-		return
-	}
-	cl, err := a.client(kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: start}))
+	recs, err := a.read(ctx, topic, parts)
 	if err != nil {
 		fail(w, http.StatusBadGateway, err)
 		return
 	}
-	defer cl.Close()
-	for len(remaining) > 0 && ctx.Err() == nil {
-		fetches := cl.PollFetches(ctx)
-		fetches.EachRecord(func(rec *kgo.Record) {
-			if end, ok := remaining[rec.Partition]; ok && rec.Offset < end {
-				value, err := a.decode(ctx, rec.Topic, rec.Value)
-				problem := ""
-				if err != nil {
-					problem = err.Error()
-				}
-				msgs = append(msgs, Message{Topic: rec.Topic, Partition: rec.Partition, Offset: rec.Offset,
-					Key: string(rec.Key), Value: value, Error: problem, Headers: headersText(rec.Headers), Time: rec.Timestamp})
-				if rec.Offset+1 >= end {
-					delete(remaining, rec.Partition)
-				}
-			}
-		})
+	msgs := []Message{}
+	for _, rec := range recs {
+		value, err := a.decode(ctx, rec.Topic, rec.Value)
+		problem := ""
+		if err != nil {
+			problem = err.Error()
+		}
+		msgs = append(msgs, Message{Topic: rec.Topic, Partition: rec.Partition, Offset: rec.Offset,
+			Key: string(rec.Key), Value: value, Error: problem, Headers: headersText(rec.Headers), Time: rec.Timestamp})
 	}
 	a.mocks.tag(msgs)
 	writeJSON(w, http.StatusOK, msgs)
+}
+
+// span is a range of offsets of a partition, without its end.
+type span struct{ from, end int64 }
+
+// readIdle is how long a read goes on without anything new: the last offsets of a partition may have nothing to give.
+const readIdle = 5 * time.Second
+
+// read returns the messages in some ranges of a topic. Those of a transaction that was rolled back, or that is still
+// open, are not there: no consumer gets them.
+func (a *Agent) read(ctx context.Context, topic string, parts map[int32]span) ([]*kgo.Record, error) {
+	if len(parts) == 0 {
+		return nil, nil
+	}
+	start, left := map[int32]kgo.Offset{}, map[int32]int64{}
+	for p, s := range parts {
+		start[p], left[p] = kgo.NewOffset().At(s.from), s.end
+	}
+	// a transaction ends with a control record: without them, the end would never be seen
+	cl, err := a.client(kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: start}), kgo.KeepControlRecords())
+	if err != nil {
+		return nil, err
+	}
+	defer cl.Close()
+	var out []*kgo.Record
+	for len(left) > 0 {
+		poll, cancel := context.WithTimeout(ctx, readIdle)
+		fetches := cl.PollFetches(poll)
+		cancel()
+		for _, f := range fetches.Errors() {
+			if !errors.Is(f.Err, context.DeadlineExceeded) && !errors.Is(f.Err, context.Canceled) {
+				return nil, fmt.Errorf("read %s: %w", topic, f.Err)
+			}
+		}
+		if fetches.NumRecords() == 0 {
+			return out, ctx.Err()
+		}
+		fetches.EachRecord(func(rec *kgo.Record) {
+			end, ok := left[rec.Partition]
+			if !ok {
+				return
+			}
+			if rec.Offset < end && !rec.Attrs.IsControl() {
+				out = append(out, rec)
+			}
+			if rec.Offset+1 >= end {
+				delete(left, rec.Partition)
+			}
+		})
+	}
+	return out, nil
 }
 
 func (a *Agent) handleRecords(w http.ResponseWriter, r *http.Request) {
