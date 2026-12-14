@@ -1,0 +1,23 @@
+apiVersion: envyard.io/v1alpha1
+kind: Service
+name: devices
+
+image:
+  build:
+    type: dockerfile
+    context: app
+    dockerfile: app/Dockerfile
+
+port: 8080
+health: /health
+resources: { memory: 64Mi }
+
+provides:
+  http:
+    openapi: openapi.yaml
+
+requires:
+  infra:
+    consul:
+      env:
+        CONSUL_URL: "{{url}}"

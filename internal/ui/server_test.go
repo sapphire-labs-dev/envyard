@@ -118,3 +118,15 @@ func TestListsAreNeverNull(t *testing.T) {
 		t.Errorf("null in workspace JSON: %s", w.Body)
 	}
 }
+
+func TestOtherPagesAndFilesStayOut(t *testing.T) {
+	h := server(t)
+	if got := do(h, "GET", "/", "", nil).Header().Get("Content-Security-Policy"); !strings.Contains(got, "frame-ancestors 'self'") {
+		t.Errorf("another page could show the app in a frame: %q", got)
+	}
+	for _, id := range []string{"nope", "..%2F..%2Fdist%2Findex", "..%5C..%5Cdist%5Cindex"} {
+		if w := do(h, "GET", "/api/runs/"+id+"/report.html", "", nil); w.Code != http.StatusNotFound {
+			t.Errorf("report of %s: %d", id, w.Code)
+		}
+	}
+}

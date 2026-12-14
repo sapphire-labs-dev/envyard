@@ -39,6 +39,9 @@ func NewRun() {
 // Get clones url into dir (or fetches it, once per process) and checks out ref: a branch of the remote,
 // a tag or a commit. An empty ref means the remote's default branch.
 func Get(dir, url, ref string) (*Checkout, error) {
+	if strings.HasPrefix(ref, "-") || strings.HasPrefix(url, "-") { // git would read it as an option
+		return nil, model.Errorf("invalid git repository or ref: %s %s", url, ref)
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	if _, err := exec.LookPath("git"); err != nil {
@@ -49,7 +52,7 @@ func Get(dir, url, ref string) (*Checkout, error) {
 			return nil, err
 		}
 		_ = os.RemoveAll(dir)
-		if out, err := git("", "clone", "--quiet", "--no-checkout", url, dir); err != nil {
+		if out, err := git("", "clone", "--quiet", "--no-checkout", "--", url, dir); err != nil {
 			return nil, model.Errorf("cannot clone %s: %s", url, out)
 		}
 		fetched[dir] = true

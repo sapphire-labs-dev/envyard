@@ -1,0 +1,40 @@
+apiVersion: envyard.io/v1alpha1
+kind: Service
+name: readings
+
+image:
+  repository: ghcr.io/acme/readings
+  build:
+    type: jib
+
+port: 8080
+health: /actuator/health
+resources: { memory: 512Mi }
+
+env:
+  JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=70 -XX:+UseSerialGC -XX:TieredStopAtLevel=1"
+
+provides:
+  http:
+    openapi: openapi.yaml
+
+requires:
+  infra:
+    postgres:
+      env:
+        SPRING_DATASOURCE_URL: "{{jdbcUrl}}"
+        SPRING_DATASOURCE_USERNAME: "{{username}}"
+        SPRING_DATASOURCE_PASSWORD: "{{password}}"
+    cratedb:
+      scripts: [crate.sql] # run before the service starts
+      env:
+        CRATE_URL: "{{jdbcUrl}}"
+        CRATE_USER: "{{username}}"
+    consul:
+      kv: # there before the service starts
+        config/readings/readings.limit: "30"
+      env:
+        SPRING_CLOUD_CONSUL_HOST: "{{host}}"
+        SPRING_CLOUD_CONSUL_PORT: "{{port}}"
+  services:
+    devices: {} # its address comes from Consul

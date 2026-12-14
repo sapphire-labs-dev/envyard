@@ -1,0 +1,37 @@
+# The two services: Consul, HTTP, CrateDB, Kafka and MongoDB in one flow.
+@flow('tickets')
+@reset
+
+Before Scenario:
+  [MONGO] executes { "insert": "vehicles", "documents": [
+    { "_id": "v-1", "plate": "ABC1D23", "tickets": 0, "blocked": false },
+    { "_id": "v-2", "plate": "XYZ9K87", "tickets": 1, "blocked": false },
+    { "_id": "v-3", "plate": "QWE4R56", "tickets": 2, "blocked": true }
+  ] } on [vehicles]
+
+Scenario: the first ticket
+  When [HTTP] POST /positions inputs [tracking] with { "vehicleId": "v-1", "zone": "school", "speed": 45 }
+  Then [tracking] [HTTP] GET /vehicles/v-1 inputs [vehicles]
+  Then [tracking] [CRATE] query "SELECT speed FROM positions WHERE vehicle_id = 'v-1'" with [ { "speed": 45 } ]
+  Then [tracking] [KAFKA_MESSAGE] outputs to (speeding) with { "vehicleId": "v-1", "speed": 45, "limit": 30 }
+  Then [tracking] [HTTP] responds 201 with { "speeding": true }
+  Then [vehicles] [MONGO] query (vehicles) { "_id": "v-1" } with { "tickets": 1, "blocked": false }
+  Then not [vehicles] [KAFKA_MESSAGE] outputs to (vehicle-blocked)
+
+Scenario: the second ticket blocks the vehicle
+  When [HTTP] POST /positions inputs [tracking] with { "vehicleId": "v-2", "zone": "highway", "speed": 130 }
+  Then [tracking] [KAFKA_MESSAGE] outputs to (speeding) with { "vehicleId": "v-2" }
+  Then [vehicles] [KAFKA_MESSAGE] outputs to (vehicle-blocked) with { "vehicleId": "v-2", "tickets": 2 }
+  Then [vehicles] [MONGO] query (vehicles) { "_id": "v-2" } with { "tickets": 2, "blocked": true }
+
+Scenario: a blocked vehicle is refused
+  When [HTTP] POST /positions inputs [tracking] with { "vehicleId": "v-3", "zone": "school", "speed": 90 }
+  Then [tracking] [HTTP] GET /vehicles/v-3 inputs [vehicles]
+  Then [tracking] [HTTP] responds 409
+  Then [tracking] [CRATE] query "SELECT count(*) AS n FROM positions" with { "n": 0 }
+  Then not [tracking] [KAFKA_MESSAGE] outputs to (speeding)
+
+Scenario: a vehicle that nobody knows
+  When [HTTP] POST /positions inputs [tracking] with { "vehicleId": "v-9", "zone": "school", "speed": 20 }
+  Then [tracking] [HTTP] GET /vehicles/v-9 inputs [vehicles]
+  Then [tracking] [HTTP] responds 422

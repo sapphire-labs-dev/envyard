@@ -274,6 +274,16 @@ func (c *AgentClient) Mongo(req runtime.MongoRequest) (runtime.MongoResult, erro
 	return r, err
 }
 
+// Reach waits until these host:port take connections from inside the cluster.
+func (c *AgentClient) Reach(addresses []string) error {
+	return c.do(http.MethodPost, "/reach", runtime.ReachRequest{Addresses: addresses}, nil)
+}
+
+// SetUpConsul writes the keys and registers the services of the flow.
+func (c *AgentClient) SetUpConsul(req runtime.ConsulRequest) error {
+	return c.do(http.MethodPost, "/consul", req, nil)
+}
+
 // CreateBuckets creates S3 buckets that do not exist yet.
 func (c *AgentClient) CreateBuckets(buckets []string) error {
 	return c.do(http.MethodPost, "/s3/buckets", runtime.BucketsRequest{Buckets: buckets}, nil)

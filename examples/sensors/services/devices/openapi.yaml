@@ -1,0 +1,21 @@
+openapi: 3.0.3
+info: { title: devices, version: "1.0" }
+paths:
+  /devices/{id}:
+    get:
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: The device
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, room]
+                properties:
+                  id: { type: string }
+                  room: { type: string }
+              example: { id: d-1, room: kitchen }
+        "404":
+          description: No such device

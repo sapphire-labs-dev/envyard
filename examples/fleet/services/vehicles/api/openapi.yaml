@@ -1,0 +1,22 @@
+openapi: 3.0.3
+info: { title: vehicles, version: "1.0" }
+paths:
+  /vehicles/{id}:
+    get:
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: The vehicle
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, plate, tickets, blocked]
+                properties:
+                  id: { type: string }
+                  plate: { type: string }
+                  tickets: { type: integer }
+                  blocked: { type: boolean }
+        "404":
+          description: No such vehicle

@@ -1,0 +1,19 @@
+# No Then observes devices, so it is a mock here: readings finds it in Consul as it would find the real one.
+@flow('readings')
+@reset
+
+Scenario: a reading is kept in CrateDB
+  Mock [devices] [HTTP] GET /devices/d-1 responds 200 with { "id": "d-1", "room": "kitchen" }
+  When [HTTP] POST /readings inputs [readings] with { "deviceId": "d-1", "celsius": 21.5 }
+  Then [readings] [HTTP] responds 201 with { "alert": false }
+  Then [readings] [CRATE] query "SELECT device_id, room, celsius FROM readings" with [
+    { "device_id": "d-1", "room": "kitchen", "celsius": 21.5 }
+  ]
+  Then [readings] [SQL] query "SELECT count(*) AS n FROM alerts" with { "n": 0 }
+
+Scenario: a reading above the limit of Consul is an alert too
+  Mock [devices] [HTTP] GET /devices/d-2 responds 200 with { "id": "d-2", "room": "garage" }
+  When [HTTP] POST /readings inputs [readings] with { "deviceId": "d-2", "celsius": 30.5 }
+  Then [readings] [HTTP] responds 201 with { "alert": true }
+  Then [readings] [SQL] query "SELECT device_id, celsius FROM alerts" with [ { "device_id": "d-2", "celsius": 30.5 } ]
+

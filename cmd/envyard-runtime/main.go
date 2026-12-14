@@ -2,6 +2,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
@@ -48,6 +49,16 @@ func main() {
 		a.S3 = runtime.S3Config{Endpoint: os.Getenv("S3_ENDPOINT"), AccessKey: os.Getenv("S3_ACCESS_KEY"),
 			SecretKey: os.Getenv("S3_SECRET_KEY"), Region: os.Getenv("S3_REGION")}
 		a.Rabbit, a.SQS = os.Getenv("RABBITMQ"), os.Getenv("SQS")
+		if a.Consul = os.Getenv("CONSUL"); a.Consul != "" {
+			if err := json.Unmarshal([]byte(env("CONSUL_SERVICES", "[]")), &a.ConsulServices); err != nil {
+				log.Fatal("CONSUL_SERVICES: ", err)
+			}
+			front, err := a.ConsulHandler()
+			if err != nil {
+				log.Fatal(err)
+			}
+			go func() { log.Fatal(http.ListenAndServe(fmt.Sprintf(":%d", runtime.ConsulPort), front)) }()
+		}
 		listen := env("LISTEN", fmt.Sprintf(":%d", runtime.AgentPort))
 		log.Printf("agent on %s (kafka: %v)", listen, kafka)
 		log.Fatal(http.ListenAndServe(listen, a.Handler()))

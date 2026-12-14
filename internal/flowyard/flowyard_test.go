@@ -2,6 +2,7 @@ package flowyard_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -420,6 +421,32 @@ func TestMongoInstructionsAreChecked(t *testing.T) {
 	}
 }
 
+func TestCrateInstructionsAreChecked(t *testing.T) {
+	lw, err := load.Workspace(filepath.Join("..", "..", "examples", "sensors", "envyard-workspace.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const start = "@flow('x')\n\nScenario: s\n  When [CRATE] executes \"DELETE FROM readings\" on [readings]\n  "
+	for line, want := range map[string]string{
+		`Then [readings] [CRATE] query "SELECT 1"`:                      "",
+		`Then [readings] [SQL] query "SELECT 1" with { "a": 1 }`:        "",
+		`Then [devices] [CRATE] query "SELECT 1"`:                       "no database for [CRATE]: it does not declare cratedb",
+		`Then [CRATE] executes "SELECT 1" on [readings]`:                `use: Then [svc] [CRATE] query`,
+		`Then [readings] [CRATE] query "SELECT 1" headers { "a": "b" }`: "database instructions have no headers",
+		`Then not [readings] [CRATE] query "SELECT 1"`:                  "'Then not' works with",
+	} {
+		f, diags := flowyard.Parse("t.flowyard", start+line+"\n")
+		diags = append(diags, flowyard.Check(lw, f)...)
+		var all strings.Builder
+		for _, d := range diags {
+			all.WriteString(d.String() + "\n")
+		}
+		if (want == "" && len(diags) > 0) || !strings.Contains(all.String(), want) {
+			t.Errorf("%s\n  got: %s  want: %s", line, all.String(), want)
+		}
+	}
+}
+
 func TestS3InstructionsAreChecked(t *testing.T) {
 	lw, err := load.Workspace(filepath.Join("..", "..", "examples", "reviews", "envyard-workspace.yaml"))
 	if err != nil {
@@ -516,6 +543,15 @@ func TestQueueInstructions(t *testing.T) {
 		}
 		if (want == "") != (got == "") || !strings.Contains(got, want) {
 			t.Errorf("%s\n  got: %s\n  want: %s", src, got, want)
+		}
+	}
+}
+
+func TestFlowNames(t *testing.T) {
+	for name, ok := range map[string]bool{"checkout": true, "Pedido nº 2": true, "emissão v1.2": true, "../../x": false, `a\b`: false, ".git": false} {
+		_, diags := flowyard.Parse("t.flowyard", "@flow('"+name+"')\n\nScenario: a\n  When [HTTP] GET /x inputs [a]\n  Then [a] [HTTP] responds 200\n")
+		if bad := strings.Contains(fmt.Sprint(diags), "invalid flow name"); bad == ok {
+			t.Errorf("%s: %v", name, diags)
 		}
 	}
 }

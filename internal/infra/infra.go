@@ -59,9 +59,10 @@ const (
 	AnyLanguage Language = ""
 	SQL         Language = "SQL"
 	Mongo       Language = "MONGO"
+	Crate       Language = "CRATE"
 )
 
-// Database is a capability with one logical database per service: the [SQL] or [MONGO] instructions work on it and
+// Database is a capability with one logical database per service: the [SQL], [MONGO] or [CRATE] instructions work on it and
 // a reset empties it.
 type Database interface {
 	Capability
@@ -74,6 +75,8 @@ var all = map[string]Capability{
 	"postgres": postgres{},
 	"mysql":    mysql{},
 	"mongodb":  mongodb{},
+	"cratedb":  cratedb{},
+	"consul":   consul{},
 	"kafka":    kafka{},
 	"rabbitmq": rabbitmq{},
 	"sqs":      sqs{},
@@ -81,18 +84,22 @@ var all = map[string]Capability{
 	"s3":       s3{},
 }
 
-// Find returns a capability by name.
+// Find returns a capability of Envyard by name.
 func Find(name string) (Capability, bool) {
 	c, ok := all[name]
 	return c, ok
 }
 
-// Get returns a capability or a user-facing error.
-func Get(name string) (Capability, error) {
+// In returns a capability that the services of a workspace can ask for: one of Envyard or of the workspace itself.
+func In(lw *model.LoadedWorkspace, name string) (Capability, error) {
 	if c, ok := all[name]; ok {
 		return c, nil
 	}
-	return nil, model.Errorf("unknown infra capability '%s'. Supported: %s", name, strings.Join(Names(), ", "))
+	if spec, ok := lw.Workspace.Infra[name]; ok {
+		return own{name, lw.Root(), spec}, nil
+	}
+	return nil, model.Errorf("unknown infra capability '%s' (supported: %s; others go in 'infra' of the workspace)",
+		name, strings.Join(append(Names(), model.SortedKeys(lw.Workspace.Infra)...), ", "))
 }
 
 // DatabaseOf returns the database of a language that a service requires and its logical name. A service has at most

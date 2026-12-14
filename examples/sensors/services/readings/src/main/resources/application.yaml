@@ -1,0 +1,11 @@
+spring:
+  application:
+    name: readings
+  config:
+    import: "consul:"
+  cloud:
+    consul:
+      discovery:
+        prefer-ip-address: true
+        health-check-path: /actuator/health
+        health-check-interval: 2s

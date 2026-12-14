@@ -95,11 +95,6 @@ func (c Cluster) Create(kindConfig string) error {
 // Delete deletes the cluster and everything in it.
 func (c Cluster) Delete() error { return Run("", "kind", "delete", "cluster", "--name", c.Name) }
 
-// LoadImage copies an image from the local Docker daemon into every node of the cluster.
-func (c Cluster) LoadImage(image string) error {
-	return Run("", "kind", "load", "docker-image", image, "--name", c.Name)
-}
-
 // ActiveFlow is the flow deployed in the namespace ("" if none).
 func (c Cluster) ActiveFlow() string {
 	out, ok := Capture("kubectl", "--context", c.Context(), "get", "namespace", k8s.Namespace,
@@ -110,9 +105,17 @@ func (c Cluster) ActiveFlow() string {
 	return out
 }
 
-// DeleteNamespace deletes the namespace of the active flow and waits until it is gone.
+// DeleteNamespace deletes the namespace of the active flow and waits until it is gone. Its pods get a second to stop:
+// some ignore that they are asked to, and Kubernetes would wait for them for 30.
 func (c Cluster) DeleteNamespace() error {
-	return Run("", "kubectl", "--context", c.Context(), "delete", "namespace", k8s.Namespace, "--wait=true")
+	if err := Run("", "kubectl", "--context", c.Context(), "delete", "namespace", k8s.Namespace, "--wait=false"); err != nil {
+		return err
+	}
+	c.kubectl("delete", "pods", "--all", "--grace-period=1", "--wait=false") // only to go faster
+	if out, ok := Capture("kubectl", "--context", c.Context(), "wait", "--for=delete", "namespace/"+k8s.Namespace, "--timeout=180s"); !ok {
+		return model.Errorf("the namespace %s of the cluster %s was not deleted: %s", k8s.Namespace, c.Name, out)
+	}
+	return nil
 }
 
 // Apply applies a manifests file.
@@ -126,15 +129,9 @@ func (c Cluster) ApplySecret(manifest []byte) error {
 	cmd := exec.Command("kubectl", "--context", c.Context(), "apply", "--server-side", "--force-conflicts", "-f", "-")
 	cmd.Stdin = bytes.NewReader(manifest)
 	if err := cmd.Run(); err != nil {
-		return model.Errorf("cannot give the registry logins to the cluster %s: kubectl apply failed (%v)", c.Name, err)
+		return model.Errorf("cannot give the logins and secrets to the cluster %s: kubectl apply failed (%v)", c.Name, err)
 	}
 	return nil
-}
-
-// WaitRollout waits until a deployment of the flow namespace is rolled out, or the timeout passes.
-func (c Cluster) WaitRollout(deployment, timeout string) error {
-	return Run("", "kubectl", "--context", c.Context(), "-n", k8s.Namespace,
-		"rollout", "status", "deployment/"+deployment, "--timeout="+timeout)
 }
 
 // Status prints the deployments, pods and services of the flow namespace.

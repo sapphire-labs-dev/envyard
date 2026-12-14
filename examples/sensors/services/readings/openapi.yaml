@@ -1,0 +1,27 @@
+openapi: 3.0.3
+info: { title: readings, version: "1.0" }
+paths:
+  /readings:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [deviceId, celsius]
+              properties:
+                deviceId: { type: string }
+                celsius: { type: number }
+      responses:
+        "201":
+          description: Kept
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [alert]
+                properties:
+                  alert: { type: boolean }
+        "422":
+          description: No such device

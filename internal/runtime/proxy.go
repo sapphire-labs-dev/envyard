@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -18,7 +19,8 @@ import (
 )
 
 const (
-	maxBody    = 1 << 20 // bodies kept per record
+	maxBody    = 1 << 20  // bodies kept per record
+	maxRequest = 16 << 20 // the proxy keeps a request in memory
 	maxRecords = 2000
 )
 
@@ -77,8 +79,16 @@ func (p *Proxy) Handler() http.Handler {
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(io.LimitReader(r.Body, 16<<20))
-		_ = r.Body.Close()
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequest))
+		if err != nil { // a part of it would reach the service as if it were all
+			code := http.StatusBadRequest
+			if tooBig := new(http.MaxBytesError); errors.As(err, &tooBig) {
+				code = http.StatusRequestEntityTooLarge
+			}
+			log.Printf("proxy error %s %s: %v", r.Method, r.URL.Path, err)
+			http.Error(w, fmt.Sprintf("envyard proxy: %v (the limit is %d MB)", err, maxRequest>>20), code)
+			return
+		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		r.ContentLength = int64(len(body))
 		host, _, _ := net.SplitHostPort(r.RemoteAddr)

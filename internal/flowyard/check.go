@@ -125,7 +125,7 @@ func (c *checker) sql(st Step) {
 	if strings.TrimSpace(st.SQL) == "" {
 		c.err(st.Line, "the SQL is empty")
 	}
-	c.database(st, infra.SQL, "rows")
+	c.database(st, st.Language, "rows")
 }
 
 func (c *checker) mongo(st Step) {

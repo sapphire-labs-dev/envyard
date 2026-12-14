@@ -1,0 +1,40 @@
+apiVersion: envyard.io/v1alpha1
+kind: Service
+name: vehicles
+
+image:
+  repository: ghcr.io/acme/vehicles
+  build:
+    type: jib
+
+port: 8080
+health: /health
+resources: { memory: 384Mi }
+
+env:
+  JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=70 -XX:+UseSerialGC -XX:TieredStopAtLevel=1"
+
+provides:
+  http:
+    openapi: api/openapi.yaml
+  events:
+    - topic: vehicle-blocked
+      asyncapi: api/asyncapi.yaml
+
+consumes:
+  - topic: speeding
+
+requires:
+  infra:
+    mongodb:
+      env:
+        MONGODB_URL: "{{url}}"
+        MONGODB_DATABASE: "{{database}}"
+    kafka:
+      env:
+        KAFKA_BOOTSTRAP_SERVERS: "{{bootstrapServers}}"
+    consul:
+      kv:
+        fleet/vehicles/max-tickets: "2"
+      env:
+        CONSUL_URL: "{{url}}"

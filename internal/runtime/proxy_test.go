@@ -132,3 +132,26 @@ func TestProxyHeaders(t *testing.T) {
 		t.Errorf("recorded %q", got)
 	}
 }
+
+func TestProxyRefusesWhatItCannotKeep(t *testing.T) {
+	var sizes []int64
+	back := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		n, _ := io.Copy(io.Discard, r.Body)
+		sizes = append(sizes, n)
+	}))
+	defer back.Close()
+	p, err := NewProxy(back.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for size, want := range map[int]int{maxRequest: http.StatusOK, maxRequest + 1: http.StatusRequestEntityTooLarge} {
+		w := httptest.NewRecorder()
+		p.Handler().ServeHTTP(w, httptest.NewRequest("POST", "/files", strings.NewReader(strings.Repeat("x", size))))
+		if w.Code != want {
+			t.Errorf("%d bytes: %d", size, w.Code)
+		}
+	}
+	if len(sizes) != 1 || sizes[0] != maxRequest {
+		t.Errorf("the service got %v", sizes)
+	}
+}

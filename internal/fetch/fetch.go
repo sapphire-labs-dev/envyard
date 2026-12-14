@@ -99,8 +99,8 @@ func Get(root string, from model.Contracts, id string) (string, error) {
 }
 
 func run(root, command, id, name string) error {
-	dir := filepath.Join(root, ".envyard", "contracts")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	dir, err := model.WorkDir(root, "contracts")
+	if err != nil {
 		return err
 	}
 	tmp := filepath.Join(dir, name+".new")

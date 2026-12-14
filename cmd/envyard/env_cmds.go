@@ -270,7 +270,7 @@ func upCmd() *cobra.Command {
 				return err
 			}
 			printPlan(lw, p)
-			cl, resources, err := newEngine().Deploy(lw, p, skipBuild, timeout)
+			cl, resources, err := newEngine().Up(lw, p, skipBuild, timeout)
 			if err != nil {
 				return err
 			}
@@ -326,13 +326,13 @@ func downCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			cl := execx.Cluster{Name: lw.Workspace.Cluster.Name}
-			if !cl.Exists() {
-				fmt.Printf("cluster '%s' does not exist; nothing to do\n", cl.Name)
-				return nil
-			}
-			if err := cl.Delete(); err != nil {
+			existed, err := newEngine().Down(lw)
+			if err != nil {
 				return err
+			}
+			if !existed {
+				fmt.Printf("cluster '%s' does not exist; nothing to do\n", lw.Workspace.Cluster.Name)
+				return nil
 			}
 			fmt.Println("OK cluster deleted")
 			return nil
@@ -348,4 +348,6 @@ func requireTools() error {
 }
 
 // newEngine is the engine for CLI commands: logs and stages go to the terminal.
-func newEngine() *engine.Engine { return &engine.Engine{Version: version, Out: os.Stdout} }
+func newEngine() *engine.Engine {
+	return &engine.Engine{Version: version, Out: os.Stdout, What: "envyard " + strings.Join(os.Args[1:], " ")}
+}

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/sapphire-labs-dev/envyard/internal/model"
@@ -17,12 +18,12 @@ func TestGet(t *testing.T) {
 	if _, err := exec.LookPath("curl"); err != nil {
 		t.Skip("needs curl")
 	}
-	var asked []string
-	up := true
+	var asked atomic.Int32
+	var down atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		asked = append(asked, r.URL.String())
+		asked.Add(1)
 		switch {
-		case !up || r.URL.Path == "/missing/content":
+		case down.Load() || r.URL.Path == "/missing/content":
 			http.Error(w, "nope", http.StatusNotFound)
 		case r.URL.Path == "/big/content":
 			for r.Context().Err() == nil { // it never ends
@@ -57,8 +58,8 @@ func TestGet(t *testing.T) {
 			t.Fatalf("got %q, %v", got, err)
 		}
 	}
-	if len(asked) != 1 {
-		t.Errorf("fetched %d times in a run", len(asked))
+	if n := asked.Load(); n != 1 {
+		t.Errorf("fetched %d times in a run", n)
 	}
 	if _, err := get("missing"); err == nil || !strings.Contains(err.Error(), "contract:missing") {
 		t.Errorf("missing: %v", err)
@@ -85,7 +86,7 @@ func TestGet(t *testing.T) {
 		t.Errorf("one that was already fetched: %v", err)
 	}
 
-	up = false
+	down.Store(true)
 	NewRun()
 	if got, err := get("team/payments:3"); err != nil || got == "" || !strings.Contains(warnings.String(), "using the last copy") {
 		t.Errorf("offline: %q, %v, warnings %q", got, err, warnings.String())

@@ -2,6 +2,7 @@
 package render
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -38,17 +39,21 @@ type Options struct {
 func Render(lw *model.LoadedWorkspace, p *plan.Plan, opt Options) ([]k8s.Object, error) {
 	out := []k8s.Object{k8s.NamespaceObject(p.Flow)}
 	if opt.RuntimeImage != "" {
-		out = append(out, agent(opt.RuntimeImage, p.Infra)...)
+		out = append(out, agent(opt.RuntimeImage, p.Infra, consulServices(lw, p))...)
 	}
 
 	for _, name := range model.SortedKeys(p.Infra) {
-		c, err := infra.Get(name)
+		c, err := infra.In(lw, name)
 		if err != nil {
 			return nil, err
 		}
 		objs := c.Resources(p.Infra[name])
 		if opt.RuntimeImage != "" && name == model.SQS { // its proxy tells which messages were sent
 			objs = withProxy(objs, proxied{infra.SQSHost, "infra", infra.SQSPort, 0, "sqs"}, opt.RuntimeImage)
+		}
+		if opt.RuntimeImage != "" && name == model.Consul { // the agent answers in its place: see runtime.ConsulHandler
+			rename(objs, infra.ConsulHost, infra.ConsulHost+"-real")
+			objs = append(objs, k8s.Service(infra.ConsulHost, "infra", runtime.AgentName, infra.ConsulPort, runtime.ConsulPort, 0))
 		}
 		out = append(out, objs...)
 	}
@@ -95,7 +100,8 @@ func Base(objs []k8s.Object) []k8s.Object {
 	return out
 }
 
-// KindConfig maps the entrypoint node port to hostPort on the machine.
+// KindConfig maps the entrypoint node port to hostPort on the machine, only for this machine: kind would open it to
+// the whole network.
 // With registry, containerd reads per-host mirror settings from /etc/containerd/certs.d (filled by `up`).
 func KindConfig(hostPort int, registry bool) string {
 	cfg := fmt.Sprintf(`kind: Cluster
@@ -105,6 +111,7 @@ nodes:
     extraPortMappings:
       - containerPort: %d
         hostPort: %d
+        listenAddress: "127.0.0.1"
         protocol: TCP
 `, EntrypointNodePort, hostPort)
 	if registry {
@@ -126,7 +133,7 @@ func ResolveEnv(lw *model.LoadedWorkspace, s *model.LoadedService) (map[string]s
 	}
 	for _, cap := range model.SortedKeys(m.Requires.Infra) {
 		req := m.Requires.Infra[cap]
-		c, err := infra.Get(cap)
+		c, err := infra.In(lw, cap)
 		if err != nil {
 			return nil, err
 		}
@@ -167,9 +174,9 @@ func realService(lw *model.LoadedWorkspace, s *model.LoadedService, ps plan.Serv
 	if m.Health != "" {
 		probe = k8s.Object{"httpGet": k8s.Object{"path": m.Health, "port": m.Port}}
 	}
-	probe["initialDelaySeconds"] = 5
-	probe["periodSeconds"] = 5
-	probe["failureThreshold"] = 60 // JVMs on a laptop can take a while
+	probe["initialDelaySeconds"] = 1
+	probe["periodSeconds"] = 2
+	probe["failureThreshold"] = 30 // a busy laptop must not take a service out
 
 	env, err := ResolveEnv(lw, s)
 	if err != nil {
@@ -256,9 +263,9 @@ type proxied struct {
 // -> proxy -> "<svc>-real" -> the pod. The proxy records requests and answers the scenario's Mock lines.
 func withProxy(objs []k8s.Object, s proxied, image string) []k8s.Object {
 	port := s.port
+	rename(objs, s.name, s.name+"-real")
 	for _, o := range objs {
-		if k8s.Kind(o) == "Service" && k8s.Name(o) == s.name {
-			o["metadata"].(k8s.Object)["name"] = s.name + "-real"
+		if k8s.Kind(o) == "Service" && k8s.Name(o) == s.name+"-real" {
 			spec := o["spec"].(k8s.Object)
 			spec["type"] = "ClusterIP"
 			for _, p := range spec["ports"].([]any) {
@@ -289,14 +296,39 @@ func withProxy(objs []k8s.Object, s proxied, image string) []k8s.Object {
 	return append(objs, k8s.Deployment(proxyName, s.role, proxyName, pc, nil, nil), front)
 }
 
+// rename gives another name to a Service.
+func rename(objs []k8s.Object, from, to string) {
+	for _, o := range objs {
+		if k8s.Kind(o) == "Service" && k8s.Name(o) == from {
+			o["metadata"].(k8s.Object)["name"] = to
+		}
+	}
+}
+
+// consulServices are the services of the flow, real or mock, that others can find in Consul.
+func consulServices(lw *model.LoadedWorkspace, p *plan.Plan) []runtime.ConsulService {
+	var out []runtime.ConsulService
+	for _, s := range p.Services {
+		if svc := lw.MustService(s.Name); !svc.Manifest.Worker {
+			out = append(out, runtime.ConsulService{Service: s.Name, Port: svc.Manifest.Port, Name: svc.ConsulName()})
+		}
+	}
+	return out
+}
+
 // agent is the in-cluster helper of `envyard test`, allowed to list pods to identify callers.
-func agent(image string, needs map[string][]string) []k8s.Object {
+func agent(image string, needs map[string][]string, found []runtime.ConsulService) []k8s.Object {
 	env := map[string]string{"NAMESPACE": k8s.Namespace}
 	if _, ok := needs[model.RabbitMQ]; ok {
 		env["RABBITMQ"] = infra.RabbitURL
 	}
 	if _, ok := needs[model.SQS]; ok {
 		env["SQS"] = infra.SQSURL
+	}
+	if _, ok := needs[model.Consul]; ok {
+		services, _ := json.Marshal(found)
+		env["CONSUL"] = fmt.Sprintf("http://%s-real:%d", infra.ConsulHost, infra.ConsulPort)
+		env["CONSUL_SERVICES"] = string(services)
 	}
 	if _, ok := needs[model.Kafka]; ok {
 		env["KAFKA"] = infra.KafkaBootstrap

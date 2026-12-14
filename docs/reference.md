@@ -123,6 +123,57 @@ puts it in the kind cluster, as the pull secret `envyard-registries`.
 - Many registries answer "denied" both for a missing login and for an image that does not exist: check the tag too.
 - Base images of your builds use docker's own login. The images of mocks and infrastructure are public.
 
+### Infrastructure of your own
+
+What Envyard does not have (see [Infrastructure](#infrastructure)) can be any image with a port:
+
+```yaml
+# envyard-workspace.yaml
+infra:
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    port: 8080
+    morePorts: [9000]                          # optional
+    args: [start-dev, --import-realm]          # optional
+    env: { KC_HEALTH_ENABLED: "true" }         # optional
+    health: /realms/acme                       # optional HTTP path; default: the port takes connections
+    memory: 768Mi                              # default 512Mi
+    files:                                     # path in the container -> text file, relative to this one; up to 900 KB
+      /opt/keycloak/data/import/acme.json: infra/acme-realm.json
+```
+```yaml
+# envyard.yaml of a service
+requires:
+  infra:
+    keycloak:
+      env: { ISSUER_URL: "{{url}}/realms/acme" }   # {{host}}, {{port}} and {{url}} (http://host:port)
+```
+
+- It runs only in the flows with a service that requires it, and it is ready before the services start.
+- `@reset` does not clean it: Envyard does not know how. It starts empty in each flow.
+- Private images are pulled with your docker login, like those of the services.
+
+### Secrets
+
+Anything that should not be in a repository is written as `{{secret.NAME}}` and read from your machine:
+
+```yaml
+env:
+  PARTNER_AUTH: "Bearer {{secret.PARTNER_TOKEN}}"
+```
+```
+When [HTTP] POST /orders inputs [orders] headers { "Authorization": "Bearer {{secret.MY_TOKEN}}" } with { "id": 1 }
+```
+
+- The value is the environment variable `NAME` or, without one, the line `NAME=value` of `.envyard/secrets.env` in your
+  home folder. If a secret of the flow is missing, the flow does not start and the error says which.
+- They work in every `env`, in the `kv` of Consul, and in the headers, JSON, paths, SQL and filters of the scenarios.
+- They go to the kind cluster as a Kubernetes Secret, until the next flow or `envyard down`. The manifests that Envyard
+  writes have only a reference to it.
+- In the output, the reports and the saved logs the value is shown as `(secret NAME)`, also inside JSON, URLs or base64.
+  Other transformations, such as a hash or a token made from it, are not recognized. `kubectl` shows everything.
+- A value has at least 4 characters. Use credentials for tests, not those of production.
+
 ## Service manifest
 
 `envyard.yaml` at the root of each service.
@@ -177,6 +228,10 @@ mock:
 ```
 
 Any language works: you say which environment variable receives which value.
+
+The name of a service is also its host in the cluster: up to 50 lowercase letters, digits and `-`. It cannot be the name of
+an infrastructure (`kafka`, `redis`...) or end with `-proxy`, `-real` or `-mock`. A field that does not exist is an
+error, in this file and in the workspace, so a typo does not go unnoticed.
 
 ### Workers
 
@@ -311,6 +366,52 @@ requires:
 
 See [examples/shipping](../examples/shipping).
 
+### CrateDB
+
+```yaml
+requires:
+  infra:
+    cratedb:
+      scripts: [crate.sql]            # optional: run before the service starts
+      env:
+        CRATE_URL: "{{jdbcUrl}}"      # or {{url}}, or {{httpUrl}} for the HTTP clients
+        CRATE_USER: "{{username}}"
+```
+
+- Each service has its own schema, with its name (or `database: <name>`): the tables that do not say their schema are
+  there. A service may have CrateDB and a SQL database; the scenarios use `[CRATE]` for one and `[SQL]` for the other.
+- CrateDB shows what was written only after a refresh. Envyard refreshes the tables before each query and after each
+  `executes`, so the scenarios need not do it. A service that reads what it has just written still does.
+
+### Consul
+
+```yaml
+provides:
+  consul: devices-api                 # its name in Consul; default: the name of the service
+requires:
+  infra:
+    consul:
+      kvFile: consul.json             # optional: what "consul kv export" writes
+      kv:                             # optional; these win over those of the file
+        config/readings/readings.limit: "30"
+      env:
+        SPRING_CLOUD_CONSUL_HOST: "{{host}}"
+        SPRING_CLOUD_CONSUL_PORT: "{{port}}"
+  services:
+    devices: {}                       # no env: its address comes from Consul
+```
+
+- The keys are there before the services start. The services share them, so two services cannot give one key two values.
+- Every service of the flow, real or mock, can be found in Consul at its recording proxy, so the scenarios see the calls
+  and a `Mock` works. A service that registers itself does it with the address of its pod: Envyard changes that address
+  to the one of its proxy, and keeps its tags, metadata and health checks. Another port of the same pod is left as it is.
+- Declare in `requires.services` who a service calls, also when it finds them in Consul: that is how Envyard knows what
+  to run or mock.
+- There is one Consul agent in development mode, without ACLs or TLS. Only its HTTP API is there: no DNS, gRPC or
+  service mesh.
+
+See [examples/sensors](../examples/sensors) and, with a `kvFile`, [examples/fleet](../examples/fleet).
+
 ### Template outputs
 
 | Dependency | Outputs |
@@ -319,6 +420,8 @@ See [examples/shipping](../examples/shipping).
 | `infra.postgres` | `host`, `port`, `database`, `username`, `password`, `jdbcUrl`, `url` (`postgres://...`) |
 | `infra.mysql` | the same; `jdbcUrl` is `jdbc:mysql://...`, `url` is `mysql://...` |
 | `infra.mongodb` | `host`, `port`, `database`, `url` (`mongodb://host:port/database?replicaSet=rs0`) |
+| `infra.cratedb` | `host`, `port` (PostgreSQL protocol), `httpPort`, `schema`, `username`, `password` (empty), `jdbcUrl` (`jdbc:postgresql://...`), `url` (`postgres://...`), `httpUrl` (`http://...`) |
+| `infra.consul` | `host`, `port`, `url` (`http://...`) |
 | `infra.kafka` | `bootstrapServers`, `host`, `port`, `schemaRegistryUrl` (`http://...`) |
 | `infra.rabbitmq` | `url` (`amqp://...`), `host`, `port`, `username`, `password`, `vhost` |
 | `infra.sqs` | `url` (`http://sqs:9324`), `queuesUrl` (`{{queuesUrl}}/name` is the URL of a queue), `host`, `port`, `accessKey`, `secretKey`, `region` |
@@ -326,8 +429,8 @@ See [examples/shipping](../examples/shipping).
 | `infra.redis` | `host`, `port`, `url` (`redis://...`) |
 
 A template with an unknown output is a validation error. `requires.infra.postgres`,
-`mysql` and `mongodb` also accept `database: <name>` (default: the service name). A service has at most one SQL
-database, so `[SQL]` instructions do not say which; it may have MongoDB as well.
+`mysql`, `mongodb` and `cratedb` also accept `database: <name>` (default: the service name). A service has at most one
+SQL database, so `[SQL]` instructions do not say which; it may have MongoDB and CrateDB as well.
 
 ## The `.flowyard` format
 
@@ -382,6 +485,7 @@ comment   := "#" to the end of the line
 | `[S3] inputs to (<bucket>/<key>) with <json or "text">` | Envyard writes this object |
 | `[S3] inputs to (<bucket>/<key>) from "<file>"` | the same, with the content of a file of any type, up to 50 MB; the path is relative to the `.flowyard` file |
 | `[SQL] executes "<sql>" on [svc]` | Envyard runs the statement on the database of `svc` |
+| `[CRATE] executes "<sql>" on [svc]` | the same, on the CrateDB of `svc` |
 | `[MONGO] executes <json> on [svc]` | Envyard runs the [command](https://www.mongodb.com/docs/manual/reference/command/) on the MongoDB database of `svc` |
 
 **Stubs** (before the `When`, or in hooks):
@@ -402,6 +506,7 @@ comment   := "#" to the end of the line
 | `[svc] [S3] outputs to (<bucket>/<key>) [with <json or "text">]` | this object was written after the trigger |
 | `[svc] [HTTP] responds <status> [with <json>]` | the response to the trigger (`svc` is the target of the `When`) |
 | `[svc] [SQL] query "<select>" [with <json>]` | the result of the query on the database of `svc` |
+| `[svc] [CRATE] query "<select>" [with <json>]` | the same, on the CrateDB of `svc` |
 | `[svc] [MONGO] query (<collection>) [<filter>] [with <json>]` | the documents of the collection that match the filter |
 | `not [from] [HTTP] <METHOD> <path> inputs [to] [with <json>]` | `to` did **not** receive this from `from` |
 | `not [svc] [KAFKA_MESSAGE] outputs to (<topic>) [with <json>]` | `svc` did **not** publish this |
@@ -496,7 +601,19 @@ Mock on (order-requested) with { "correlationId": "$id" } outputs to (order-resu
 
 - `Before Flow:` runs once, before the first scenario of the file.
 - `Before Scenario:` runs before each scenario.
-- Both accept the same actions as `When` (HTTP, Kafka, RabbitMQ, SQS, SQL, MongoDB, S3) and `Mock` lines.
+- Both accept the same actions as `When` (HTTP, Kafka, RabbitMQ, SQS, SQL, CrateDB, MongoDB, S3) and `Mock` lines.
+
+### When something does not start
+
+- A service that does not become ready fails the flow with the reason and the end of its log, without the lines of the
+  stack traces. Envyard does not wait for the whole `--timeout` when waiting is useless: the service ended 3 times, its
+  image cannot be pulled, or there is no room for it.
+- When a flow fails, the whole logs of its services are kept in `.envyard/<flow>/logs`.
+
+### One run at a time
+
+A cluster runs one flow at a time. A second `test`, `up`, `down` or run of the UI on the same cluster stops at once and
+says what is using it. Workspaces with another `cluster.name` (and `cluster.hostPort`) do not get in each other's way.
 
 ### Reuse and reset
 
@@ -508,6 +625,9 @@ Mock on (order-requested) with { "correlationId": "$id" } outputs to (order-resu
   - Postgres and MySQL: `TRUNCATE` (`RESTART IDENTITY CASCADE` on Postgres) on every table of every database of the flow,
     except migration history (Flyway, Liquibase, `schema_migrations`);
   - MongoDB: deletes every document of every collection, except those of Mongock. Indexes stay;
+  - CrateDB: deletes every row of every table, with the same exceptions;
+  - Consul: puts the keys back as they were when the flow started. Keys held by a session (locks) and the registered
+    services stay;
   - S3: deletes every object. Buckets stay;
   - Redis: `FLUSHALL`;
   - RabbitMQ and SQS: empties the queues (in RabbitMQ, those in `consumes`);
@@ -589,6 +709,8 @@ date fail before anything runs.
 | `postgres` | `postgres:16-alpine` | user and password `envyard`; one database per service |
 | `mysql` | `mysql:8.4` | user and password `envyard`; one database per service. `BOOLEAN` columns are `0`/`1` |
 | `mongodb` | `mongo:8.0` | a replica set of one member, so transactions and change streams work; no authentication |
+| `cratedb` | `crate:6.5.2` | one node with a 384 MB heap (about 600 MB of memory); user `crate`, no password |
+| `consul` | `hashicorp/consul:2.1.1` | behind the agent, which registers the services at their proxies |
 | `s3` | [RustFS](https://github.com/rustfs/rustfs) | S3 API; MinIO no longer publishes images |
 | `rabbitmq` | RabbitMQ 4 | its tracer copies every published message to the agent |
 | `sqs` | ElasticMQ | behind a recording proxy that tells which messages were sent |
@@ -604,4 +726,6 @@ date fail before anything runs.
   (the last matching `Mock` line wins).
 - An **agent** inside the cluster performs the actions, reads Kafka, runs SQL, resets state and
   gathers the proxies' recordings. The CLI talks only to it, through `kubectl port-forward`.
+- The proxy keeps each request and response in memory: requests over 16 MB get a `413`, and a response reaches the caller
+  only when it is complete, so endless ones (server-sent events) do not work through it.
 - Proxy and agent are the same small Go binary, `envyard-runtime`.

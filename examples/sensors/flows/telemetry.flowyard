@@ -1,0 +1,21 @@
+# Both services run and register themselves in Consul, and Envyard still sees the calls between them.
+@flow('telemetry')
+@reset
+
+Before Scenario:
+  [CRATE] executes "INSERT INTO readings (device_id, room, celsius, at) VALUES ('d-1', 'kitchen', 19.0, now())" on [readings]
+
+Scenario: the average of a device counts what was there before
+  When [HTTP] POST /readings inputs [readings] with { "deviceId": "d-1", "celsius": 21.0 }
+  Then [readings] [HTTP] GET /devices/d-1 inputs [devices]
+  Then [readings] [CRATE] query "SELECT count(*) AS n, avg(celsius) AS average FROM readings WHERE device_id = 'd-1'" with { "n": 2, "average": 20 }
+
+Scenario: a device that nobody knows
+  When [HTTP] POST /readings inputs [readings] with { "deviceId": "d-9", "celsius": 21.0 }
+  Then [readings] [HTTP] GET /devices/d-9 inputs [devices]
+  Then [readings] [HTTP] responds 422
+  Then [readings] [CRATE] query "SELECT count(*) AS n FROM readings" with { "n": 1 }
+
+Scenario: devices knows the rooms
+  When [HTTP] GET /devices/d-2 inputs [devices]
+  Then [devices] [HTTP] responds 200 with { "room": "garage" }

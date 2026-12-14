@@ -1,0 +1,14 @@
+asyncapi: 2.6.0
+info: { title: tracking events, version: "1.0" }
+channels:
+  speeding:
+    subscribe:
+      message:
+        payload:
+          type: object
+          required: [vehicleId, zone, speed, limit]
+          properties:
+            vehicleId: { type: string }
+            zone: { type: string }
+            speed: { type: number }
+            limit: { type: number }

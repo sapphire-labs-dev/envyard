@@ -300,7 +300,7 @@ func (p *Proxy) SQSHandler() http.Handler {
 	p.Keep = KeepSQSSends
 	next := p.Handler()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxRequest))
 		if err != nil {
 			return
 		}

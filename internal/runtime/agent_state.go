@@ -56,21 +56,36 @@ func (a *Agent) handleSQL(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, res)
 		return
 	}
-	conn, err := pgx.Connect(ctx, req.URL)
+	conn, err := sqlConnect(ctx, req.URL)
 	if err != nil {
 		fail(w, http.StatusBadGateway, err)
 		return
 	}
 	defer conn.Close(context.Background())
 
+	crate := strings.HasPrefix(req.URL, crateScheme)
+	if req.Script {
+		if _, err := conn.PgConn().Exec(ctx, req.SQL).ReadAll(); err != nil {
+			fail(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, SQLResult{})
+		return
+	}
 	if !req.Query {
 		tag, err := conn.Exec(ctx, req.SQL)
+		if err == nil && crate {
+			err = crateRefresh(ctx, conn)
+		}
 		if err != nil {
 			fail(w, http.StatusBadRequest, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, SQLResult{Affected: tag.RowsAffected()})
 		return
+	}
+	if crate {
+		_ = crateRefresh(ctx, conn) // a table may be gone in between, and who asks tries again
 	}
 	rows, err := conn.Query(ctx, req.SQL)
 	if err != nil {
@@ -153,6 +168,8 @@ func (a *Agent) handleReset(w http.ResponseWriter, r *http.Request) {
 			name, empty = "mysql", mysqlTruncateAll
 		case strings.HasPrefix(u, mongoScheme):
 			name, empty = "mongodb", mongoDeleteAll
+		case strings.HasPrefix(u, crateScheme):
+			name, empty = "cratedb", crateDeleteAll
 		}
 		if err := empty(ctx, u); err != nil {
 			fail(w, http.StatusBadGateway, fmt.Errorf("reset %s: %w", name, err))
@@ -166,6 +183,12 @@ func (a *Agent) handleReset(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			fail(w, http.StatusBadGateway, fmt.Errorf("reset s3: %w", err))
+			return
+		}
+	}
+	if req.Consul != nil {
+		if err := a.consulReset(ctx, req.Consul.KV); err != nil {
+			fail(w, http.StatusBadGateway, fmt.Errorf("reset: %w", err))
 			return
 		}
 	}

@@ -1,0 +1,32 @@
+openapi: 3.0.3
+info: { title: tracking, version: "1.0" }
+paths:
+  /positions:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [vehicleId, zone, speed]
+              properties:
+                vehicleId: { type: string }
+                zone: { type: string }
+                speed: { type: number }
+      responses:
+        "201":
+          description: Kept
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [zone, limit, speeding]
+                properties:
+                  zone: { type: string }
+                  limit: { type: number }
+                  speeding: { type: boolean }
+        "409":
+          description: The vehicle is blocked
+        "422":
+          description: No such vehicle or zone

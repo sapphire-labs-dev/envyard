@@ -1,0 +1,17 @@
+[
+	{
+		"key": "fleet/tracking/tolerance",
+		"flags": 0,
+		"value": "NQ=="
+	},
+	{
+		"key": "fleet/zones/highway",
+		"flags": 0,
+		"value": "eyJuYW1lIjoiUm9kb3ZpYSBkb3MgSW1pZ3JhbnRlcyIsImxpbWl0IjoxMTB9"
+	},
+	{
+		"key": "fleet/zones/school",
+		"flags": 0,
+		"value": "eyJuYW1lIjoiRXNjb2xhIFPDo28gSm/Do28iLCJsaW1pdCI6MzB9"
+	}
+]

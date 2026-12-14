@@ -100,6 +100,25 @@ type Case struct {
 	Events           []Event      // what happened after the trigger, in time order
 }
 
+// Hide changes every text of the case that came from the services.
+func (c *Case) Hide(hide func(string) string) {
+	for i := range c.Failures {
+		c.Failures[i] = hide(c.Failures[i])
+	}
+	for i := range c.Steps {
+		c.Steps[i].Msg = hide(c.Steps[i].Msg)
+	}
+	for i := range c.Events {
+		e := &c.Events[i]
+		for _, s := range []*string{&e.Path, &e.Request, &e.Response, &e.Topic, &e.Error} {
+			*s = hide(*s)
+		}
+		for k, v := range e.Headers {
+			e.Headers[k] = hide(v)
+		}
+	}
+}
+
 // Result of a flow run.
 type Result struct {
 	Passed, Failed int
@@ -348,7 +367,7 @@ func (r *Runner) act(st flowyard.Step, timeout time.Duration) (*runtime.HTTPResu
 		_, err = r.Agent.Mongo(runtime.MongoRequest{URL: url, Document: st.Document})
 		return nil, err
 	case flowyard.SQLExec:
-		url, err := r.databaseURL(st.Service, infra.SQL)
+		url, err := r.databaseURL(st.Service, st.Language)
 		if err != nil {
 			return nil, err
 		}
@@ -655,7 +674,7 @@ func (r *Runner) check(st flowyard.Step, resp *runtime.HTTPResult, vars jsonmatc
 		return d, captured, nil
 
 	case flowyard.SQLQuery:
-		url, err := r.databaseURL(st.Service, infra.SQL)
+		url, err := r.databaseURL(st.Service, st.Language)
 		if err != nil {
 			return "", nil, err
 		}

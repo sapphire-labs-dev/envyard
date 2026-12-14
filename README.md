@@ -7,10 +7,10 @@
 Ephemeral environments on **kind** (local Kubernetes), derived from your **test scenarios**.
 
 You describe how services talk to each other in **`.flowyard`** files. Envyard works out who takes
-part, runs those services **for real**, adds the **infra** they ask for (Postgres, MySQL, MongoDB, Kafka, RabbitMQ, SQS, Redis, S3) and
+part, runs those services **for real**, adds the **infra** they ask for (Postgres, MySQL, CrateDB, MongoDB, Kafka, RabbitMQ, SQS, Redis, S3, Consul) and
 **mocks generated from the contracts** for everything else. Then it triggers each scenario and
 verifies every interaction. It works with any language: it only sees containers, environment
-variables, HTTP, Kafka and contracts (OpenAPI/AsyncAPI).
+variables, HTTP, messages (Kafka, RabbitMQ, SQS) and contracts (OpenAPI, AsyncAPI, Avro, Protobuf).
 
 ```
 @flow('checkout')
@@ -34,16 +34,20 @@ each person, in minutes, an environment of their own with only what their scenar
 ## Quick start
 
 Requires **Go 1.26+** to build, plus **Docker**, **kind** and **kubectl** to run environments.
-Java services with `build.type: jib` also need Maven.
+Java services with `build.type: jib` also need Maven, unless they have its wrapper (`mvnw`).
 
 ```bash
+git clone git@github.com:sapphire-labs-dev/envyard.git && cd envyard
 go build -o bin/ ./cmd/envyard      # bin/envyard (or bin/envyard.exe); put bin/ on your PATH
 cd examples/acme
 envyard doctor                      # checks tools, Docker, the workspace and the cluster
 envyard check                       # validates the scenarios against the contracts (no cluster)
-envyard test --local orders         # deploys each flow and runs its scenarios
+envyard test --local all            # builds the services, deploys each flow and runs its scenarios
 envyard ui                          # the same from the browser
 ```
+
+Keep the clone, and the binary inside it: on first use, Envyard compiles from there the small program that it runs in the
+cluster. To update, `git pull` and build again.
 
 `envyard --help` lists every command; `envyard <command> --help` shows its options and examples.
 
@@ -86,7 +90,7 @@ envyard status
 envyard down
 ```
 
-The entrypoint (the target of the first `When`) is exposed on `localhost:30080`.
+The entrypoint (the target of the first `When`) is exposed on `localhost:30080`, only to your machine.
 
 | Option | Effect |
 |---|---|
@@ -191,7 +195,7 @@ envyard ui          # opens http://localhost:7070
 ```
 
 - **Map** of the workspace architecture; pick a flow to see what runs for real, what is mocked and what is left out.
-- **Run** test/up/publish/down with the same options as the CLI, following a **live pipeline**.
+- **Run** test/up/down with the same options as the CLI, following a **live pipeline**.
 - **History** of runs with the report (sequence diagrams) and the log.
 
 The app is embedded in the binary. To work on it: `cd ui && npm install && npm run dev` (serves on
@@ -233,12 +237,28 @@ The app is embedded in the binary. To work on it: `cd ui && npm install && npm r
 Field and output reference (`{{jdbcUrl}}`, `{{bootstrapServers}}`...):
 [`docs/reference.md`](docs/reference.md#service-manifest).
 
-## 8. Layout
+## 8. Before using it at work
+
+- **A workspace is code.** `contracts.fetch` of the workspace and, when you build a service, its `image.build` run on your
+  machine with your permissions: use only workspaces and repositories that you trust. Even `envyard check` runs
+  `contracts.fetch`.
+- **Use test data.** Reports, the history of the UI and `.envyard/` have the requests, messages and logs of the services
+  as they were. Envyard keeps `.envyard/` out of git; take care of the reports that you share.
+- **Secrets**: write `{{secret.NAME}}` in manifests and scenarios, and Envyard reads the value from your machine and hides
+  it from what it writes ([how](docs/reference.md#secrets)). Anything else in `env` is written as it is.
+- **Logins**: for private registries, the `docker login` of the registries in use is copied to the local kind cluster, and
+  stays there until `envyard down`.
+- Envyard only talks to the kind cluster of the workspace (the context `kind-<cluster.name>`), never to another context of
+  your kubectl. `envyard down` deletes that cluster with all it has: do not give it the name of one you use for something else.
+- The entrypoint, the UI and the local registry listen on `127.0.0.1`. The infrastructure has fixed passwords, and is
+  reachable only inside the cluster.
+
+## 9. Layout
 
 ```
 cmd/envyard          CLI
 cmd/envyard-runtime  in-cluster binary: recording proxy and agent
-internal/engine      orchestration (deploy, test, publish) shared by the CLI and the UI
+internal/engine      orchestration (deploy, test) shared by the CLI and the UI
 internal/ui          server of `envyard ui` (embedded app)
 ui/                  the app's source (Svelte)
 internal/flowyard    .flowyard parsing and check
@@ -253,4 +273,10 @@ examples/request-reply  HTTP request that waits for a reply over Kafka, with por
 examples/ledger      Avro and Protobuf, with and without a Schema Registry, and MySQL (Go, Spring and Python)
 examples/reviews     HTTP service with MongoDB and S3 (Node.js)
 examples/shipping    RabbitMQ and SQS (Node.js, Spring and Python)
+examples/sensors     Consul (configuration and discovery) and CrateDB beside Postgres (Spring and Python)
+examples/fleet       Consul (keys from a file), CrateDB, MongoDB and Kafka together (Vert.x)
 ```
+
+## License
+
+[Apache License 2.0](LICENSE).

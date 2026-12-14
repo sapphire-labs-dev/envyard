@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,11 +19,13 @@ import (
 	"github.com/sapphire-labs-dev/envyard/internal/flowyard"
 	"github.com/sapphire-labs-dev/envyard/internal/infra"
 	"github.com/sapphire-labs-dev/envyard/internal/k8s"
+	"github.com/sapphire-labs-dev/envyard/internal/load"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 	"github.com/sapphire-labs-dev/envyard/internal/plan"
 	"github.com/sapphire-labs-dev/envyard/internal/render"
 	"github.com/sapphire-labs-dev/envyard/internal/runner"
 	"github.com/sapphire-labs-dev/envyard/internal/runtime"
+	"github.com/sapphire-labs-dev/envyard/internal/secret"
 )
 
 // Stages of bringing a flow up, then running it. The UI draws them as a pipeline.
@@ -75,15 +78,75 @@ type Engine struct {
 	Out     io.Writer
 	OnEvent func(Event)
 	OnPlan  func(*model.LoadedWorkspace, *plan.Plan) // the CLI prints the plan before deploying
+	What    string                                   // what runs, for who finds the cluster in use
 
-	built map[string]bool // local images built in this run: `test` deploys flow after flow and must not rebuild
+	secrets secret.Values  // those of the flow that runs
+	hiding  *secret.Writer // Out without them
+
+	runtime string          // image of the proxies and the agent, once built
+	built   map[string]bool // local images built in this run: `test` deploys flow after flow and must not rebuild
 }
 
 func (e *Engine) out() io.Writer {
-	if e.Out == nil {
-		return os.Stdout
+	if e.hiding == nil {
+		to := e.Out
+		if to == nil {
+			to = os.Stdout
+		}
+		e.hiding = &secret.Writer{To: to, Values: func() secret.Values { return e.secrets }}
 	}
-	return e.Out
+	return e.hiding
+}
+
+// hide keeps the secrets out of an error, which may have the log of a service.
+func (e *Engine) hide(err error) error {
+	if err == nil || e.secrets.Hide(err.Error()) == err.Error() {
+		return err
+	}
+	return model.Errorf("%s", e.secrets.Hide(err.Error()))
+}
+
+// envSecrets are the secrets that the services and the infrastructure of a plan use.
+func envSecrets(lw *model.LoadedWorkspace, p *plan.Plan) []string {
+	var texts []string
+	add := func(env map[string]string) { texts = slices.AppendSeq(texts, maps.Values(env)) }
+	for _, s := range p.Services {
+		if s.Mode.IsMock() {
+			continue
+		}
+		m := lw.MustService(s.Name).Manifest
+		add(m.Env)
+		for _, r := range m.Requires.Infra {
+			add(r.Env)
+			add(r.KV)
+		}
+		for _, r := range m.Requires.Services {
+			add(r.Env)
+		}
+	}
+	for name := range p.Infra {
+		add(lw.Workspace.Infra[name].Env)
+	}
+	return secret.Names(texts...)
+}
+
+// putSecrets gives the cluster the values that the environment variables refer to.
+func (e *Engine) putSecrets(cl execx.Cluster, p *plan.Plan, work string, templates map[string]string) error {
+	if len(templates) == 0 {
+		return nil
+	}
+	data := map[string]string{}
+	for k, t := range templates {
+		data[k] = e.secrets.Fill(t)
+	}
+	y, err := k8s.ToYAML([]k8s.Object{k8s.FlowSecretObject(data)})
+	if err != nil {
+		return err
+	}
+	if err := applyTo(cl, filepath.Join(work, "namespace.yaml"), []k8s.Object{k8s.NamespaceObject(p.Flow)}); err != nil {
+		return err
+	}
+	return cl.ApplySecret([]byte(y))
 }
 
 func (e *Engine) emit(ev Event) {
@@ -101,7 +164,7 @@ func (e *Engine) stage(flow, name string, n int) {
 func (e *Engine) done(flow, name string, err error) {
 	ev := Event{Type: "stage", Flow: flow, Stage: name, Status: runner.Passed}
 	if err != nil {
-		ev.Status, ev.Msg = runner.Failed, err.Error()
+		ev.Status, ev.Msg = runner.Failed, e.secrets.Hide(err.Error())
 	}
 	e.emit(ev)
 }
@@ -116,9 +179,9 @@ func PlanFor(lw *model.LoadedWorkspace, fl *flowyard.Flow, opt plan.Options) (*p
 	}, opt)
 }
 
-// Deploy creates/reuses the cluster, builds and loads images, applies the flow (with recording proxies and
+// deploy creates/reuses the cluster, builds and loads images, applies the flow (with recording proxies and
 // the agent) and waits for every rollout. It returns the cluster and the applied manifests file.
-func (e *Engine) Deploy(lw *model.LoadedWorkspace, p *plan.Plan, skipBuild bool, timeout string) (execx.Cluster, string, error) {
+func (e *Engine) deploy(lw *model.LoadedWorkspace, p *plan.Plan, skipBuild bool, timeout string) (execx.Cluster, string, error) {
 	cl := execx.Cluster{Name: lw.Workspace.Cluster.Name}
 	var (
 		runtimeImage, resources string
@@ -148,9 +211,45 @@ func (e *Engine) Deploy(lw *model.LoadedWorkspace, p *plan.Plan, skipBuild bool,
 	return cl, resources, nil
 }
 
+// lock takes the cluster of a workspace: two runs at once would delete each other's services.
+func (e *Engine) lock(lw *model.LoadedWorkspace) (func(), error) {
+	what := e.What
+	if what == "" {
+		what = "envyard"
+	}
+	return execx.Cluster{Name: lw.Workspace.Cluster.Name}.Lock(what)
+}
+
+// Up deploys a flow and leaves it there. It returns the cluster and the applied manifests file.
+func (e *Engine) Up(lw *model.LoadedWorkspace, p *plan.Plan, skipBuild bool, timeout string) (execx.Cluster, string, error) {
+	release, err := e.lock(lw)
+	if err != nil {
+		return execx.Cluster{}, "", err
+	}
+	defer release()
+	if e.secrets, err = secret.Read(envSecrets(lw, p)); err != nil {
+		return execx.Cluster{}, "", err
+	}
+	cl, file, err := e.deploy(lw, p, skipBuild, timeout)
+	return cl, file, e.hide(err)
+}
+
+// Down deletes the cluster of a workspace; false: there was none.
+func (e *Engine) Down(lw *model.LoadedWorkspace) (bool, error) {
+	release, err := e.lock(lw)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	cl := execx.Cluster{Name: lw.Workspace.Cluster.Name}
+	if !cl.Exists() {
+		return false, nil
+	}
+	return true, cl.Delete()
+}
+
 func (e *Engine) work(lw *model.LoadedWorkspace, flow string) (string, error) {
-	dir := filepath.Join(lw.Root(), ".envyard", flow)
-	return dir, os.MkdirAll(dir, 0o755)
+	return model.WorkDir(lw.Root(), flow)
 }
 
 func (e *Engine) cluster(lw *model.LoadedWorkspace, cl execx.Cluster, flow string) error {
@@ -186,10 +285,14 @@ func (e *Engine) images(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Pla
 	if err := e.checkPublished(p, lw.Workspace.Registry.Local); err != nil {
 		return "", err
 	}
-	runtimeImage, err := execx.BuildRuntimeImage(e.Version)
-	if err != nil {
-		return "", err
+	if e.runtime == "" {
+		image, err := execx.BuildRuntimeImage(e.Version)
+		if err != nil {
+			return "", err
+		}
+		e.runtime = image
 	}
+	runtimeImage := e.runtime
 	if err := cl.LoadImage(runtimeImage); err != nil {
 		return "", err
 	}
@@ -222,22 +325,25 @@ func (e *Engine) namespace(cl execx.Cluster, flow string) error {
 }
 
 func (e *Engine) apply(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan, runtimeImage, timeout string) (string, []k8s.Object, error) {
-	objs, err := render.Render(lw, p, render.Options{
-		BuildID:      strconv.FormatInt(time.Now().UnixMilli(), 10),
-		RuntimeImage: runtimeImage,
-	})
+	buildID := strconv.FormatInt(time.Now().UnixMilli(), 10)
+	objs, err := render.Render(lw, p, render.Options{BuildID: buildID, RuntimeImage: runtimeImage})
 	if err != nil {
 		return "", nil, err
 	}
+	templates := render.TakeSecrets(objs, buildID)
 	work, err := e.work(lw, p.Flow)
 	if err != nil {
 		return "", nil, err
 	}
-	if err := e.logins(cl, p, work); err != nil {
+	if err := e.logins(lw, cl, p, work); err != nil {
+		return "", nil, err
+	}
+	if err := e.putSecrets(cl, p, work, templates); err != nil {
 		return "", nil, err
 	}
 	needs := func(cap string) bool { _, ok := p.Infra[cap]; return ok }
-	if slices.ContainsFunc([]string{"s3", model.Kafka, model.RabbitMQ, model.SQS}, needs) {
+	first := append([]string{"s3", model.Kafka, model.RabbitMQ, model.SQS, model.Consul, "cratedb"}, model.SortedKeys(lw.Workspace.Infra)...)
+	if slices.ContainsFunc(first, needs) {
 		// before the services: one that gets there first would create its topics with the broker's defaults, and
 		// would not find its buckets or schemas
 		base := render.Base(objs)
@@ -321,6 +427,47 @@ func (e *Engine) definitions(lw *model.LoadedWorkspace, agent *runner.AgentClien
 	return nil
 }
 
+// scripts runs the .sql files of the real services in CrateDB.
+func (e *Engine) scripts(lw *model.LoadedWorkspace, agent *runner.AgentClient, p *plan.Plan) error {
+	for _, s := range p.Services {
+		svc := lw.MustService(s.Name)
+		req := svc.Manifest.Requires.Infra["cratedb"]
+		if s.Mode.IsMock() || len(req.Scripts) == 0 {
+			continue
+		}
+		db, name, _ := infra.DatabaseOf(svc, infra.Crate)
+		for _, f := range req.Scripts {
+			b, err := os.ReadFile(svc.Resolve(f))
+			if err == nil {
+				_, err = agent.SQL(runtime.SQLRequest{URL: db.URL(s.Name, name), SQL: string(b), Script: true})
+			}
+			if err != nil {
+				return model.Errorf("%s: %s: %v", s.Name, f, err)
+			}
+			fmt.Fprintf(e.out(), "  cratedb: %s of %s\n", f, s.Name)
+		}
+	}
+	return nil
+}
+
+// consulKV are the keys that the real services ask for (Validate makes sure they agree).
+func (e *Engine) consulKV(lw *model.LoadedWorkspace, p *plan.Plan) (map[string][]byte, error) {
+	out := map[string][]byte{}
+	for _, s := range p.Services {
+		if s.Mode.IsMock() {
+			continue
+		}
+		kv, err := load.ConsulKV(lw.MustService(s.Name))
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range kv {
+			out[k] = []byte(e.secrets.Fill(string(v)))
+		}
+	}
+	return out, nil
+}
+
 // prepare creates the topics, queues and buckets, and registers the schemas.
 func (e *Engine) prepare(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan) error {
 	base, stop, err := runner.PortForward(cl.Context())
@@ -329,6 +476,9 @@ func (e *Engine) prepare(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Pl
 	}
 	defer stop()
 	agent := runner.NewAgentClient(base)
+	if err := agent.Reach(infraAddresses(lw, p)); err != nil {
+		return err
+	}
 	if buckets := p.Infra["s3"]; len(buckets) > 0 {
 		if err := agent.CreateBuckets(buckets); err != nil {
 			return err
@@ -347,6 +497,19 @@ func (e *Engine) prepare(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Pl
 	}
 	if err := e.definitions(lw, agent, p); err != nil {
 		return err
+	}
+	if err := e.scripts(lw, agent, p); err != nil {
+		return err
+	}
+	if _, ok := p.Infra[model.Consul]; ok {
+		kv, err := e.consulKV(lw, p)
+		if err == nil {
+			err = agent.SetUpConsul(runtime.ConsulRequest{KV: kv})
+		}
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(e.out(), "  consul: %d key(s)\n", len(kv))
 	}
 	if _, ok := p.Infra[model.Kafka]; !ok {
 		return nil
@@ -372,9 +535,11 @@ func (e *Engine) prepare(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Pl
 // is how long a partition may stay with a pod that stopped without leaving its group.
 const consumersTimeout = 2 * time.Minute
 
+func notName(r rune) bool { return r == ' ' || r == ',' || r == ':' }
+
 // consumers waits until the services read the topics they declare. It only warns: a service may read without
 // a consumer group, which Kafka does not show.
-func (e *Engine) consumers(agent *runner.AgentClient, p *plan.Plan) error {
+func (e *Engine) consumers(cl execx.Cluster, agent *runner.AgentClient, p *plan.Plan) error {
 	if len(p.Consumers) == 0 {
 		return nil
 	}
@@ -406,18 +571,30 @@ func (e *Engine) consumers(agent *runner.AgentClient, p *plan.Plan) error {
 	for _, l := range left {
 		fmt.Fprintf(e.out(), "  warning: after %s, %s; the scenarios may lose messages\n", consumersTimeout, l)
 	}
+	for _, s := range p.Services { // why they do not read is usually there
+		if !slices.ContainsFunc(left, func(l string) bool { return slices.Contains(strings.FieldsFunc(l, notName), s.Name) }) {
+			continue
+		}
+		if log := cl.ServiceLog(s.Name, 15); log != "" {
+			fmt.Fprintf(e.out(), "  --- end of the log of %s ---\n%s\n", s.Name, log)
+		}
+	}
 	return nil
 }
 
 func (e *Engine) rollouts(cl execx.Cluster, objs []k8s.Object, timeout string) error {
+	limit, err := time.ParseDuration(timeout)
+	if err != nil {
+		return model.Errorf("--timeout: %v", err)
+	}
+	var names []string
 	for _, o := range objs {
 		if k8s.Kind(o) == "Deployment" {
-			if err := cl.WaitRollout(k8s.Name(o), timeout); err != nil {
-				return err
-			}
+			names = append(names, k8s.Name(o))
 		}
 	}
-	return nil
+	fmt.Fprintf(e.out(), "  waiting for %s\n", strings.Join(names, ", "))
+	return cl.WaitRollouts(names, limit)
 }
 
 // checkPublished fails early when the cluster would not find the published image of a real service: in the local
@@ -481,11 +658,16 @@ func (e *Engine) checkPublished(p *plan.Plan, local bool) error {
 
 // logins gives the cluster, which runs on this machine, the docker logins it needs to pull the published images of
 // the plan: only those of their registries.
-func (e *Engine) logins(cl execx.Cluster, p *plan.Plan, work string) error {
+func (e *Engine) logins(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan, work string) error {
 	var images []string
 	for _, s := range p.Services {
 		if s.Mode == plan.Image {
 			images = append(images, s.Image)
+		}
+	}
+	for name := range p.Infra {
+		if own, ok := lw.Workspace.Infra[name]; ok {
+			images = append(images, own.Image)
 		}
 	}
 	if len(images) == 0 {
@@ -537,6 +719,11 @@ type TestOptions struct {
 func (e *Engine) Test(lw *model.LoadedWorkspace, cat *flowyard.Catalog, flows []string, opt TestOptions) (runner.Result, map[string]map[string]string, error) {
 	total := runner.Result{}
 	modes := map[string]map[string]string{}
+	release, err := e.lock(lw)
+	if err != nil {
+		return total, modes, err
+	}
+	defer release()
 	for _, name := range flows {
 		fl, known := cat.Flows[name]
 		if !known {
@@ -544,12 +731,16 @@ func (e *Engine) Test(lw *model.LoadedWorkspace, cat *flowyard.Catalog, flows []
 			return total, modes, err
 		}
 		res, err := e.testFlow(lw, cat, name, opt, modes)
+		var down clusterError
+		if !errors.As(err, &down) {
+			err = e.hide(err)
+		}
 		if err != nil {
 			fmt.Fprintf(e.out(), "\nerror: flow '%s' did not run: %v\n", name, err)
 			res = e.notRun(fl, err)
 		}
 		total.Add(res)
-		var down clusterError
+		e.hiding.Flush()
 		if errors.As(err, &down) {
 			return total, modes, err
 		}
@@ -580,8 +771,19 @@ func (e *Engine) testFlow(lw *model.LoadedWorkspace, cat *flowyard.Catalog, name
 	for _, s := range p.Services {
 		modes[fl.Name][s.Name] = strings.Replace(s.Mode.String(), " (OpenAPI)", "", 1)
 	}
+	if e.secrets, err = secret.Read(fl.Secrets()); err != nil {
+		return runner.Result{}, err
+	}
+	env, err := secret.Read(envSecrets(lw, p))
+	if err != nil && !opt.SkipDeploy { // without a deploy they are only there to be hidden
+		return runner.Result{}, err
+	}
+	maps.Copy(e.secrets, env)
 	if !opt.SkipDeploy {
-		if _, _, err := e.Deploy(lw, p, opt.SkipBuild, opt.Timeout); err != nil {
+		if cl, _, err := e.deploy(lw, p, opt.SkipBuild, opt.Timeout); err != nil {
+			if cl.ActiveFlow() == p.Flow {
+				e.saveLogs(lw, cl, p)
+			}
 			return runner.Result{}, err
 		}
 	}
@@ -612,14 +814,19 @@ func (e *Engine) notRun(fl *flowyard.Flow, err error) runner.Result {
 func (e *Engine) run(lw *model.LoadedWorkspace, fl *flowyard.Flow, p *plan.Plan, reset bool) (runner.Result, error) {
 	fmt.Fprintf(e.out(), "\n==> running flow '%s'\n", fl.Name)
 	e.emit(Event{Type: "stage", Flow: fl.Name, Stage: StageRun, Status: runner.Running})
-	base, stop, err := runner.PortForward("kind-" + lw.Workspace.Cluster.Name)
+	cl := execx.Cluster{Name: lw.Workspace.Cluster.Name}
+	base, stop, err := runner.PortForward(cl.Context())
 	if err != nil {
 		e.done(fl.Name, StageRun, err)
 		return runner.Result{}, err
 	}
 	defer stop()
 	agent := runner.NewAgentClient(base)
-	if err := e.consumers(agent, p); err != nil {
+	if err := agent.Reach(addresses(lw, p)); err != nil {
+		e.done(fl.Name, StageRun, err)
+		return runner.Result{}, err
+	}
+	if err := e.consumers(cl, agent, p); err != nil {
 		e.done(fl.Name, StageRun, err)
 		return runner.Result{}, err
 	}
@@ -637,16 +844,75 @@ func (e *Engine) run(lw *model.LoadedWorkspace, fl *flowyard.Flow, p *plan.Plan,
 			brokers = append(brokers, b)
 		}
 	}
+	clean := ResetFor(p)
+	if _, ok := p.Infra[model.Consul]; ok {
+		kv, err := e.consulKV(lw, p)
+		if err != nil {
+			return runner.Result{}, err
+		}
+		clean.Consul = &runtime.ConsulRequest{KV: kv}
+	}
 	r := &runner.Runner{Brokers: brokers, LW: lw, Agent: agent, Out: e.out(),
-		Recorded: recorded, Workers: workers, ResetAll: reset, Reset: ResetFor(p),
-		Progress: func(pr runner.Progress) { e.emit(Event{Type: "progress", Flow: fl.Name, Progress: &pr}) }}
-	res := r.RunFlow(fl)
+		Recorded: recorded, Workers: workers, ResetAll: reset, Reset: clean,
+		Progress: func(pr runner.Progress) {
+			pr.Msg = e.secrets.Hide(pr.Msg)
+			e.emit(Event{Type: "progress", Flow: fl.Name, Progress: &pr})
+		}}
+	res := r.RunFlow(fl.WithSecrets(e.secrets))
+	for i := range res.Cases {
+		res.Cases[i].Hide(e.secrets.Hide)
+	}
 	var failed error
 	if res.Failed > 0 {
 		failed = fmt.Errorf("%d scenario(s) failed", res.Failed)
+		e.saveLogs(lw, cl, p)
 	}
 	e.done(fl.Name, StageRun, failed)
 	return res, nil
+}
+
+// addresses are the host:port of what a flow has in the cluster: the services, their proxies and the infrastructure.
+func addresses(lw *model.LoadedWorkspace, p *plan.Plan) []string {
+	var out []string
+	for _, s := range p.Services {
+		if m := lw.MustService(s.Name).Manifest; !m.Worker {
+			out = append(out, fmt.Sprintf("%s:%d", s.Name, m.Port), fmt.Sprintf("%s-real:%d", s.Name, m.Port),
+				fmt.Sprintf("%s:%d", s.Name, runtime.AdminPort))
+		}
+	}
+	return append(out, infraAddresses(lw, p)...)
+}
+
+func infraAddresses(lw *model.LoadedWorkspace, p *plan.Plan) []string {
+	var out []string
+	for _, name := range model.SortedKeys(p.Infra) {
+		if c, err := infra.In(lw, name); err == nil {
+			o := c.Outputs("", "")
+			out = append(out, o["host"]+":"+o["port"])
+		}
+	}
+	return out
+}
+
+// saveLogs keeps the logs of the real services: the next flow deletes their pods.
+func (e *Engine) saveLogs(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Plan) {
+	var names []string
+	for _, s := range p.Services {
+		if !s.Mode.IsMock() {
+			names = append(names, s.Name)
+		}
+	}
+	dir, err := e.work(lw, p.Flow)
+	n := 0
+	if err == nil {
+		dir = filepath.Join(dir, "logs")
+		n, err = cl.SaveLogs(names, dir, e.secrets.Hide)
+	}
+	if err != nil {
+		fmt.Fprintf(e.out(), "  warning: the logs of the services were not saved: %v\n", err)
+	} else if n > 0 {
+		fmt.Fprintf(e.out(), "\nlogs of the services: %s\n", dir)
+	}
 }
 
 // ResetFor lists what a reset cleans in this plan: every database, S3, Redis, the queues and the Kafka consumers' lag.

@@ -80,6 +80,7 @@
           style: `stroke-dasharray: 5 4; stroke: rgba(61,220,190,.5); ${plan && !inPlan(s.name) ? dim : ''}` });
       }
       for (const i of s.infra || []) {
+        if (topics.some(([t]) => t.broker === i)) continue; // its topics and queues already say it uses the broker
         if (!used.has('i:' + i)) {
           used.add('i:' + i);
           add({ id: 'i:' + i, type: 'resource', position: { x: 0, y: 0 }, data: { kind: 'infra', tech: i, name: i } }, 130, 38);

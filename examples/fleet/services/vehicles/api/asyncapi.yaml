@@ -1,0 +1,12 @@
+asyncapi: 2.6.0
+info: { title: vehicles events, version: "1.0" }
+channels:
+  vehicle-blocked:
+    subscribe:
+      message:
+        payload:
+          type: object
+          required: [vehicleId, tickets]
+          properties:
+            vehicleId: { type: string }
+            tickets: { type: integer }

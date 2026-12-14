@@ -30,6 +30,11 @@ type Agent struct {
 	Rabbit string // AMQP URL; empty when the flow has no RabbitMQ
 	SQS    string // URL of the proxy in front of SQS; empty without one
 
+	Consul         string          // URL of Consul; empty when the flow has none
+	ConsulServices []ConsulService // those that others can find there
+
+	listPods func(context.Context) ([]pod, error) // a field for the tests
+
 	schemas schemaCache
 	objects s3State
 	rabbit  rabbitState
@@ -48,13 +53,15 @@ type Agent struct {
 
 // NewAgent creates an agent.
 func NewAgent(namespace string, kafka []string) *Agent {
-	return &Agent{
+	a := &Agent{
 		Namespace: namespace,
 		Kafka:     kafka,
 		http:      &http.Client{Timeout: 30 * time.Second},
 		actions:   &http.Client{},
 		marks:     map[string]map[int32]int64{},
 	}
+	a.listPods = a.pods
+	return a
 }
 
 // Handler is the agent API used by the CLI.
@@ -83,6 +90,8 @@ func (a *Agent) Handler() http.Handler {
 	mux.HandleFunc("POST /rabbitmq/definitions", a.handleDefinitions)
 	mux.HandleFunc("POST /rabbitmq/consumers", a.handleRabbitConsumers)
 	mux.HandleFunc("POST /sqs/queues", a.handleQueues)
+	mux.HandleFunc("POST /consul", a.handleConsul)
+	mux.HandleFunc("POST /reach", a.handleReach)
 	mux.HandleFunc("POST /brokers/{broker}/send", a.brokerCall(brokerSend))
 	mux.HandleFunc("POST /brokers/{broker}/mark", a.brokerCall(brokerMark))
 	mux.HandleFunc("GET /brokers/{broker}/messages", a.brokerCall(a.brokerMessages))

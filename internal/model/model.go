@@ -18,6 +18,9 @@ func (e *Error) Error() string { return e.Msg }
 // Errorf builds a user-facing error.
 func Errorf(format string, args ...any) error { return &Error{Msg: fmt.Sprintf(format, args...)} }
 
+// APIVersion is the format of the YAML files that this Envyard reads.
+const APIVersion = "envyard.io/v1alpha1"
+
 // Workspace is the catalog of services. Lives in envyard-workspace.yaml.
 // Flows are not declared here: they come from the @flow of .flowyard files.
 type Workspace struct {
@@ -29,8 +32,21 @@ type Workspace struct {
 	Registry   Registry              `yaml:"registry"`
 	Contracts  Contracts             `yaml:"contracts"`
 	Services   map[string]ServiceRef `yaml:"services"`
+	Infra      map[string]OwnInfra   `yaml:"infra"`
 	// LegacyFlows is the v0.1 'flows:' list; only read to tell users to migrate.
 	LegacyFlows any `yaml:"flows"`
+}
+
+// OwnInfra is a piece of infrastructure that Envyard does not have: services ask for it in requires.infra by its name.
+type OwnInfra struct {
+	Image     string            `yaml:"image"`
+	Port      int               `yaml:"port"`
+	MorePorts []int             `yaml:"morePorts"`
+	Args      []string          `yaml:"args"`
+	Env       map[string]string `yaml:"env"`
+	Health    string            `yaml:"health"` // an HTTP path; default: it is ready when the port takes connections
+	Memory    string            `yaml:"memory"`
+	Files     map[string]string `yaml:"files"` // path in the container -> file, relative to the workspace
 }
 
 // Cluster is the kind cluster of the workspace.
@@ -129,6 +145,7 @@ type Resources struct {
 // Provides lists the contracts a service offers: its HTTP API and the messages it publishes.
 type Provides struct {
 	HTTP   *HTTP   `yaml:"http"`
+	Consul string  `yaml:"consul"` // its name in Consul; default: the name of the service
 	Events []Event `yaml:"events"`
 }
 
@@ -143,6 +160,9 @@ const (
 	RabbitMQ = "rabbitmq"
 	SQS      = "sqs"
 )
+
+// Consul is the capability with keys and the addresses of the services.
+const Consul = "consul"
 
 // Address is where messages go: a Kafka topic, an SQS queue or, in RabbitMQ, "exchange/routing key" or the queue of
 // the default exchange.
@@ -216,8 +236,13 @@ type InfraRequirement struct {
 	Buckets  []string `yaml:"buckets"` // s3: created before the services start
 	// Definitions is a RabbitMQ definitions file (what "rabbitmqctl export_definitions" writes): its exchanges, queues
 	// and bindings are created before the services start.
-	Definitions string            `yaml:"definitions"`
-	Env         map[string]string `yaml:"env"`
+	Definitions string `yaml:"definitions"`
+	// Scripts are .sql files that run in CrateDB before the services start.
+	Scripts []string `yaml:"scripts"`
+	// KV are keys of Consul and KVFile a file that "consul kv export" wrote: they are there when the services start.
+	KV     map[string]string `yaml:"kv"`
+	KVFile string            `yaml:"kvFile"`
+	Env    map[string]string `yaml:"env"`
 }
 
 // ServiceRequirement maps the address of another service to env vars.
@@ -255,6 +280,14 @@ func (s *Service) OpenAPIPath() string {
 		return ""
 	}
 	return s.Provides.HTTP.OpenAPI
+}
+
+// ConsulName is how other services find this one in Consul.
+func (s *LoadedService) ConsulName() string {
+	if n := s.Manifest.Provides.Consul; n != "" {
+		return n
+	}
+	return s.Name
 }
 
 // Mockable reports whether a mock can be generated for this service.

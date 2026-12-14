@@ -96,7 +96,7 @@ func TestOrdersOnlyRendersMocksBehindRealServiceNames(t *testing.T) {
 
 func TestKindConfigMapsHostPort(t *testing.T) {
 	cfg := render.KindConfig(8088, false)
-	if !strings.Contains(cfg, "containerPort: 30080") || !strings.Contains(cfg, "hostPort: 8088") {
+	if !strings.Contains(cfg, "containerPort: 30080") || !strings.Contains(cfg, "hostPort: 8088") || !strings.Contains(cfg, `listenAddress: "127.0.0.1"`) {
 		t.Fatal(cfg)
 	}
 	if strings.Contains(cfg, "containerdConfigPatches") {

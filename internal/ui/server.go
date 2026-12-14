@@ -76,9 +76,12 @@ func (s *Server) Handler() http.Handler {
 }
 
 // guard protects a server that can run commands on this machine from other web pages: requests must be
-// addressed to localhost (no DNS rebinding) and state changes must come from this app (no CSRF).
+// addressed to localhost (no DNS rebinding), state changes must come from this app (no CSRF) and no other page may show
+// it in a frame (no clickjacking).
 func guard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		host, _, err := net.SplitHostPort(r.Host)
 		if err != nil {
 			host = r.Host
@@ -196,7 +199,12 @@ func (s *Server) deleteRun(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) reportHTML(w http.ResponseWriter, r *http.Request) {
-	http.ServeFile(w, r, s.history.reportFile(r.PathValue("id")))
+	run := s.history.get(r.PathValue("id")) // only known ids become file names
+	if run == nil {
+		http.NotFound(w, r)
+		return
+	}
+	http.ServeFile(w, r, s.history.reportFile(run.ID))
 }
 
 // stream sends what happened so far, then live updates, as server-sent events.
@@ -302,6 +310,9 @@ func (s *Server) execute(run *Run) {
 		fmt.Fprintf(run, "\nerror: %v\n", err)
 	}
 	run.finish(err)
+	if _, err := model.WorkDir(filepath.Dir(s.cfg.WorkspaceFile)); err != nil {
+		fmt.Fprintln(os.Stderr, "cannot save run:", err)
+	}
 	if err := s.history.save(run); err != nil {
 		fmt.Fprintln(os.Stderr, "cannot save run:", err)
 	}
@@ -328,7 +339,8 @@ func (s *Server) operate(run *Run) (err error) {
 	if len(v.Errors) > 0 {
 		return model.Errorf("workspace: %s", strings.Join(v.Errors, "; "))
 	}
-	eng := &engine.Engine{Version: s.cfg.Version, Out: run, OnEvent: func(ev engine.Event) {
+	what := strings.TrimSpace("envyard ui: " + req.Kind + " " + req.Flow)
+	eng := &engine.Engine{Version: s.cfg.Version, Out: run, What: what, OnEvent: func(ev engine.Event) {
 		if ev.Progress != nil {
 			ev.Progress.File = relPath(lw.Root(), ev.Progress.File)
 		}
@@ -345,12 +357,11 @@ func (s *Server) operate(run *Run) (err error) {
 
 	switch req.Kind {
 	case "down":
-		cl := execx.Cluster{Name: lw.Workspace.Cluster.Name}
-		if !cl.Exists() {
-			fmt.Fprintf(run, "cluster '%s' does not exist; nothing to do\n", cl.Name)
-			return nil
+		existed, err := eng.Down(lw)
+		if err == nil && !existed {
+			fmt.Fprintf(run, "cluster '%s' does not exist; nothing to do\n", lw.Workspace.Cluster.Name)
 		}
-		return cl.Delete()
+		return err
 	}
 
 	if bad := cat.Errors(req.Flow); len(bad) > 0 {
@@ -370,7 +381,7 @@ func (s *Server) operate(run *Run) (err error) {
 			return err
 		}
 		run.event(engine.Event{Type: "plan", Flow: fl.Name, Plan: engine.ViewOf(p)})
-		_, _, err = eng.Deploy(lw, p, req.SkipBuild, "300s")
+		_, _, err = eng.Up(lw, p, req.SkipBuild, "300s")
 		return err
 	}
 

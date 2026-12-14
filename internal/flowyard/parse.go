@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sapphire-labs-dev/envyard/internal/infra"
 	"github.com/sapphire-labs-dev/envyard/internal/jsonmatch"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 )
@@ -37,8 +38,8 @@ const (
 	MessageInput              // [KAFKA_MESSAGE] inputs to (topic) with json; also [RABBITMQ] and [SQS]
 	MessageOutput             // [svc] [KAFKA_MESSAGE] outputs to (topic) with json; also [RABBITMQ] and [SQS]
 	HTTPMock                  // Mock [svc] [HTTP] METHOD path responds status with json
-	SQLExec                   // [SQL] executes "statement" on [svc]
-	SQLQuery                  // [svc] [SQL] query "select" with [rows]
+	SQLExec                   // [SQL] executes "statement" on [svc]; also [CRATE]
+	SQLQuery                  // [svc] [SQL] query "select" with [rows]; also [CRATE]
 	MongoExec                 // [MONGO] executes {command} on [svc]
 	MongoQuery                // [svc] [MONGO] query (collection) {filter} with [documents]
 	S3Input                   // [S3] inputs to (bucket/key) with content
@@ -71,6 +72,8 @@ type Step struct {
 	Topic   string // of a message: its address in the broker; KafkaMock: the topic it listens to
 	Status  int
 	SQL     string
+	// Language is the kind of database of SQLExec and SQLQuery: infra.SQL or infra.Crate.
+	Language infra.Language
 	// Collection and Document are for MongoDB. Document is the filter of a query or the command, as JSON text: the
 	// order of its fields matters.
 	Collection string
@@ -171,14 +174,15 @@ func (d Diagnostic) String() string {
 
 var (
 	tagRe        = regexp.MustCompile(`@([A-Za-z_][\w-]*)(?:\(\s*'([^']*)'\s*\))?`)
+	flowName     = regexp.MustCompile(`^[\pL\pN][\pL\pN ._-]{0,99}$`)
 	tagLineRe    = regexp.MustCompile(`^(@[A-Za-z_][\w-]*(\(\s*'[^']*'\s*\))?\s*)+$`)
 	svc          = `\[([A-Za-z0-9_.-]+)\]`
 	httpReqRe    = regexp.MustCompile(`(?s)^(?:` + svc + `\s+)?\[HTTP\]\s+([A-Za-z]+)\s+(\S+)\s+inputs\s+` + svc + `(?:\s+with\s+(.*))?$`)
 	httpRespRe   = regexp.MustCompile(`(?s)^` + svc + `\s+\[HTTP\]\s+responds\s+(\d{3})(?:\s+with\s+(.*))?$`)
 	mockRe       = regexp.MustCompile(`(?s)^Mock\s+` + svc + `\s+\[HTTP\]\s+([A-Za-z]+)\s+(\S+)\s+responds\s+(\d{3})(?:\s+with\s+(.*))?$`)
 	sqlString    = `("(?:[^"\\]|\\.)*")`
-	sqlExecRe    = regexp.MustCompile(`(?s)^\[SQL\]\s+executes\s+` + sqlString + `\s+on\s+` + svc + `$`)
-	sqlQueryRe   = regexp.MustCompile(`(?s)^` + svc + `\s+\[SQL\]\s+query\s+` + sqlString + `(?:\s+with\s+(.*))?$`)
+	sqlExecRe    = regexp.MustCompile(`(?s)^\[(SQL|CRATE)\]\s+executes\s+` + sqlString + `\s+on\s+` + svc + `$`)
+	sqlQueryRe   = regexp.MustCompile(`(?s)^` + svc + `\s+\[(SQL|CRATE)\]\s+query\s+` + sqlString + `(?:\s+with\s+(.*))?$`)
 	mongoExecRe  = regexp.MustCompile(`(?s)^\[MONGO\]\s+executes\s+(\{.*\})\s+on\s+` + svc + `$`)
 	mongoQueryRe = regexp.MustCompile(`(?s)^` + svc + `\s+\[MONGO\]\s+query\s+\(([^)]+)\)(?:\s+(\{.*\}))?$`)
 	s3Re         = regexp.MustCompile(`(?s)^(?:` + svc + `\s+)?\[S3\]\s+(inputs|outputs)\s+to\s+\(\s*([^/()\s]+)/([^()]+)\)(?:\s+with\s+(.*))?$`)
@@ -416,6 +420,9 @@ func Parse(file, content string) (*File, []Diagnostic) {
 		errAt(flows[0].Line, "@flow needs a name: @flow('checkout')")
 	default:
 		f.Flow = strings.TrimSpace(flows[0].Arg)
+		if !flowName.MatchString(f.Flow) { // it also names a folder
+			errAt(flows[0].Line, "invalid flow name '%s' (letters, digits, spaces, '.', '_' and '-', starting with a letter or digit)", f.Flow)
+		}
 	}
 	if f.Timeout == 0 {
 		f.Timeout = DefaultTimeout
@@ -476,7 +483,7 @@ func parseInstruction(text string, role Role, line int) (Step, string) {
 	}
 	st.Headers = headers
 	if headers != nil {
-		if strings.Contains(head, "[SQL]") || strings.Contains(head, "[MONGO]") {
+		if strings.Contains(head, "[SQL]") || strings.Contains(head, "[CRATE]") || strings.Contains(head, "[MONGO]") {
 			return st, "database instructions have no headers"
 		}
 		text = head
@@ -502,26 +509,26 @@ func parseInstruction(text string, role Role, line int) (Step, string) {
 		}
 	case sqlExecRe.MatchString(text):
 		m := sqlExecRe.FindStringSubmatch(text)
-		st.Kind, st.Service = SQLExec, m[2]
-		q, err := strconv.Unquote(m[1])
-		if err != nil {
-			return st, "invalid SQL string: " + err.Error()
-		}
-		st.SQL = q
-		if role == Expectation {
-			return st, "'executes' is an action; to check the database use: Then [svc] [SQL] query \"SELECT ...\" with [...]"
-		}
-		return st, ""
-	case sqlQueryRe.MatchString(text):
-		m := sqlQueryRe.FindStringSubmatch(text)
-		st.Kind, st.Service, body = SQLQuery, m[1], m[3]
+		st.Kind, st.Language, st.Service = SQLExec, infra.Language(m[1]), m[3]
 		q, err := strconv.Unquote(m[2])
 		if err != nil {
 			return st, "invalid SQL string: " + err.Error()
 		}
 		st.SQL = q
+		if role == Expectation {
+			return st, fmt.Sprintf("'executes' is an action; to check the database use: Then [svc] [%s] query \"SELECT ...\" with [...]", st.Language)
+		}
+		return st, ""
+	case sqlQueryRe.MatchString(text):
+		m := sqlQueryRe.FindStringSubmatch(text)
+		st.Kind, st.Service, st.Language, body = SQLQuery, m[1], infra.Language(m[2]), m[4]
+		q, err := strconv.Unquote(m[3])
+		if err != nil {
+			return st, "invalid SQL string: " + err.Error()
+		}
+		st.SQL = q
 		if role == Action {
-			return st, "'query' is a check: use it with Then (to change data, use [SQL] executes \"...\" on [svc])"
+			return st, fmt.Sprintf("'query' is a check: use it with Then (to change data, use [%s] executes \"...\" on [svc])", st.Language)
 		}
 	case mongoExecRe.MatchString(text):
 		m := mongoExecRe.FindStringSubmatch(text)
@@ -626,7 +633,7 @@ func parseInstruction(text string, role Role, line int) (Step, string) {
 		return st, "cannot understand instruction: " + short(text) +
 			" (expected [HTTP] ... inputs [svc], [svc] [HTTP] responds NNN, [KAFKA_MESSAGE] inputs|outputs to (topic), " +
 			"[RABBITMQ] inputs|outputs to (exchange/routing.key) or (queue), [SQS] inputs|outputs to (queue), " +
-			"Mock [svc] [HTTP] ... responds NNN, Mock on (topic) ... outputs to (topic), [SQL] executes \"...\" on [svc], [svc] [SQL] query \"...\", " +
+			"Mock [svc] [HTTP] ... responds NNN, Mock on (topic) ... outputs to (topic), [SQL] executes \"...\" on [svc], [svc] [SQL] query \"...\" (or [CRATE] for both), " +
 			"[MONGO] executes {...} on [svc], [svc] [MONGO] query (collection) {...}, " +
 			"[S3] inputs to (bucket/key) or [svc] [S3] outputs to (bucket/key))"
 	}

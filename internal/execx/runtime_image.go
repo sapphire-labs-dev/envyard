@@ -2,6 +2,7 @@ package execx
 
 import (
 	"bufio"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"os/exec"
@@ -47,20 +48,20 @@ func BuildRuntimeImage(version string) (string, error) {
 	dockerfile := "FROM gcr.io/distroless/static-debian12:nonroot\n" +
 		"COPY envyard-runtime /envyard-runtime\n" +
 		"ENTRYPOINT [\"/envyard-runtime\"]\n"
+	// Tag by content: a changed runtime gets a new tag, so its pods roll; an unchanged one is built once.
+	binary, err := os.ReadFile(filepath.Join(tmp, "envyard-runtime"))
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(append(binary, dockerfile...))
+	tagged := fmt.Sprintf("%s-%x", image, sum[:6])
+	if _, ok := Capture("docker", "image", "inspect", tagged); ok {
+		return tagged, nil
+	}
 	if err := os.WriteFile(filepath.Join(tmp, "Dockerfile"), []byte(dockerfile), 0o644); err != nil {
 		return "", err
 	}
-	if err := Run(tmp, "docker", "build", "-q", "-t", image, "."); err != nil {
-		return "", err
-	}
-	// Tag by content: a changed runtime gets a new tag, so its pods roll; an unchanged one keeps it.
-	id, ok := Capture("docker", "image", "inspect", "-f", "{{.Id}}", image)
-	id = strings.TrimPrefix(strings.TrimSpace(id), "sha256:")
-	if !ok || len(id) < 12 {
-		return "", model.Errorf("cannot inspect the runtime image %s", image)
-	}
-	tagged := runtime.ImageName + ":" + version + "-" + id[:12]
-	if err := Run("", "docker", "tag", image, tagged); err != nil {
+	if err := Run(tmp, "docker", "build", "-q", "-t", tagged, "-t", image, "."); err != nil {
 		return "", err
 	}
 	return tagged, nil

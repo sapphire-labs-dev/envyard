@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -50,5 +51,13 @@ func TestFetchesNewCommits(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(c3.Dir, "a.txt")); c3.Commit == c1.Commit || string(b) != "2" {
 		t.Fatalf("new commit not seen: %s %q", c3.Commit, b)
+	}
+}
+
+func TestOptionsAreNotRefs(t *testing.T) {
+	for _, c := range [][2]string{{"--upload-pack=x", ""}, {"https://x.example/r.git", "--output=x"}} {
+		if _, err := Get(filepath.Join(t.TempDir(), "r"), c[0], c[1]); err == nil || !strings.Contains(err.Error(), "invalid git repository or ref") {
+			t.Errorf("%v: %v", c, err)
+		}
 	}
 }

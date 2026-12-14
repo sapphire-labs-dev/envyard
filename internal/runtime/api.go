@@ -207,9 +207,10 @@ type StubsRequest struct {
 
 // SQLRequest runs a statement on a database; Query returns rows.
 type SQLRequest struct {
-	URL   string `json:"url"` // postgres:// or mysql://user:pass@host:port/db
-	SQL   string `json:"sql"`
-	Query bool   `json:"query"`
+	URL    string `json:"url"` // postgres://, mysql:// or crate://user:pass@host:port/db
+	SQL    string `json:"sql"`
+	Query  bool   `json:"query"`
+	Script bool   `json:"script,omitempty"` // many statements, separated by semicolons; not for MySQL
 }
 
 // SQLResult holds the rows of a query (column -> value) or the affected row count.
@@ -268,10 +269,21 @@ type Object struct {
 
 // ResetRequest cleans state without recreating anything.
 type ResetRequest struct {
-	Databases []string `json:"databases,omitempty"` // URLs: every table or collection is emptied
-	S3        bool     `json:"s3,omitempty"`        // delete every object
-	Redis     string   `json:"redis,omitempty"`     // host:port: FLUSHALL
-	Kafka     bool     `json:"kafka"`               // wait until every consumer group has no lag
-	RabbitMQ  []string `json:"rabbitmq,omitempty"`  // queues to purge
-	SQS       bool     `json:"sqs,omitempty"`       // purge every queue
+	Databases []string       `json:"databases,omitempty"` // URLs: every table or collection is emptied
+	S3        bool           `json:"s3,omitempty"`        // delete every object
+	Redis     string         `json:"redis,omitempty"`     // host:port: FLUSHALL
+	Kafka     bool           `json:"kafka"`               // wait until every consumer group has no lag
+	RabbitMQ  []string       `json:"rabbitmq,omitempty"`  // queues to purge
+	SQS       bool           `json:"sqs,omitempty"`       // purge every queue
+	Consul    *ConsulRequest `json:"consul,omitempty"`    // back to these keys
+}
+
+// ReachRequest waits until these host:port take connections.
+type ReachRequest struct {
+	Addresses []string `json:"addresses"`
+}
+
+// ConsulRequest has the keys of Consul when a flow starts, with their values.
+type ConsulRequest struct {
+	KV map[string][]byte `json:"kv"`
 }

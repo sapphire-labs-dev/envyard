@@ -1,0 +1,39 @@
+apiVersion: envyard.io/v1alpha1
+kind: Service
+name: tracking
+
+image:
+  repository: ghcr.io/acme/tracking
+  build:
+    type: jib
+
+port: 8080
+health: /health
+resources: { memory: 384Mi }
+
+env:
+  JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=70 -XX:+UseSerialGC -XX:TieredStopAtLevel=1"
+
+provides:
+  http:
+    openapi: api/openapi.yaml
+  events:
+    - topic: speeding
+      asyncapi: api/asyncapi.yaml
+
+requires:
+  infra:
+    cratedb: # no scripts: the service creates its table
+      env:
+        CRATE_URL: "{{url}}"
+    kafka:
+      env:
+        KAFKA_BOOTSTRAP_SERVERS: "{{bootstrapServers}}"
+    consul:
+      kvFile: consul.json # written by "consul kv export fleet/"
+      kv:
+        fleet/tracking/tolerance: "0" # wins over the 5 of the file
+      env:
+        CONSUL_URL: "{{url}}"
+  services:
+    vehicles: {} # its address comes from Consul

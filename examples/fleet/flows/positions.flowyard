@@ -1,0 +1,25 @@
+# tracking alone: no Then observes vehicles, so it is a mock. tracking finds it in Consul as it would find the real one.
+@flow('positions')
+@reset
+
+Before Scenario:
+  Mock [vehicles] [HTTP] GET /vehicles/v-1 responds 200 with { "id": "v-1", "plate": "ABC1D23", "tickets": 0, "blocked": false }
+
+Scenario: the limit of the zone comes from the kvFile
+  When [HTTP] POST /positions inputs [tracking] with { "vehicleId": "v-1", "zone": "highway", "speed": 109.5 }
+  Then [tracking] [HTTP] responds 201 with { "zone": "Rodovia dos Imigrantes", "limit": 110, "speeding": false }
+  Then [tracking] [CRATE] query "SELECT vehicle_id, zone, speed FROM positions" with [
+    { "vehicle_id": "v-1", "zone": "highway", "speed": 109.5 }
+  ]
+  Then not [tracking] [KAFKA_MESSAGE] outputs to (speeding)
+
+# The kvFile tolerates 5 km/h and the kv of envyard.yaml 0: the kv wins.
+Scenario: one km/h above the limit is speeding
+  When [HTTP] POST /positions inputs [tracking] with { "vehicleId": "v-1", "zone": "school", "speed": 31 }
+  Then [tracking] [HTTP] responds 201 with { "zone": "Escola São João", "limit": 30, "speeding": true }
+  Then [tracking] [KAFKA_MESSAGE] outputs to (speeding) with { "vehicleId": "v-1", "zone": "school", "speed": 31, "limit": 30 }
+
+Scenario: a zone that is not in Consul
+  When [HTTP] POST /positions inputs [tracking] with { "vehicleId": "v-1", "zone": "moon", "speed": 10 }
+  Then [tracking] [HTTP] responds 422
+  Then [tracking] [CRATE] query "SELECT count(*) AS n FROM positions" with { "n": 0 }

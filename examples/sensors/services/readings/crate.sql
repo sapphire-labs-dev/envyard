@@ -1,0 +1,6 @@
+CREATE TABLE IF NOT EXISTS readings (
+  device_id TEXT NOT NULL,
+  room TEXT,
+  celsius DOUBLE PRECISION,
+  at TIMESTAMP WITH TIME ZONE
+) CLUSTERED INTO 1 SHARDS WITH (number_of_replicas = 0);

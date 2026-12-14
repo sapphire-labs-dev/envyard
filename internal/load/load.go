@@ -2,8 +2,10 @@
 package load
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -45,7 +47,7 @@ func WorkspaceWith(file string, opt Options) (*model.LoadedWorkspace, error) {
 		return nil, model.Errorf("workspace file not found: %s (use -w <file> or run from the workspace directory)", abs)
 	}
 	var ws model.Workspace
-	if err := readYAML(abs, &ws); err != nil {
+	if err := readYAML(abs, "Workspace", &ws); err != nil {
 		return nil, err
 	}
 	ws.ApplyDefaults()
@@ -71,7 +73,7 @@ func WorkspaceWith(file string, opt Options) (*model.LoadedWorkspace, error) {
 		}
 		f := filepath.Join(dir, ServiceManifest)
 		var m model.Service
-		if err := readYAML(f, &m); err != nil {
+		if err := readYAML(f, "Service", &m); err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				return nil, model.Errorf("services.%s: %s not found", name, f)
 			}
@@ -111,7 +113,11 @@ func serviceDir(lw *model.LoadedWorkspace, name string, ref model.ServiceRef, op
 		if r, ok := opt.Refs[name]; ok {
 			want = r
 		}
-		co, err := gitcache.Get(filepath.Join(lw.Root(), ".envyard", "repos", name), ref.Repo, want)
+		repos, err := model.WorkDir(lw.Root(), "repos")
+		if err != nil {
+			return "", "", false, err
+		}
+		co, err := gitcache.Get(filepath.Join(repos, name), ref.Repo, want)
 		if err != nil {
 			return "", "", false, model.Errorf("services.%s: %v", name, err)
 		}
@@ -124,16 +130,41 @@ func serviceDir(lw *model.LoadedWorkspace, name string, ref model.ServiceRef, op
 	return "", "", false, model.Errorf("services.%s: 'path' or 'repo' is required", name)
 }
 
-func readYAML(file string, out any) error {
+func readYAML(file, kind string, out any) error {
 	data, err := os.ReadFile(file)
 	if err != nil {
 		return err
 	}
-	if err := yaml.Unmarshal(data, out); err != nil {
-		return model.Errorf("cannot parse %s: %v", file, err)
+	if err := checkFormat(file, data, kind); err != nil {
+		return err
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true) // a typo would be ignored, and the service would run without what it asks for
+	if err := dec.Decode(out); err != nil && !errors.Is(err, io.EOF) {
+		return model.Errorf("cannot parse %s: %s", file, unknownField.ReplaceAllString(err.Error(), "unknown field '$1'"))
 	}
 	return nil
 }
+
+// checkFormat refuses the files of another version of Envyard, or of another kind. Both may be left out.
+func checkFormat(file string, data []byte, kind string) error {
+	var head struct {
+		APIVersion string `yaml:"apiVersion"`
+		Kind       string `yaml:"kind"`
+	}
+	if yaml.Unmarshal(data, &head) != nil {
+		return nil // who reads the rest says what is wrong
+	}
+	if v := head.APIVersion; v != "" && v != model.APIVersion {
+		return model.Errorf("%s: apiVersion '%s' is not supported: this envyard reads %s", file, v, model.APIVersion)
+	}
+	if k := head.Kind; k != "" && k != kind {
+		return model.Errorf("%s: kind is '%s', but a %s is expected here", file, k, kind)
+	}
+	return nil
+}
+
+var unknownField = regexp.MustCompile(`field (\S+) not found in type \S+`)
 
 // Result of a validation: errors block commands, warnings are informative.
 type Result struct {
@@ -143,6 +174,33 @@ type Result struct {
 
 // OK reports whether there are no errors.
 func (r Result) OK() bool { return len(r.Errors) == 0 }
+
+// serviceName is a Kubernetes name, short enough for what Envyard adds to it; clusterName is what kind accepts.
+var (
+	serviceName = regexp.MustCompile(`^[a-z]([a-z0-9-]{0,48}[a-z0-9])?$`)
+	clusterName = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{0,48}$`)
+)
+
+// checkName keeps a service from taking the name of something that Envyard puts in the cluster.
+func checkName(name string) error {
+	if !serviceName.MatchString(name) {
+		return model.Errorf("invalid service name '%s' (up to 50 lowercase letters, digits and '-', starting with a letter)", name)
+	}
+	if _, ok := infra.Find(name); ok {
+		return model.Errorf("'%s' is the name of a piece of infrastructure; choose another for the service", name)
+	}
+	for _, end := range []string{"-proxy", "-real", "-mock"} {
+		if strings.HasSuffix(name, end) {
+			return model.Errorf("service name '%s': names that end with %s are reserved", name, end)
+		}
+	}
+	if name == runtime.AgentName {
+		return model.Errorf("service name '%s' is reserved", name)
+	}
+	return nil
+}
+
+func infraName(name string) bool { _, ok := infra.Find(name); return ok }
 
 // imageTag is what registries accept as a tag.
 var imageTag = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
@@ -158,8 +216,26 @@ func Validate(lw *model.LoadedWorkspace) Result {
 		service    string
 		partitions int
 	}
+	type keyValue struct {
+		service string
+		value   []byte
+	}
+	for _, name := range model.SortedKeys(lw.Workspace.Infra) {
+		if err := checkName(name); err != nil && !infraName(name) {
+			errf("infra: %v", strings.ReplaceAll(err.Error(), "service name", "name"))
+		}
+	}
+	r.Errors = append(r.Errors, infra.CheckOwn(lw)...)
+	keys := map[string]keyValue{}       // of Consul -> who first said its value
+	inConsul := map[string]string{}     // name in Consul -> service
 	partitions := map[string]declared{} // topic -> who first said how many partitions it has
 
+	if c := lw.Workspace.Cluster; !clusterName.MatchString(c.Name) {
+		errf("invalid cluster name '%s' (up to 49 lowercase letters, digits, '.' and '-')", c.Name)
+	}
+	if p := lw.Workspace.Cluster.HostPort; p < 1 || p > 65535 {
+		errf("cluster.hostPort must be from 1 to 65535 (got %d)", p)
+	}
 	if t := lw.Workspace.Defaults.ImageTag; !imageTag.MatchString(t) {
 		errf("defaults.imageTag: '%s' is not a valid image tag", t)
 	}
@@ -174,8 +250,27 @@ func Validate(lw *model.LoadedWorkspace) Result {
 		m := s.Manifest
 		p := name + ": "
 
+		if err := checkName(name); err != nil {
+			errf("%v", err)
+		}
+		if !m.Worker && (m.Port < 1 || m.Port > 65535) {
+			errf("%sport must be from 1 to 65535 (got %d)", p, m.Port)
+		}
+
 		if v := lw.Workspace.Services[name].Version; v != "" && !imageTag.MatchString(v) {
 			errf("services.%s.version: '%s' is not a valid image tag (letters, digits, '.', '_' and '-'); a branch goes in 'ref'", name, v)
+		}
+
+		if n := s.ConsulName(); !m.Worker {
+			if !consulName.MatchString(n) {
+				errf("%sprovides.consul: invalid name '%s' (letters, digits, '-', '_' and '.')", p, n)
+			}
+			if other, ok := inConsul[n]; ok {
+				errf("%sprovides.consul: '%s' is also the name of %s", p, n, other)
+			}
+			inConsul[n] = name
+		} else if m.Provides.Consul != "" {
+			errf("%sprovides.consul: a worker has no port to be found at", p)
 		}
 
 		seen := map[model.Address]bool{}
@@ -234,9 +329,9 @@ func Validate(lw *model.LoadedWorkspace) Result {
 		}
 
 		for _, cap := range model.SortedKeys(m.Requires.Infra) {
-			c, ok := infra.Find(cap)
-			if !ok {
-				errf("%srequires.infra.%s: unknown capability (supported: %s)", p, cap, strings.Join(infra.Names(), ", "))
+			c, err := infra.In(lw, cap)
+			if err != nil {
+				errf("%srequires.infra: %v", p, err)
 				continue
 			}
 			buckets := m.Requires.Infra[cap].Buckets
@@ -250,6 +345,31 @@ func Validate(lw *model.LoadedWorkspace) Result {
 					errf("%srequires.infra.rabbitmq.definitions file not found: %s", p, f)
 				} else if _, err := runtime.ParseDefinitions(b); err != nil {
 					errf("%srequires.infra.rabbitmq.definitions: %s: %v", p, f, err)
+				}
+			}
+			req := m.Requires.Infra[cap]
+			if len(req.Scripts) > 0 && cap != "cratedb" {
+				errf("%srequires.infra.%s: scripts are only for cratedb", p, cap)
+			}
+			for _, f := range req.Scripts {
+				if !isFile(s.Resolve(f)) {
+					errf("%srequires.infra.%s.scripts file not found: %s", p, cap, f)
+				}
+			}
+			if (len(req.KV) > 0 || req.KVFile != "") && cap != model.Consul {
+				errf("%srequires.infra.%s: kv and kvFile are only for consul", p, cap)
+			}
+			if cap == model.Consul {
+				kv, err := ConsulKV(s)
+				if err != nil {
+					errf("%v", err)
+				}
+				for _, k := range model.SortedKeys(kv) {
+					if first, ok := keys[k]; !ok {
+						keys[k] = keyValue{name, kv[k]}
+					} else if !bytes.Equal(first.value, kv[k]) {
+						errf("%srequires.infra.consul: the key '%s' has another value in %s", p, k, first.service)
+					}
 				}
 			}
 			for _, b := range buckets {
@@ -349,6 +469,30 @@ func Validate(lw *model.LoadedWorkspace) Result {
 			"flows now come from @flow('name') in .flowyard files (see docs/reference.md)")
 	}
 	return r
+}
+
+var consulName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+
+// ConsulKV are the keys that a service asks for; those of kv win over those of kvFile.
+func ConsulKV(s *model.LoadedService) (map[string][]byte, error) {
+	req := s.Manifest.Requires.Infra[model.Consul]
+	out := map[string][]byte{}
+	if req.KVFile != "" {
+		b, err := os.ReadFile(s.Resolve(req.KVFile))
+		if err != nil {
+			return nil, model.Errorf("%s: requires.infra.consul.kvFile file not found: %s", s.Name, req.KVFile)
+		}
+		if out, err = runtime.ParseKV(b); err != nil {
+			return nil, model.Errorf("%s: requires.infra.consul.kvFile: %s: %v (it is what 'consul kv export' writes)", s.Name, req.KVFile, err)
+		}
+	}
+	for k, v := range req.KV {
+		if strings.HasPrefix(k, "/") || k == "" {
+			return nil, model.Errorf("%s: requires.infra.consul.kv: the key '%s' must not be empty or start with '/'", s.Name, k)
+		}
+		out[k] = []byte(v)
+	}
+	return out, nil
 }
 
 var queueName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,75}(\.fifo)?$`)
