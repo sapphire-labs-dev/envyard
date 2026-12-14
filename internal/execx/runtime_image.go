@@ -7,64 +7,83 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
+	"slices"
 	"strings"
 
+	"github.com/sapphire-labs-dev/envyard/internal/embedded"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 	"github.com/sapphire-labs-dev/envyard/internal/runtime"
 )
 
 const modulePath = "github.com/sapphire-labs-dev/envyard"
 
-// BuildRuntimeImage builds the proxy/agent image (envyard.local/runtime:<version>) from the Envyard
-// source tree, cross-compiling for Linux. Without the source (a released CLI) the image must already exist.
-// Until images are published to a registry, Envyard is meant to be used from its source checkout.
-func BuildRuntimeImage(version string) (string, error) {
-	image := runtime.ImageName + ":" + version
-	root := sourceRoot()
-	if root == "" {
-		if _, ok := Capture("docker", "image", "inspect", image); ok {
-			return image, nil
-		}
-		return "", model.Errorf("runtime image %s not found and the Envyard source tree is not reachable "+
-			"to build it (run envyard from its checkout)", image)
-	}
+const runtimeDockerfile = "FROM gcr.io/distroless/static-debian12:nonroot\n" +
+	"COPY envyard-runtime /envyard-runtime\n" +
+	"ENTRYPOINT [\"/envyard-runtime\"]\n"
 
+// BuildRuntimeImage builds the proxy/agent image (envyard.local/runtime:<version>) with the program that comes inside a
+// released binary, or else with one compiled from the Envyard source tree.
+func BuildRuntimeImage(version string) (string, error) {
+	program, err := runtimeProgram(dockerArch())
+	if err != nil {
+		return "", err
+	}
+	// Tag by content: a changed runtime gets a new tag, so its pods roll; an unchanged one is built once.
+	sum := sha256.Sum256(append(slices.Clone(program), runtimeDockerfile...))
+	image := fmt.Sprintf("%s:%s-%x", runtime.ImageName, version, sum[:6])
+	if _, ok := Capture("docker", "image", "inspect", image); ok {
+		return image, nil
+	}
 	tmp, err := os.MkdirTemp("", "envyard-runtime-")
 	if err != nil {
 		return "", err
 	}
 	defer os.RemoveAll(tmp)
+	if err := os.WriteFile(filepath.Join(tmp, "Dockerfile"), []byte(runtimeDockerfile), 0o644); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "envyard-runtime"), program, 0o755); err != nil {
+		return "", err
+	}
+	return image, Run(tmp, "docker", "build", "-q", "-t", image, ".")
+}
 
-	arch := dockerArch()
+// runtimeProgram is envyard-runtime for Linux on an architecture.
+func runtimeProgram(arch string) ([]byte, error) {
+	program, released, err := embedded.Runtime()
+	if err != nil {
+		return nil, model.Errorf("this envyard is damaged; download it again: %v", err)
+	}
+	if !released {
+		return compileRuntime(arch)
+	}
+	if arch != goruntime.GOARCH {
+		return nil, model.Errorf("this envyard is for %s and Docker runs on %s: download the one for %s", goruntime.GOARCH, arch, arch)
+	}
+	return program, nil
+}
+
+func compileRuntime(arch string) ([]byte, error) {
+	root := sourceRoot()
+	if root == "" {
+		return nil, model.Errorf("this envyard was built from the sources and they are not here: keep it inside its checkout, or use a released one")
+	}
+	tmp, err := os.MkdirTemp("", "envyard-runtime-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmp)
 	fmt.Fprintf(Out, "  building runtime (linux/%s) from %s\n", arch, root)
-	cmd := exec.Command("go", "build", "-trimpath", "-ldflags", "-s -w", "-o",
-		filepath.Join(tmp, "envyard-runtime"), "./cmd/envyard-runtime")
+	file := filepath.Join(tmp, "envyard-runtime")
+	cmd := exec.Command("go", "build", "-trimpath", "-ldflags", "-s -w", "-o", file, "./cmd/envyard-runtime")
 	cmd.Dir = root
 	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+arch, "CGO_ENABLED=0")
 	cmd.Stdout, cmd.Stderr = Out, Out
 	if err := cmd.Run(); err != nil {
-		return "", model.Errorf("cannot build the runtime (is Go installed?): %v", err)
+		return nil, model.Errorf("cannot build the runtime (is Go installed?): %v", err)
 	}
-	dockerfile := "FROM gcr.io/distroless/static-debian12:nonroot\n" +
-		"COPY envyard-runtime /envyard-runtime\n" +
-		"ENTRYPOINT [\"/envyard-runtime\"]\n"
-	// Tag by content: a changed runtime gets a new tag, so its pods roll; an unchanged one is built once.
-	binary, err := os.ReadFile(filepath.Join(tmp, "envyard-runtime"))
-	if err != nil {
-		return "", err
-	}
-	sum := sha256.Sum256(append(binary, dockerfile...))
-	tagged := fmt.Sprintf("%s-%x", image, sum[:6])
-	if _, ok := Capture("docker", "image", "inspect", tagged); ok {
-		return tagged, nil
-	}
-	if err := os.WriteFile(filepath.Join(tmp, "Dockerfile"), []byte(dockerfile), 0o644); err != nil {
-		return "", err
-	}
-	if err := Run(tmp, "docker", "build", "-q", "-t", tagged, "-t", image, "."); err != nil {
-		return "", err
-	}
-	return tagged, nil
+	return os.ReadFile(file)
 }
 
 // sourceRoot finds the Envyard module root walking up from the executable and from the working directory.

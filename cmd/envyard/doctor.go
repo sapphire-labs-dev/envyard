@@ -6,6 +6,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/sapphire-labs-dev/envyard/internal/embedded"
 	"github.com/sapphire-labs-dev/envyard/internal/engine"
 	"github.com/sapphire-labs-dev/envyard/internal/execx"
 	"github.com/sapphire-labs-dev/envyard/internal/flowyard"
@@ -20,7 +21,7 @@ func doctorCmd() *cobra.Command {
 		Short:   "Check your setup: tools, Docker, the workspace, the registry and the cluster",
 		Long: "Check everything Envyard needs and explain how to fix what is missing:\n" +
 			"  - required tools (docker, kind, kubectl) and a running Docker daemon\n" +
-			"  - optional tools (go, mvn, git), needed only by some features\n" +
+			"  - optional tools (mvn, git), needed only by some features\n" +
 			"  - the workspace file and its scenarios\n" +
 			"  - the local registry and the kind cluster",
 		RunE: func(*cobra.Command, []string) error {
@@ -43,9 +44,16 @@ func doctorCmd() *cobra.Command {
 				}
 			}
 
+			if !embedded.Has() { // a released envyard has the program that Go would build
+				if p, ok := execx.Which("go"); ok {
+					d.ok("go", p)
+				} else {
+					d.fail("go", "not found: this envyard was built from the sources, and it builds there the program that runs in the cluster")
+				}
+			}
+
 			d.section("Optional tools")
 			for _, t := range [][2]string{
-				{"go", "builds the in-cluster runtime when running from a source checkout"},
 				{"mvn", "builds services with image.build.type: jib"},
 				{"git", "reads services from git repositories (repo: in the workspace)"},
 			} {

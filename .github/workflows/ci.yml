@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with: { go-version: stable }
-      - run: test -z "$(gofmt -l cmd internal)"
+      - run: test -z "$(gofmt -l cmd internal tools)"
       - run: go vet ./...
       - run: go test ${{ matrix.os == 'ubuntu-latest' && '-race' || '' }} ./...
       - run: go build -o bin/ ./cmd/envyard

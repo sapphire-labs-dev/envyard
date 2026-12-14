@@ -33,21 +33,33 @@ each person, in minutes, an environment of their own with only what their scenar
 
 ## Quick start
 
-Requires **Go 1.26+** to build, plus **Docker**, **kind** and **kubectl** to run environments.
+Requires **Docker**, **kind** and **kubectl** to run environments.
 Java services with `build.type: jib` also need Maven, unless they have its wrapper (`mvnw`).
+
+**1. Install.** Download the archive for your system (`darwin-arm64` is a Mac with Apple silicon, `darwin-amd64` one with
+Intel), take `envyard` out of it and put it in a folder of your PATH. There is nothing else to install: the program that
+Envyard runs in the cluster is inside. The binaries are not signed, so the system may block them the first time:
+
+- macOS: `xattr -d com.apple.quarantine envyard`
+- Windows: in the warning, *More info* and then *Run anyway*
+
+Or build it, with **Go 1.26+**. Then keep the clone, and the binary inside it: Envyard compiles from there what it runs in
+the cluster.
 
 ```bash
 git clone git@github.com:sapphire-labs-dev/envyard.git && cd envyard
 go build -o bin/ ./cmd/envyard      # bin/envyard (or bin/envyard.exe); put bin/ on your PATH
+```
+
+**2. Try it** with an example of this repository:
+
+```bash
 cd examples/acme
 envyard doctor                      # checks tools, Docker, the workspace and the cluster
 envyard check                       # validates the scenarios against the contracts (no cluster)
 envyard test --local all            # builds the services, deploys each flow and runs its scenarios
 envyard ui                          # the same from the browser
 ```
-
-Keep the clone, and the binary inside it: on first use, Envyard compiles from there the small program that it runs in the
-cluster. To update, `git pull` and build again.
 
 `envyard --help` lists every command; `envyard <command> --help` shows its options and examples.
 
@@ -149,8 +161,6 @@ triggers the `When`, reads Kafka from the moment of the trigger and checks each 
           message differs: $.status: expected "DECLINED", got "APPROVED" (got {...})
         - (waited 3s; set @timeout('...') to wait longer)
 ```
-
-The in-cluster runtime is compiled from this repository on first use, so Go must be installed.
 
 ## 4. Published images: build only what you are changing
 
@@ -261,6 +271,7 @@ cmd/envyard-runtime  in-cluster binary: recording proxy and agent
 internal/engine      orchestration (deploy, test) shared by the CLI and the UI
 internal/ui          server of `envyard ui` (embedded app)
 ui/                  the app's source (Svelte)
+tools/release        builds the binaries to download: go run ./tools/release -version 0.2.0
 internal/flowyard    .flowyard parsing and check
 internal/contract    OpenAPI/AsyncAPI and JSON validation
 internal/plan        slicing (real / mock / infra)
