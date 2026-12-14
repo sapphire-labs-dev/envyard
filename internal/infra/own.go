@@ -63,10 +63,7 @@ func (o own) Resources([]string) []k8s.Object {
 	d := k8s.Deployment(o.name, "infra", o.name, c, volumes, nil)
 	k8s.Pod(d)["imagePullSecrets"] = []any{k8s.Object{"name": k8s.PullSecret}}
 	svc := k8s.Service(o.name, "infra", o.name, o.spec.Port, o.spec.Port, 0)
-	spec := svc["spec"].(k8s.Object)
-	for _, p := range o.spec.MorePorts {
-		spec["ports"] = append(spec["ports"].([]any), k8s.Object{"name": fmt.Sprintf("p%d", p), "port": p, "targetPort": p})
-	}
+	k8s.AddPorts(svc, o.spec.MorePorts...)
 	return append(out, d, svc)
 }
 

@@ -216,6 +216,26 @@ var imageTag = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
 
 var bucketName = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`)
 
+// checkPorts checks the ports of a service other than the main one.
+func checkPorts(r *Result, where string, m *model.Service) {
+	errf := func(f string, a ...any) { r.Errors = append(r.Errors, where+fmt.Sprintf(f, a...)) }
+	if h := m.HealthPort; h < 0 || h > 65535 {
+		errf("healthPort must be from 1 to 65535 (got %d)", h)
+	}
+	seen := map[int]bool{m.Port: true}
+	for _, port := range m.MorePorts {
+		switch {
+		case port < 1 || port > 65535:
+			errf("morePorts must be from 1 to 65535 (got %d)", port)
+		case port == runtime.AdminPort:
+			errf("morePorts: Envyard uses the port %d", port)
+		case seen[port]:
+			errf("morePorts: the port %d is there twice", port)
+		}
+		seen[port] = true
+	}
+}
+
 // Validate runs static checks over the manifests.
 func Validate(lw *model.LoadedWorkspace) Result {
 	var r Result
@@ -265,6 +285,7 @@ func Validate(lw *model.LoadedWorkspace) Result {
 		if !m.Worker && (m.Port < 1 || m.Port > 65535) {
 			errf("%sport must be from 1 to 65535 (got %d)", p, m.Port)
 		}
+		checkPorts(&r, p, m)
 
 		if v := lw.Workspace.Services[name].Version; v != "" && !imageTag.MatchString(v) {
 			errf("services.%s.version: '%s' is not a valid image tag (letters, digits, '.', '_' and '-'); a branch goes in 'ref'", name, v)
@@ -333,8 +354,8 @@ func Validate(lw *model.LoadedWorkspace) Result {
 			}
 		}
 
-		if m.Worker && (m.Port != 0 || m.Health != "" || m.Provides.HTTP != nil || m.Mock.WireMock != "") {
-			errf("%sa worker has no HTTP port: remove port, health, provides.http and mock, or 'worker: true'", p)
+		if m.Worker && (m.Port != 0 || m.HealthPort != 0 || len(m.MorePorts) > 0 || m.Health != "" || m.Provides.HTTP != nil || m.Mock.WireMock != "") {
+			errf("%sa worker has no HTTP port: remove port, morePorts, health, healthPort, provides.http and mock, or 'worker: true'", p)
 		}
 
 		for _, cap := range model.SortedKeys(m.Requires.Infra) {

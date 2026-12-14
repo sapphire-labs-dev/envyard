@@ -3,6 +3,7 @@ package k8s
 
 import (
 	"bytes"
+	"fmt"
 	"regexp"
 	"strconv"
 
@@ -124,6 +125,14 @@ func Service(name, role, selectorName string, port, targetPort, nodePort int) Ob
 			"selector": Object{LabelApp: selectorName},
 			"ports":    []any{p},
 		},
+	}
+}
+
+// AddPorts makes a Service take other ports to the same ones of its pods.
+func AddPorts(service Object, ports ...int) {
+	spec := service["spec"].(Object)
+	for _, p := range ports {
+		spec["ports"] = append(spec["ports"].([]any), Object{"name": fmt.Sprintf("p%d", p), "port": p, "targetPort": p})
 	}
 }
 

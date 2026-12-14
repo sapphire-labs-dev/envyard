@@ -74,7 +74,7 @@ func objects(lw *model.LoadedWorkspace, p *plan.Plan, opt Options) ([]k8s.Object
 		}
 		objs := c.Resources(p.Infra[name])
 		if opt.RuntimeImage != "" && name == model.SQS { // its proxy tells which messages were sent
-			objs = withProxy(objs, proxied{infra.SQSHost, "infra", infra.SQSPort, 0, "sqs"}, opt.RuntimeImage)
+			objs = withProxy(objs, proxied{infra.SQSHost, "infra", infra.SQSPort, nil, 0, "sqs"}, opt.RuntimeImage)
 		}
 		if opt.RuntimeImage != "" && name == model.Consul { // the agent answers in its place: see runtime.ConsulHandler
 			rename(objs, infra.ConsulHost, infra.ConsulHost+"-real")
@@ -103,7 +103,7 @@ func objects(lw *model.LoadedWorkspace, p *plan.Plan, opt Options) ([]k8s.Object
 			return nil, err
 		}
 		if opt.RuntimeImage != "" && !s.Manifest.Worker {
-			objs = withProxy(objs, proxied{s.Name, "proxy", s.Manifest.Port, nodePort, ""}, opt.RuntimeImage)
+			objs = withProxy(objs, proxied{s.Name, "proxy", s.Manifest.Port, morePorts(s, ps), nodePort, ""}, opt.RuntimeImage)
 		}
 		out = append(out, objs...)
 	}
@@ -193,9 +193,9 @@ func realService(lw *model.LoadedWorkspace, s *model.LoadedService, ps plan.Serv
 	if m.Worker {
 		return worker(lw, s, ps, opt)
 	}
-	probe := k8s.Object{"tcpSocket": k8s.Object{"port": m.Port}}
+	probe := k8s.Object{"tcpSocket": k8s.Object{"port": m.ProbePort()}}
 	if m.Health != "" {
-		probe = k8s.Object{"httpGet": k8s.Object{"path": m.Health, "port": m.Port}}
+		probe = k8s.Object{"httpGet": k8s.Object{"path": m.Health, "port": m.ProbePort()}}
 	}
 	probe["initialDelaySeconds"] = 1
 	probe["periodSeconds"] = 2
@@ -216,10 +216,9 @@ func realService(lw *model.LoadedWorkspace, s *model.LoadedService, ps plan.Serv
 	if len(env) > 0 {
 		c["env"] = k8s.EnvList(env)
 	}
-	return []k8s.Object{
-		serviceDeployment(s, ps, c, opt),
-		k8s.Service(s.Name, "service", s.Name, m.Port, m.Port, nodePort),
-	}, nil
+	svc := k8s.Service(s.Name, "service", s.Name, m.Port, m.Port, nodePort)
+	k8s.AddPorts(svc, m.MorePorts...)
+	return []k8s.Object{serviceDeployment(s, ps, c, opt), svc}, nil
 }
 
 // workerReadySeconds is how long a worker has to stay up to count as ready: without a port there is nothing
@@ -278,8 +277,17 @@ func pullPolicy(m plan.Mode) string {
 type proxied struct {
 	name, role string
 	port       int
+	morePorts  []int  // go through without being recorded
 	nodePort   int    // 0: only inside the cluster
 	record     string // which requests to record; "": all
+}
+
+// morePorts are the other ports of a service. A mock has only the main one.
+func morePorts(s *model.LoadedService, ps plan.Service) []int {
+	if ps.Mode.IsMock() {
+		return nil
+	}
+	return s.Manifest.MorePorts
 }
 
 // withProxy puts the recording proxy in front of a service (real, mock or SQS): "<svc>" (what callers use)
@@ -305,6 +313,7 @@ func withProxy(objs []k8s.Object, s proxied, image string) []k8s.Object {
 		"env": k8s.EnvList(map[string]string{
 			"TARGET": fmt.Sprintf("http://%s-real:%d", s.name, port),
 			"RECORD": s.record,
+			"TCP":    strings.Trim(fmt.Sprint(s.morePorts), "[]"),
 			"LISTEN": fmt.Sprintf(":%d", port),
 			"ADMIN":  fmt.Sprintf(":%d", runtime.AdminPort),
 		}),
@@ -316,6 +325,7 @@ func withProxy(objs []k8s.Object, s proxied, image string) []k8s.Object {
 	spec := front["spec"].(k8s.Object)
 	spec["ports"] = append(spec["ports"].([]any),
 		k8s.Object{"name": "admin", "port": runtime.AdminPort, "targetPort": runtime.AdminPort})
+	k8s.AddPorts(front, s.morePorts...)
 	return append(objs, k8s.Deployment(proxyName, s.role, proxyName, pc, nil, nil), front)
 }
 

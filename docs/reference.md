@@ -210,8 +210,10 @@ image:
     # command: "make image IMAGE={{image}}"   # (command)
 
 port: 8080
-health: /actuator/health                # HTTP readiness probe (optional)
-# worker: true                          # no HTTP port at all (see Workers); replaces port and health
+health: /actuator/health                # HTTP readiness probe (optional; default: the port takes connections)
+# healthPort: 8081                      # the port of the probe, when it is not `port` (e.g. Spring's management.server.port)
+# morePorts: [9090]                     # others that services call, e.g. gRPC (see Other ports)
+# worker: true                          # no HTTP port at all (see Workers); replaces all the ports and health
 resources: { memory: 512Mi, cpu: 500m } # limits; requests are half of them
 
 env:                                    # static environment variables
@@ -250,6 +252,23 @@ Any language works: you say which environment variable receives which value.
 The name of a service is also its host in the cluster: up to 50 lowercase letters, digits and `-`. It cannot be the name of
 an infrastructure (`kafka`, `redis`...) or end with `-proxy`, `-real` or `-mock`. A field that does not exist is an
 error, in this file and in the workspace, so a typo does not go unnoticed.
+
+### Other ports
+
+`port` is the HTTP port that the scenarios see: Envyard records its requests, and the mock of the service has it. A
+service may have others:
+
+```yaml
+port: 8080
+health: /actuator/health
+healthPort: 8081      # only for the probe
+morePorts: [9090]     # other services reach it at <service>:9090
+```
+
+- `morePorts` go through byte by byte, so gRPC or any other protocol works. Nothing is recorded, so the scenarios cannot
+  check what passes there.
+- A mock has only `port`. A service that calls another one by gRPC needs the real one (`--with <service>`).
+- For the address, use `{{host}}` of `requires.services`: `PRICES_GRPC: "{{host}}:9090"`.
 
 ### Workers
 
@@ -748,7 +767,7 @@ date fail before anything runs.
   gathers the proxies' recordings. The CLI talks only to it, through `kubectl port-forward`.
 - The proxy keeps each request and response in memory: requests over 16 MB get a `413`, and a response reaches the caller
   only when it is complete. WebSockets and server-sent events go through as they come, without their content in the
-  recording. Of each body, the recording has up to 1 MB. gRPC does not go through the proxy.
+  recording. Of each body, the recording has up to 1 MB. gRPC does not go through it on the main port: see [Other ports](#other-ports).
 - The response of a `When` is checked as the service sent it: a redirect is not followed. It may have up to 16 MB.
 - Kafka is read like a consumer with `read_committed`: a message counts when its transaction is committed.
 - Proxy and agent are the same small Go binary, `envyard-runtime`.

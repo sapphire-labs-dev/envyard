@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -33,6 +34,13 @@ func main() {
 		traffic := p.Handler()
 		if os.Getenv("RECORD") == "sqs" {
 			traffic = p.SQSHandler()
+		}
+		for _, port := range strings.Fields(os.Getenv("TCP")) {
+			l, err := net.Listen("tcp", ":"+port)
+			if err != nil {
+				log.Fatal(err)
+			}
+			go func() { log.Fatal(runtime.ForwardTCP(l, net.JoinHostPort(p.Target.Hostname(), port))) }()
 		}
 		listen := env("LISTEN", ":8080")
 		admin := env("ADMIN", fmt.Sprintf(":%d", runtime.AdminPort))

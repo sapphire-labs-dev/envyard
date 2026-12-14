@@ -113,14 +113,24 @@ type Service struct {
 	Name       string            `yaml:"name"`
 	Image      *Image            `yaml:"image"`
 	Port       int               `yaml:"port"`
+	MorePorts  []int             `yaml:"morePorts"` // others that services call, e.g. gRPC: nothing records them
 	Health     string            `yaml:"health"`
-	Worker     bool              `yaml:"worker"` // no HTTP port: it only talks to its infrastructure (e.g. Kafka)
+	HealthPort int               `yaml:"healthPort"` // default: Port
+	Worker     bool              `yaml:"worker"`     // no HTTP port: it only talks to its infrastructure (e.g. Kafka)
 	Resources  Resources         `yaml:"resources"`
 	Env        map[string]string `yaml:"env"`
 	Provides   Provides          `yaml:"provides"`
 	Consumes   []Consumption     `yaml:"consumes"`
 	Requires   Requires          `yaml:"requires"`
 	Mock       Mock              `yaml:"mock"`
+}
+
+// ProbePort is the port that says whether the service is ready.
+func (s *Service) ProbePort() int {
+	if s.HealthPort != 0 {
+		return s.HealthPort
+	}
+	return s.Port
 }
 
 // Image says how a service image is named and, optionally, how to build it from source.
