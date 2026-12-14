@@ -3,11 +3,10 @@
 //	go run ./tools/release -version 0.2.0
 //
 // Each one has the program that runs in the cluster inside, so it needs neither Go nor the sources. It writes the
-// archives and their SHA256SUMS to dist/.
+// archives, one with the examples and their SHA256SUMS to dist/.
 package main
 
 import (
-	"archive/tar"
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
@@ -69,7 +68,17 @@ func release(version string) error {
 	if err != nil {
 		return err
 	}
+	others, err := notices()
+	if err != nil {
+		return err
+	}
+	texts := []file{{"LICENSE", 0o644, license}, {"THIRD_PARTY_NOTICES.txt", 0o644, others}}
 	var sums strings.Builder
+	write := func(name string, archive []byte) error {
+		fmt.Fprintf(&sums, "%x  %s\n", sha256.Sum256(archive), name)
+		fmt.Printf("%-40s %.1f MB\n", name, float64(len(archive))/(1<<20))
+		return os.WriteFile(filepath.Join(dist, name), archive, 0o644)
+	}
 	for _, t := range targets {
 		program, err := build(tmp, "linux", t.arch, "./cmd/envyard-runtime", "-s -w")
 		if err != nil {
@@ -83,16 +92,21 @@ func release(version string) error {
 			if err != nil {
 				return err
 			}
-			name, archive, err := pack(version, system, t.arch, cli, license)
+			name, archive, err := pack(version, system, t.arch, cli, texts)
 			if err != nil {
 				return err
 			}
-			if err := os.WriteFile(filepath.Join(dist, name), archive, 0o644); err != nil {
+			if err := write(name, archive); err != nil {
 				return err
 			}
-			fmt.Fprintf(&sums, "%x  %s\n", sha256.Sum256(archive), name)
-			fmt.Printf("%-40s %d MB\n", name, len(archive)>>20)
 		}
+	}
+	archive, err := examples(license)
+	if err != nil {
+		return err
+	}
+	if err := write("envyard-examples-"+version+".zip", archive); err != nil {
+		return err
 	}
 	return os.WriteFile(filepath.Join(dist, "SHA256SUMS"), []byte(sums.String()), 0o644)
 }
@@ -117,41 +131,57 @@ func gzipped(b []byte) []byte {
 	return out.Bytes()
 }
 
-// pack makes a .zip for Windows and a .tar.gz, which keeps the permission to run, for the others.
-func pack(version, system, arch string, cli, license []byte) (name string, archive []byte, err error) {
-	name = fmt.Sprintf("envyard-%s-%s-%s", version, system, arch)
-	var out bytes.Buffer
+// file is one of an archive.
+type file struct {
+	name string
+	mode fs.FileMode
+	data []byte
+}
+
+// pack makes the archive of a system.
+func pack(version, system, arch string, cli []byte, texts []file) (name string, archive []byte, err error) {
+	program := "envyard"
 	if system == "windows" {
-		w := zip.NewWriter(&out)
-		for file, b := range map[string][]byte{"envyard.exe": cli, "LICENSE": license} {
-			f, err := w.Create(file)
-			if err != nil {
-				return "", nil, err
-			}
-			if _, err := f.Write(b); err != nil {
-				return "", nil, err
-			}
-		}
-		if err := w.Close(); err != nil {
-			return "", nil, err
-		}
-		return name + ".zip", out.Bytes(), nil
+		program += ".exe"
 	}
-	w := tar.NewWriter(&out)
-	for _, f := range []struct {
-		name string
-		mode fs.FileMode
-		data []byte
-	}{{"envyard", 0o755, cli}, {"LICENSE", 0o644, license}} {
-		if err := w.WriteHeader(&tar.Header{Name: f.name, Mode: int64(f.mode), Size: int64(len(f.data))}); err != nil {
-			return "", nil, err
+	archive, err = zipped(append([]file{{program, 0o755, cli}}, texts...))
+	return fmt.Sprintf("envyard-%s-%s-%s.zip", version, system, arch), archive, err
+}
+
+// zipped keeps the permissions of the files: what unzip and macOS take out can be run.
+func zipped(files []file) ([]byte, error) {
+	var out bytes.Buffer
+	w := zip.NewWriter(&out)
+	for _, f := range files {
+		h := &zip.FileHeader{Name: f.name, Method: zip.Deflate}
+		h.SetMode(f.mode)
+		to, err := w.CreateHeader(h)
+		if err != nil {
+			return nil, err
 		}
-		if _, err := w.Write(f.data); err != nil {
-			return "", nil, err
+		if _, err := to.Write(f.data); err != nil {
+			return nil, err
 		}
 	}
 	if err := w.Close(); err != nil {
-		return "", nil, err
+		return nil, err
 	}
-	return name + ".tar.gz", gzipped(out.Bytes()), nil
+	return out.Bytes(), nil
+}
+
+// examples packs those of the repository: only what git knows, as their folders also have builds and past runs.
+func examples(license []byte) ([]byte, error) {
+	list, err := exec.Command("git", "ls-files", "-z", "examples").Output()
+	if err != nil {
+		return nil, fmt.Errorf("git ls-files: %w", err)
+	}
+	files := []file{{"envyard-examples/LICENSE", 0o644, license}}
+	for path := range strings.SplitSeq(strings.TrimRight(string(list), "\x00"), "\x00") {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, file{"envyard-" + path, 0o644, b})
+	}
+	return zipped(files)
 }
