@@ -3,7 +3,7 @@
   import { untrack } from 'svelte';
   import Pipeline from './Pipeline.svelte';
   import ReportView from './ReportView.svelte';
-  import { get, stream } from '../lib/api.js';
+  import { get, post, stream } from '../lib/api.js';
   import { derive } from '../lib/pipeline.js';
 
   let { id, workspace, onend, initialTab = '' } = $props();
@@ -13,11 +13,12 @@
   let tab = $state('pipeline');
   let error = $state('');
   let logEl = $state();
+  let cancelling = $state(false);
 
   $effect(() => {
     const runId = id;
     let stop = () => {};
-    run = null; log = ''; error = '';
+    run = null; log = ''; error = ''; cancelling = false;
     get(`/api/runs/${runId}`).then((r) => {
       if (runId !== id) return;
       run = { ...r, events: [] };
@@ -37,6 +38,16 @@
     return () => stop();
   });
 
+  // the end of the run comes through the stream
+  async function cancel() {
+    cancelling = true;
+    try {
+      await post(`/api/runs/${id}/cancel`, {});
+    } catch {
+      cancelling = false; // it had just ended
+    }
+  }
+
   // keep the log scrolled to the bottom while it grows
   $effect(() => {
     log;
@@ -45,7 +56,7 @@
 
   const flows = $derived(run && workspace ? derive(run, workspace) : []);
   const kinds = { test: 'Test', up: 'Up', down: 'Down', publish: 'Publish' };
-  const status = { running: 'Running', passed: 'Passed', failed: 'Failed' };
+  const status = { running: 'Running', passed: 'Passed', failed: 'Failed', cancelled: 'Cancelled' };
   const took = $derived(run?.ended ? `${Math.round((new Date(run.ended) - new Date(run.started)) / 1000)}s` : '');
 </script>
 
@@ -56,8 +67,11 @@
     <header>
       <div class="title">
         <h2>{kinds[run.request.kind]}{run.request.flow ? ` · ${run.request.flow}` : run.request.kind === 'test' ? ' · all flows' : ''}</h2>
-        <span class="badge {run.status === 'running' ? 'run' : run.status === 'passed' ? 'ok' : 'bad'}">
+        <span class="badge {run.status === 'running' ? 'run' : run.status === 'passed' ? 'ok' : run.status === 'cancelled' ? '' : 'bad'}">
           <span class="dot {run.status}"></span>{status[run.status]}</span>
+        {#if run.status === 'running'}
+          <button class="btn danger cancel" disabled={cancelling} onclick={cancel}>{cancelling ? 'Cancelling…' : 'Cancel'}</button>
+        {/if}
       </div>
       <div class="meta">
         {#if run.request.kind === 'test' && run.status !== 'running'}
@@ -93,6 +107,8 @@
     align-items: center; padding: 20px 28px 16px; border-bottom: 1px solid var(--line); }
   .title { grid-area: title; display: flex; align-items: center; gap: 12px; }
   .title h2 { font-size: 18px; }
+  .cancel { height: 26px; padding: 0 11px; font-size: 12.5px; }
+  .cancel:disabled { opacity: .5; cursor: default; }
   .meta { grid-area: meta; display: flex; gap: 14px; font-size: 12.5px; color: var(--faint); }
   nav { grid-area: nav; display: flex; gap: 2px; border: 1px solid var(--line); padding: 3px; border-radius: 9px; }
   nav button { background: none; border: 0; height: 28px; padding: 0 13px; border-radius: 6px; color: var(--muted); font-weight: 500; font-size: 12.5px; }

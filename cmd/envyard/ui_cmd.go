@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -24,7 +26,7 @@ func uiCmd() *cobra.Command {
 		Short: "Open the Envyard UI: workspace map, live runs and reports (local web app)",
 		Long: "Serve the Envyard UI on http://localhost:<port> and open it in the browser.\n" +
 			"It listens on this machine only. Stop it with Ctrl+C.",
-		RunE: func(*cobra.Command, []string) error {
+		RunE: func(cmd *cobra.Command, _ []string) error {
 			srv, err := ui.New(ui.Config{WorkspaceFile: workspaceFile, Version: version})
 			if err != nil {
 				return err
@@ -38,7 +40,16 @@ func uiCmd() *cobra.Command {
 			if !noOpen {
 				openBrowser(url)
 			}
-			return http.Serve(ln, srv.Handler())
+			web := &http.Server{Handler: srv.Handler()}
+			context.AfterFunc(cmd.Context(), func() {
+				fmt.Println("\nstopping...")
+				srv.Close()
+				_ = web.Close()
+			})
+			if err := web.Serve(ln); !errors.Is(err, http.ErrServerClosed) {
+				return err
+			}
+			return nil
 		},
 	}
 	c.Flags().IntVar(&port, "port", 7070, "port to listen on (0 = any free port)")

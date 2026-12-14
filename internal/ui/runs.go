@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -34,7 +36,7 @@ type Run struct {
 	Request runRequest                   `json:"request"`
 	Started time.Time                    `json:"started"`
 	Ended   time.Time                    `json:"ended,omitzero"`
-	Status  string                       `json:"status"` // running, passed, failed
+	Status  string                       `json:"status"` // running, passed, failed, cancelled
 	Error   string                       `json:"error,omitempty"`
 	Passed  int                          `json:"passed"`
 	Failed  int                          `json:"failed"`
@@ -42,6 +44,8 @@ type Run struct {
 	Log     string                       `json:"log"`
 	Report  *report.View                 `json:"report,omitempty"`
 	Modes   map[string]map[string]string `json:"-"`
+
+	cancel context.CancelFunc
 
 	mu   sync.Mutex
 	log  strings.Builder
@@ -91,6 +95,8 @@ func (r *Run) finish(err error) {
 	defer r.mu.Unlock()
 	r.Ended = time.Now()
 	switch {
+	case errors.Is(err, engine.ErrCancelled):
+		r.Status = "cancelled"
 	case err != nil:
 		r.Status, r.Error = "failed", err.Error()
 	case r.Failed > 0:

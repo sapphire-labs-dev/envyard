@@ -41,8 +41,12 @@ type Server struct {
 	history *history
 	sources load.Sources // what the map shows, and then the runs
 
+	life context.Context // of the runs
+	end  context.CancelFunc
+
 	mu     sync.Mutex
 	active *Run // one operation drives the cluster at a time
+	runs   sync.WaitGroup
 }
 
 // New creates the server; runs are kept next to the workspace in .envyard/runs.
@@ -55,7 +59,16 @@ func New(cfg Config) (*Server, error) {
 		return nil, model.Errorf("workspace file %s not found (use -w)", cfg.WorkspaceFile)
 	}
 	cfg.WorkspaceFile = abs
-	return &Server{cfg: cfg, history: openHistory(filepath.Join(filepath.Dir(abs), ".envyard", "runs"))}, nil
+	life, end := context.WithCancel(context.Background())
+	return &Server{cfg: cfg, history: openHistory(filepath.Join(filepath.Dir(abs), ".envyard", "runs")), life: life, end: end}, nil
+}
+
+// Close cancels the run that is going on, if any, and waits for it to stop.
+func (s *Server) Close() {
+	s.mu.Lock() // no run starts after this
+	s.end()
+	s.mu.Unlock()
+	s.runs.Wait()
 }
 
 // Handler routes the API and the embedded app.
@@ -69,6 +82,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/runs", s.startRun)
 	mux.HandleFunc("GET /api/runs/{id}", s.getRun)
 	mux.HandleFunc("DELETE /api/runs/{id}", s.deleteRun)
+	mux.HandleFunc("POST /api/runs/{id}/cancel", s.cancelRun)
 	mux.HandleFunc("GET /api/runs/{id}/stream", s.stream)
 	mux.HandleFunc("GET /api/runs/{id}/report.html", s.reportHTML)
 	mux.Handle("/", s.static())
@@ -201,6 +215,20 @@ func (s *Server) deleteRun(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// cancelRun asks a run to stop. It ends a moment later, as the stream tells.
+func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	run := s.active
+	s.mu.Unlock()
+	if run == nil || run.ID != r.PathValue("id") {
+		writeError(w, http.StatusConflict, errors.New("this run is not going on"))
+		return
+	}
+	fmt.Fprintln(run, "\ncancelling...")
+	run.cancel()
+	writeJSON(w, run.summary())
+}
+
 func (s *Server) reportHTML(w http.ResponseWriter, r *http.Request) {
 	run := s.history.get(r.PathValue("id")) // only known ids become file names
 	if run == nil {
@@ -287,24 +315,34 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, fmt.Errorf("run %s is still going; wait for it to finish", busy))
 		return
 	}
+	if s.life.Err() != nil {
+		s.mu.Unlock()
+		writeError(w, http.StatusServiceUnavailable, errors.New("envyard is stopping"))
+		return
+	}
 	run := newRun(req)
+	var ctx context.Context
+	ctx, run.cancel = context.WithCancel(s.life)
 	s.active = run
+	s.runs.Go(func() { s.execute(ctx, run) })
 	s.mu.Unlock()
 	s.history.add(run)
-	go s.execute(run)
 	writeJSON(w, run.summary())
 }
 
 // execute runs one operation; the cluster tools write to the run's log while it lasts.
-func (s *Server) execute(run *Run) {
+func (s *Server) execute(ctx context.Context, run *Run) {
 	defer func() {
+		run.cancel()
 		s.mu.Lock()
 		s.active = nil
 		s.mu.Unlock()
 	}()
 	s.sources.Refresh() // to test what is there now, not what the map shows
-	err := s.operate(context.Background(), run)
-	if err != nil {
+	err := s.operate(ctx, run)
+	if ctx.Err() != nil && err != nil {
+		err = engine.ErrCancelled // also when it was still reading the workspace
+	} else if err != nil {
 		fmt.Fprintf(run, "\nerror: %v\n", err)
 	}
 	run.finish(err)

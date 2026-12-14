@@ -81,6 +81,7 @@ h1 { font-size: 20px; } h2 { font-size: 15px; } h3 { font-size: 14px; }
 .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; background: var(--faint); flex: none; }
 .dot.passed, .dot.ok { background: var(--ok); }
 .dot.failed { background: var(--bad); }
+.dot.cancelled { background: var(--faint); }
 .dot.running { background: var(--run); box-shadow: 0 0 0 3px var(--tint-run); animation: pulse 1.4s ease-in-out infinite; }
 @keyframes pulse { 50% { opacity: .45; } }
 

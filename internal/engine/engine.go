@@ -104,7 +104,9 @@ func (e *Engine) stage(flow, name string, n int) {
 
 func (e *Engine) done(flow, name string, err error) {
 	ev := Event{Type: "stage", Flow: flow, Stage: name, Status: runner.Passed}
-	if err != nil {
+	if errors.Is(err, ErrCancelled) {
+		ev.Status = runner.Cancelled
+	} else if err != nil {
 		ev.Status, ev.Msg = runner.Failed, e.secrets.Hide(err.Error())
 	}
 	e.emit(ev)

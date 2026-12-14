@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/spf13/cobra"
 
@@ -66,7 +68,15 @@ Getting started (in the folder of envyard-workspace.yaml):
 	root.SetCompletionCommandGroupID(groupStart)
 	root.AddCommand(uiCmd(), checkCmd(), flowsCmd(), testCmd(), validateCmd(), planCmd(), renderCmd(), upCmd(), statusCmd(), downCmd(), doctorCmd())
 
-	if err := root.Execute(); err != nil {
+	// Ctrl+C ends what runs in order; a second one, at once
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	context.AfterFunc(ctx, stop)
+	err := root.ExecuteContext(ctx)
+	if ctx.Err() != nil && err != nil {
+		fmt.Fprintln(os.Stderr, "\ncancelled")
+		os.Exit(130)
+	}
+	if err != nil {
 		if err != errSilent {
 			fmt.Fprintln(os.Stderr, "error:", err)
 		}

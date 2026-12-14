@@ -126,7 +126,7 @@
   .sub { color: var(--muted); margin: 2px 0 0; font-size: 13px; }
   .field { display: flex; flex-direction: column; gap: 7px; }
   .hint { font-size: 12px; color: var(--faint); }
-  .seg { display: grid; grid-template-columns: repeat(4, 1fr); border: 1px solid var(--line); border-radius: 9px; padding: 3px; }
+  .seg { display: grid; grid-template-columns: repeat(3, 1fr); border: 1px solid var(--line); border-radius: 9px; padding: 3px; }
   .seg button { background: none; border: 0; height: 28px; border-radius: 6px; color: var(--muted); font-size: 12.5px; font-weight: 500; }
   .seg button:hover { color: var(--fg); }
   .seg button.on { background: rgba(255, 255, 255, .07); color: var(--fg); }

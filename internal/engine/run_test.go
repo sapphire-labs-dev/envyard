@@ -123,7 +123,7 @@ func TestCancel(t *testing.T) {
 			if calls := strings.Split(m.took(), "\n"); slices.Contains(calls, "build b") || slices.Contains(calls, "delete") {
 				t.Errorf("calls: %q", calls)
 			}
-			if last.Status != runner.Failed || last.Msg != "cancelled" {
+			if last.Status != runner.Cancelled {
 				t.Errorf("last stage = %+v", last)
 			}
 		})

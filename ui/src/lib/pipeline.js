@@ -1,5 +1,5 @@
 // Turns a run's events into the state the pipeline draws: per flow, each stage and each scenario (with its
-// lines) is pending, running, passed, failed or skipped.
+// lines) is pending, running, passed, failed, cancelled or skipped.
 
 export const STAGES = [
   ['cluster', 'Cluster'], ['images', 'Images'], ['namespace', 'Namespace'],
@@ -49,14 +49,18 @@ export function derive(run, workspace) {
   }
   // a run that ended leaves nothing "running"; what never started stays pending
   if (run.status && run.status !== 'running') {
+    const left = run.status === 'cancelled' ? 'cancelled' : 'failed';
     for (const f of flows) {
-      for (const st of Object.values(f.stages)) if (st.status === 'running') st.status = 'failed';
-      for (const s of f.scenarios) if (s.status === 'running') s.status = 'failed';
+      for (const st of Object.values(f.stages)) if (st.status === 'running') st.status = left;
+      for (const s of f.scenarios) {
+        if (s.status === 'running') s.status = left;
+        for (const st of s.steps) if (st.status === 'running') st.status = left;
+      }
     }
   }
   return flows;
 }
 
 export function label(status) {
-  return { pending: 'Waiting', running: 'Running', passed: 'Done', failed: 'Failed', skipped: 'Skipped' }[status] || status;
+  return { pending: 'Waiting', running: 'Running', passed: 'Done', failed: 'Failed', cancelled: 'Cancelled', skipped: 'Skipped' }[status] || status;
 }
