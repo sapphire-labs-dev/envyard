@@ -24,6 +24,8 @@ const (
 	crashesAfter = 2
 	// stuckFor is how long a pod may be unable to pull its image or find room before it is given up.
 	stuckFor = 45 * time.Second
+	// pollEvery is how often the cluster is asked.
+	pollEvery = 300 * time.Millisecond
 	// logLines of a container go with an error.
 	logLines = 40
 	// maxLog is a limit for lines that are very long, in bytes.
@@ -184,7 +186,7 @@ func (c Cluster) WaitRollouts(ctx context.Context, deployments []string, timeout
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(time.Second):
+		case <-time.After(pollEvery):
 		}
 	}
 }

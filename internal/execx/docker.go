@@ -16,13 +16,20 @@ import (
 // more than the 4 KB pipe buffer Java gets (it waits for the process before reading its output).
 const jib = "com.google.cloud.tools:jib-maven-plugin:3.4.4:buildTar"
 
+// Maven does not expect others to write in its local repository at the same time, unless it is told to lock its files.
+// Versions before 3.9 ignore these.
+const (
+	mavenLock     = "-Daether.syncContext.named.factory=file-lock"
+	mavenLockName = "-Daether.syncContext.named.nameMapper=file-gav"
+)
+
 // Docker is the Docker daemon of this machine.
 type Docker struct {
 	Out io.Writer // the commands that change it and what they print
 }
 
-// Build builds a service image.
-func (d Docker) Build(ctx context.Context, s *model.LoadedService, image string) error {
+// Build builds a service image. What it runs is shown in out, as others may be built at the same time.
+func (d Docker) Build(ctx context.Context, out io.Writer, s *model.LoadedService, image string) error {
 	if s.Manifest.Image == nil || s.Manifest.Image.Build == nil {
 		return model.Errorf("%s: image.build is not configured; cannot build locally", s.Name)
 	}
@@ -38,17 +45,26 @@ func (d Docker) Build(ctx context.Context, s *model.LoadedService, image string)
 			mvn = filepath.Join(s.Dir, wrapper)
 		}
 		tar := filepath.Join(s.Dir, "target", "envyard-image.tar")
-		if err := run(ctx, d.Out, s.Dir, mvn, "-B", "-q", "-DskipTests", "compile", jib, "-Dimage="+image,
+		if err := run(ctx, out, s.Dir, mvn, "-B", "-q", "-DskipTests", mavenLock, mavenLockName, "compile", jib, "-Dimage="+image,
 			"-Djib.outputPaths.tar="+tar); err != nil {
 			return err
 		}
-		return run(ctx, d.Out, "", "docker", "load", "-q", "-i", tar)
+		return run(ctx, out, "", "docker", "load", "-q", "-i", tar)
 	case "dockerfile":
 		folder := s.Resolve(cmp.Or(b.Context, "."))
 		df := s.Resolve(cmp.Or(b.Dockerfile, "Dockerfile"))
-		return run(ctx, d.Out, s.Dir, "docker", "build", "-t", image, "-f", df, folder)
+		return run(ctx, out, s.Dir, "docker", "build", "-t", image, "-f", df, folder)
 	case "command":
-		return runLine(ctx, d.Out, s.Dir, strings.ReplaceAll(b.Command, "{{image}}", image))
+		return runLine(ctx, out, s.Dir, strings.ReplaceAll(b.Command, "{{image}}", image))
 	}
 	return model.Errorf("%s: unknown build type %s", s.Name, b.Type)
+}
+
+// ImageID is the id of an image in Docker, or "" if it is not there.
+func (d Docker) ImageID(ctx context.Context, image string) string {
+	id, ok := Capture(ctx, "docker", "image", "inspect", "-f", "{{.Id}}", image)
+	if !ok {
+		return ""
+	}
+	return id
 }

@@ -11,18 +11,31 @@ import (
 // The two ids differ, so the images of the node alone do not tell whether one is the same as in Docker.
 const loadedFile = "/var/lib/envyard-images"
 
-// LoadImage copies an image from the local Docker daemon into the cluster, unless it is there already.
-func (c Cluster) LoadImage(ctx context.Context, image string) error {
-	id, ok := Capture(ctx, "docker", "image", "inspect", "-f", "{{.Id}}", image)
-	if ok && slices.Contains(c.loaded(ctx), record(image, id, c.nodeImages(ctx)[image])) {
-		say(c.Out, "  %s is in the cluster already", image)
+// LoadImages copies images from the local Docker daemon into the cluster, but those that are there already.
+func (c Cluster) LoadImages(ctx context.Context, images ...string) error {
+	loaded, inNode := c.loaded(ctx), c.nodeImages(ctx)
+	ids := map[string]string{}
+	var missing []string
+	for _, image := range images {
+		ids[image] = (Docker{}).ImageID(ctx, image)
+		if ids[image] != "" && slices.Contains(loaded, record(image, ids[image], inNode[image])) {
+			say(c.Out, "  %s is in the cluster already", image)
+		} else {
+			missing = append(missing, image)
+		}
+	}
+	if len(missing) == 0 {
 		return nil
 	}
-	if err := run(ctx, c.Out, "", "kind", "load", "docker-image", image, "--name", c.Name); err != nil {
+	args := append([]string{"load", "docker-image"}, missing...)
+	if err := run(ctx, c.Out, "", "kind", append(args, "--name", c.Name)...); err != nil {
 		return err
 	}
-	if inNode := c.nodeImages(ctx)[image]; ok && inNode != "" { // without this line it is only copied again
-		_, _ = Capture(ctx, "docker", "exec", c.node(), "sh", "-c", `echo "$1" >> `+loadedFile, "sh", record(image, id, inNode))
+	inNode = c.nodeImages(ctx)
+	for _, image := range missing { // without these lines they are only copied again
+		if ids[image] != "" && inNode[image] != "" {
+			_, _ = Capture(ctx, "docker", "exec", c.node(), "sh", "-c", `echo "$1" >> `+loadedFile, "sh", record(image, ids[image], inNode[image]))
+		}
 	}
 	return nil
 }

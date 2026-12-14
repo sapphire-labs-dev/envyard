@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"io"
 	"time"
 
 	"github.com/sapphire-labs-dev/envyard/internal/execx"
@@ -15,7 +16,7 @@ type Cluster interface {
 	Create(ctx context.Context, kindConfig string) error
 	Delete(ctx context.Context) error
 	UseRegistry(ctx context.Context, hosts []string) error
-	LoadImage(ctx context.Context, image string) error
+	LoadImages(ctx context.Context, images ...string) error
 
 	Active(ctx context.Context) (flow, shape string)
 	DeleteNamespace(ctx context.Context) error
@@ -29,8 +30,9 @@ type Cluster interface {
 
 // Docker builds and finds images (execx.Docker).
 type Docker interface {
-	Build(ctx context.Context, s *model.LoadedService, image string) error
+	Build(ctx context.Context, out io.Writer, s *model.LoadedService, image string) error
 	BuildRuntime(ctx context.Context, version string) (image string, err error)
+	ImageID(ctx context.Context, image string) string
 	EnsureRegistry(ctx context.Context) error
 	RegistryHas(ctx context.Context, image string) bool
 	Ask(ctx context.Context, image string) (execx.ImageStatus, string)

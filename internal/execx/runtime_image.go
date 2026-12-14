@@ -78,7 +78,7 @@ func (d Docker) compileRuntime(ctx context.Context, arch string) ([]byte, error)
 	file := filepath.Join(tmp, "envyard-runtime")
 	cmd := command(ctx, "go", "build", "-trimpath", "-ldflags", "-s -w", "-o", file, "./cmd/envyard-runtime")
 	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+arch, "CGO_ENABLED=0")
+	cmd.Env = append(cmd.Env, "GOOS=linux", "GOARCH="+arch, "CGO_ENABLED=0")
 	cmd.Stdout, cmd.Stderr = d.Out, d.Out
 	if err := cmd.Run(); err != nil {
 		return nil, model.Errorf("cannot build the runtime (is Go installed?): %v", err)

@@ -29,6 +29,7 @@ const DefaultTimeout = 5 * time.Minute
 type DeployOptions struct {
 	Timeout   time.Duration // for one more deployment to be ready
 	SkipBuild bool          // reuse the local images that are in Docker
+	Rebuild   bool          // build the local images also when their code did not change
 }
 
 // deploy creates/reuses the cluster, builds and loads images, applies the flow (with recording proxies and
@@ -44,7 +45,7 @@ func (j *job) deploy(ctx context.Context, opt DeployOptions) (string, error) {
 		run  func() error
 	}{
 		{StageCluster, func() error { return j.useCluster(ctx) }},
-		{StageImages, func() (err error) { runtimeImage, err = j.loadImages(ctx, opt.SkipBuild); return err }},
+		{StageImages, func() (err error) { runtimeImage, err = j.loadImages(ctx, opt); return err }},
 		{StageNamespace, func() (err error) {
 			objs, err = render.Render(j.lw, j.p, render.Options{BuildID: buildID, RuntimeImage: runtimeImage})
 			if err != nil {

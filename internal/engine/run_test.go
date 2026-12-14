@@ -33,7 +33,7 @@ func TestFlowsRunOneAfterTheOther(t *testing.T) {
 		t.Fatalf("%+v %v\n%s", res, err, out)
 	}
 	calls := m.took()
-	if !inOrder(calls, "create", "build runtime", "load runtime:1", "build a", "load ghcr.io/x/a:envyard-dev",
+	if !inOrder(calls, "create", "build runtime", "build a", "load runtime:1 ghcr.io/x/a:envyard-dev",
 		"apply base.yaml", "wait envyard-agent", "agent /s3/buckets", "apply resources.yaml", "wait ", "agent /reset", "agent /http",
 		"build b", "delete namespace", "apply resources.yaml", "agent /http") {
 		t.Errorf("calls:\n%s", calls)

@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -31,8 +32,13 @@ func command(ctx context.Context, name string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, name, args...)
 	KillTree(cmd)
 	cmd.WaitDelay = 5 * time.Second // for what keeps its output open after it ended
+	cmd.Env = environment()
 	return cmd
 }
+
+// environment is the one of this process. Without the attestations, which have the time, Docker gives the same id to an
+// image that did not change, and it is not loaded again.
+func environment() []string { return append(os.Environ(), "BUILDX_NO_DEFAULT_ATTESTATIONS=1") }
 
 // say writes a line for the user; a nil writer is for who wants none.
 func say(out io.Writer, format string, a ...any) {
@@ -63,6 +69,7 @@ func runLine(ctx context.Context, out io.Writer, dir, line string) error {
 	cmd := Shell(ctx, dir, line)
 	KillTree(cmd)
 	cmd.WaitDelay = 5 * time.Second
+	cmd.Env = environment()
 	cmd.Stdout, cmd.Stderr = out, out
 	if err := cmd.Run(); err != nil {
 		return model.Errorf("command failed (%v): %s", err, line)

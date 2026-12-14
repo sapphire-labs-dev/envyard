@@ -13,7 +13,7 @@ import (
 )
 
 // loadImages makes every image the flow needs available on the cluster; it returns the runtime image.
-func (j *job) loadImages(ctx context.Context, skipBuild bool) (string, error) {
+func (j *job) loadImages(ctx context.Context, opt DeployOptions) (string, error) {
 	if err := j.checkPublished(ctx); err != nil {
 		return "", err
 	}
@@ -24,27 +24,19 @@ func (j *job) loadImages(ctx context.Context, skipBuild bool) (string, error) {
 		}
 		j.runtime = image
 	}
-	if err := j.cl.LoadImage(ctx, j.runtime); err != nil {
-		return "", err
-	}
-	if j.built == nil {
-		j.built = map[string]bool{}
-	}
-	for _, s := range j.p.Local() {
-		if !skipBuild && !j.built[s.Image] {
-			if err := j.images().Build(ctx, j.lw.MustService(s.Name), s.Image); err != nil {
-				return "", err
-			}
-			j.built[s.Image] = true
-		}
-		if err := j.cl.LoadImage(ctx, s.Image); err != nil {
-			return "", err
-		}
-	}
+	load := []string{j.runtime}
 	if len(j.p.Local()) == 0 {
 		j.say("no local builds; real services use published images")
 	}
-	return j.runtime, nil
+	if !opt.SkipBuild {
+		if err := j.build(ctx, opt.Rebuild); err != nil {
+			return "", err
+		}
+	}
+	for _, s := range j.p.Local() {
+		load = append(load, s.Image)
+	}
+	return j.runtime, j.cl.LoadImages(ctx, load...)
 }
 
 // checkPublished fails early when the cluster would not find the published image of a real service: in the local

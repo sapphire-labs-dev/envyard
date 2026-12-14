@@ -112,6 +112,7 @@ The entrypoint (the target of the first `When`) is exposed on `localhost:30080`,
 | `--mock x` | force `x` to be mocked (warns if the scenarios verify what `x` does) |
 | `--tag pr-42` / `--tag payments=pr-42` | tag of published images, for all services or one |
 | `--skip-build` | reuse the local image already built |
+| `--rebuild` | build the local images even if their code did not change |
 
 ## 3. Run the scenarios (`test`)
 
@@ -205,7 +206,8 @@ envyard ui          # opens http://localhost:7070
 ```
 
 - **Map** of the workspace architecture; pick a flow to see what runs for real, what is mocked and what is left out.
-- **Run** test/up/down with the same options as the CLI, following a **live pipeline**.
+- **Run** test/up/down with the same options as the CLI, following a **live pipeline**. A run can be
+  cancelled, as with Ctrl+C in the terminal.
 - **History** of runs with the report (sequence diagrams) and the log.
 
 The app is embedded in the binary. To work on it: `cd ui && npm install && npm run dev` (serves on
@@ -276,10 +278,13 @@ tools/release        builds the binaries to download: go run ./tools/release -ve
 internal/flowyard    .flowyard parsing and check
 internal/contract    OpenAPI/AsyncAPI and JSON validation
 internal/plan        slicing (real / mock / infra)
+internal/infra       one file per technology: its image, what it gives to services, how it is prepared and reset
 internal/render      Kubernetes YAML
 internal/runner      runs the scenarios against a deployed flow
 internal/report      HTML and JUnit reports
 internal/execx       kind, kubectl, docker, image builds
+internal/buildcache  tells which services do not need a new build
+internal/runtime     the proxy and the agent of envyard-runtime
 examples/acme        5 Spring Boot services + flows/checkout.flowyard and flows/orders.flowyard
 examples/request-reply  HTTP request that waits for a reply over Kafka, with port-less workers (Go)
 examples/ledger      Avro and Protobuf, with and without a Schema Registry, and MySQL (Go, Spring and Python)

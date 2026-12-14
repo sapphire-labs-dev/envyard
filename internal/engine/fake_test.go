@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -32,6 +33,7 @@ type machine struct {
 	applied     string // every manifest but the secrets
 	secrets     string
 	missing     map[string]execx.ImageStatus
+	ids         map[string]string
 }
 
 func (m *machine) do(format string, a ...any) error {
@@ -61,8 +63,11 @@ func (m *machine) Delete(context.Context) error         { m.exists = false; retu
 func (m *machine) UseRegistry(_ context.Context, hosts []string) error {
 	return m.do("mirror %v", hosts)
 }
-func (m *machine) LoadImage(_ context.Context, image string) error { return m.do("load %s", image) }
-func (m *machine) Active(context.Context) (string, string)         { return m.flow, m.shape }
+func (m *machine) LoadImages(_ context.Context, images ...string) error {
+	return m.do("load %s", strings.Join(images, " "))
+}
+func (m *machine) ImageID(_ context.Context, image string) string { return m.ids[image] }
+func (m *machine) Active(context.Context) (string, string)        { return m.flow, m.shape }
 func (m *machine) DeleteNamespace(context.Context) error {
 	m.flow, m.shape = "", ""
 	return m.do("delete namespace")
@@ -114,7 +119,11 @@ func (m *machine) Forward(context.Context, string, int) (string, func(), error) 
 	return srv.URL, srv.Close, m.do("forward")
 }
 
-func (m *machine) Build(_ context.Context, s *model.LoadedService, _ string) error {
+func (m *machine) Build(_ context.Context, out io.Writer, s *model.LoadedService, image string) error {
+	fmt.Fprintf(out, "compiling\n%s", s.Name)
+	m.mu.Lock()
+	m.ids[image] = "id of " + s.Name
+	m.mu.Unlock()
 	return m.do("build %s", s.Name)
 }
 func (m *machine) BuildRuntime(context.Context, string) (string, error) {
@@ -164,6 +173,6 @@ func setUp(t *testing.T) (*Engine, *machine, *model.LoadedWorkspace, *flowyard.C
 	if err != nil || len(cat.Diagnostics) > 0 {
 		t.Fatal(err, cat.Diagnostics)
 	}
-	m, out := &machine{fail: map[string]error{}, on: map[string]func(){}}, &strings.Builder{}
+	m, out := &machine{fail: map[string]error{}, on: map[string]func(){}, ids: map[string]string{}}, &strings.Builder{}
 	return &Engine{Out: out, cluster: func(string) Cluster { return m }, docker: m}, m, lw, cat, out
 }

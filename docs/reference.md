@@ -652,6 +652,21 @@ Mock on (order-requested) with { "correlationId": "$id" } outputs to (order-resu
 A cluster runs one flow at a time. A second `test`, `up`, `down` or run of the UI on the same cluster stops at once and
 says what is using it. Workspaces with another `cluster.name` (and `cluster.hostPort`) do not get in each other's way.
 
+### Cancelling
+
+Ctrl+C, or Cancel in the UI, stops what is running: builds, `kubectl`, the scenario. A cluster that was being created is
+deleted. One that was there stays, and the next run goes on from it. A second Ctrl+C ends Envyard without waiting.
+
+### Local builds
+
+- Up to 4 services of `--local` are built at the same time; each line of their output says whose it is. With
+  `build.type: command`, the commands of different services must not write to the same files.
+- A `jib` service is not built again while its folder, the `pom.xml` of its parents, `JAVA_HOME` and Maven's options are
+  the same, and Docker still has its image. `target` is not looked at. When Envyard cannot tell, it builds: dependencies
+  that are a `SNAPSHOT`, a range or `LATEST`, or other modules of the same project.
+- `dockerfile` and `command` always run: Docker has its own cache.
+- `--rebuild` builds everything, e.g. after changing Maven's `settings.xml`.
+
 ### Reuse and reset
 
 - Every scenario of a `@flow` shares the same environment.
