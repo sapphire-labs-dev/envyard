@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/sapphire-labs-dev/envyard/internal/infra"
@@ -125,8 +124,30 @@ func Make(lw *model.LoadedWorkspace, src Source, opt Options) (*Plan, error) {
 		}
 	}
 	p := &Plan{Flow: src.Flow, Origin: src.Origin}
+	real, err := p.realServices(src, opt)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.addReal(lw, real, opt); err != nil {
+		return nil, err
+	}
+	if err := p.addMocks(lw); err != nil {
+		return nil, err
+	}
+	p.expose(src.Entrypoint)
+	p.needInfra(lw, real, src.Uses)
+	p.consumers(lw, real, map[string][]string{model.Kafka: concat(src.Sent[model.Kafka], src.MockedTo), model.SQS: src.Sent[model.SQS]})
+	p.kafkaMocks(lw, real, src)
+	for _, s := range lw.Names() {
+		if !p.has(s) {
+			p.Skipped = append(p.Skipped, s)
+		}
+	}
+	return p, nil
+}
 
-	// 1. real set (ordered)
+// realServices are those that run for real, in the order of the scenarios.
+func (p *Plan) realServices(src Source, opt Options) ([]string, error) {
 	var real []string
 	for _, s := range concat(src.Participants, opt.With) {
 		if !slices.Contains(opt.Mock, s) {
@@ -142,33 +163,23 @@ func Make(lw *model.LoadedWorkspace, src Source, opt Options) (*Plan, error) {
 				"--mock %s: the scenarios check what %s calls or publishes; those checks will fail against a mock", s, s))
 		}
 	}
+	return real, nil
+}
 
-	// 2. local builds
+// addReal adds the real services, with the image that each one runs.
+func (p *Plan) addReal(lw *model.LoadedWorkspace, real []string, opt Options) error {
 	local := opt.Local
 	if slices.Contains(opt.Local, "all") {
 		local = real
 	}
 	for _, s := range local {
 		if !slices.Contains(real, s) {
-			return nil, model.Errorf("--local %s: service is not real in this plan (add it with --with %s)", s, s)
+			return model.Errorf("--local %s: service is not real in this plan (add it with --with %s)", s, s)
 		}
 	}
-
-	// 3. boundary → mocks
-	calledBy := map[string][]string{}
-	var deps []string
-	for _, s := range real {
-		for _, d := range model.SortedKeys(lw.MustService(s).Manifest.Requires.Services) {
-			if _, seen := calledBy[d]; !seen {
-				deps = append(deps, d)
-			}
-			calledBy[d] = append(calledBy[d], s)
-		}
-	}
-
 	for name := range opt.Tags {
 		if _, err := lw.Service(name); err != nil {
-			return nil, model.Errorf("--tag %s=...: %v", name, err)
+			return model.Errorf("--tag %s=...: %v", name, err)
 		}
 	}
 	for _, s := range real {
@@ -179,13 +190,28 @@ func Make(lw *model.LoadedWorkspace, src Source, opt Options) (*Plan, error) {
 		tag := cmp.Or(opt.Tags[s], opt.ImageTag, lw.Workspace.Services[s].Version, lw.Workspace.Defaults.ImageTag)
 		img, err := imageFor(s, lw.MustService(s).Manifest, mode, tag)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		p.Services = append(p.Services, Service{Name: s, Mode: mode, Image: img, CalledBy: calledBy[s]})
+		p.Services = append(p.Services, Service{Name: s, Mode: mode, Image: img})
+	}
+	return nil
+}
+
+// addMocks adds what the real services call and is not real, and fills who calls each service.
+func (p *Plan) addMocks(lw *model.LoadedWorkspace) error {
+	calledBy := map[string][]string{}
+	var deps []string
+	for _, s := range p.Services {
+		for _, d := range model.SortedKeys(lw.MustService(s.Name).Manifest.Requires.Services) {
+			if _, seen := calledBy[d]; !seen {
+				deps = append(deps, d)
+			}
+			calledBy[d] = append(calledBy[d], s.Name)
+		}
 	}
 	var unmockable []string
 	for _, d := range deps {
-		if slices.Contains(real, d) {
+		if p.has(d) {
 			continue
 		}
 		m := lw.MustService(d).Manifest
@@ -197,36 +223,46 @@ func Make(lw *model.LoadedWorkspace, src Source, opt Options) (*Plan, error) {
 		if m.Mock.WireMock != "" {
 			mode = MockWireMock
 		}
-		p.Services = append(p.Services, Service{Name: d, Mode: mode, CalledBy: calledBy[d]})
+		p.Services = append(p.Services, Service{Name: d, Mode: mode})
 	}
 	if len(unmockable) > 0 {
-		return nil, model.Errorf("cannot mock: %s. Add mock.wiremock or provides.http.openapi to their "+
+		return model.Errorf("cannot mock: %s. Add mock.wiremock or provides.http.openapi to their "+
 			"envyard.yaml, or run them for real with --with <svc>", strings.Join(unmockable, "; "))
 	}
-
-	// 4. entrypoint (only exposed when it is part of the plan)
-	if e := src.Entrypoint; e != "" {
-		if p.has(e) {
-			p.Entrypoint = e
-		} else {
-			p.Warnings = append(p.Warnings, fmt.Sprintf("entrypoint %s is not part of the plan; nothing is exposed on the host", e))
-		}
+	for i := range p.Services {
+		p.Services[i].CalledBy = calledBy[p.Services[i].Name]
 	}
+	return nil
+}
 
-	// 5. infra: what the real services ask for, plus what the scenarios use
+// expose makes the entrypoint reachable from the host, when it is part of the plan.
+func (p *Plan) expose(entrypoint string) {
+	switch {
+	case entrypoint == "":
+	case p.has(entrypoint):
+		p.Entrypoint = entrypoint
+	default:
+		p.Warnings = append(p.Warnings, fmt.Sprintf("entrypoint %s is not part of the plan; nothing is exposed on the host", entrypoint))
+	}
+}
+
+// needInfra adds what the real services ask for and what the scenarios use.
+func (p *Plan) needInfra(lw *model.LoadedWorkspace, real []string, uses map[string][]string) {
 	var services []*model.LoadedService
 	for _, s := range real {
 		services = append(services, lw.MustService(s))
 	}
 	p.Infra = infra.Needed(services)
-	for name, contents := range src.Uses {
+	for name, contents := range uses {
 		p.Infra[name] = concat(p.Infra[name], contents)
-		sort.Strings(p.Infra[name])
+		slices.Sort(p.Infra[name])
 	}
+}
 
-	p.consumers(lw, real, map[string][]string{model.Kafka: concat(src.Sent[model.Kafka], src.MockedTo), model.SQS: src.Sent[model.SQS]})
+// kafkaMocks adds the topics of the mocks, which can only listen to one that exists.
+func (p *Plan) kafkaMocks(lw *model.LoadedWorkspace, real []string, src Source) {
 	for _, t := range concat(src.MockedOn, src.MockedTo) {
-		p.Topics[t] = partitions(lw, t) // a mock can only listen to a topic that exists
+		p.Topics[t] = partitions(lw, t)
 	}
 	for _, s := range real {
 		for _, t := range src.MockedTo {
@@ -236,13 +272,6 @@ func Make(lw *model.LoadedWorkspace, src Source, opt Options) (*Plan, error) {
 			}
 		}
 	}
-
-	for _, s := range lw.Names() {
-		if !p.has(s) {
-			p.Skipped = append(p.Skipped, s)
-		}
-	}
-	return p, nil
 }
 
 // consumers fills what the real services read. Kafka dependencies are not in requires.services, so a service
