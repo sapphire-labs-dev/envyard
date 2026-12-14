@@ -15,9 +15,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 	"github.com/sapphire-labs-dev/envyard/internal/k8s"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
-	"github.com/sapphire-labs-dev/envyard/internal/runtime"
 )
 
 // AgentClient talks to the in-cluster agent.
@@ -64,7 +64,7 @@ func (c *AgentClient) send(timeout time.Duration, method, path string, body io.R
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		var e runtime.ErrorBody
+		var e agentapi.ErrorBody
 		_ = json.NewDecoder(resp.Body).Decode(&e)
 		if e.Error == "" {
 			e.Error = resp.Status + " (is the agent up to date? run without --skip-deploy)"
@@ -79,56 +79,56 @@ func (c *AgentClient) send(timeout time.Duration, method, path string, body io.R
 }
 
 // HTTP makes the agent call a service inside the cluster.
-func (c *AgentClient) HTTP(a runtime.HTTPAction) (runtime.HTTPResult, error) {
-	var r runtime.HTTPResult
+func (c *AgentClient) HTTP(a agentapi.HTTPAction) (agentapi.HTTPResult, error) {
+	var r agentapi.HTTPResult
 	err := c.doFor(a.Timeout()+callTimeout, http.MethodPost, "/http", a, &r)
 	return r, err
 }
 
 // Produce publishes a message to a topic.
-func (c *AgentClient) Produce(a runtime.ProduceAction) error {
+func (c *AgentClient) Produce(a agentapi.ProduceAction) error {
 	return c.do(http.MethodPost, "/kafka/produce", a, nil)
 }
 
 // KafkaMocks replaces the Kafka mocks. When it returns, they are listening.
-func (c *AgentClient) KafkaMocks(mocks []runtime.KafkaMock) error {
-	return c.do(http.MethodPost, "/kafka/mocks", runtime.KafkaMocksRequest{Mocks: mocks}, nil)
+func (c *AgentClient) KafkaMocks(mocks []agentapi.KafkaMock) error {
+	return c.do(http.MethodPost, "/kafka/mocks", agentapi.KafkaMocksRequest{Mocks: mocks}, nil)
 }
 
 // Mark snapshots the end of the topics: Messages only returns what is published afterwards.
 func (c *AgentClient) Mark(topics []string) error {
-	return c.do(http.MethodPost, "/kafka/mark", runtime.MarkRequest{Topics: topics}, nil)
+	return c.do(http.MethodPost, "/kafka/mark", agentapi.MarkRequest{Topics: topics}, nil)
 }
 
 // CreateTopics creates topics (topic -> partitions) and returns what could not be as requested.
 func (c *AgentClient) CreateTopics(topics map[string]int) ([]string, error) {
-	var r runtime.TopicsResult
-	err := c.do(http.MethodPost, "/kafka/topics", runtime.TopicsRequest{Topics: topics}, &r)
+	var r agentapi.TopicsResult
+	err := c.do(http.MethodPost, "/kafka/topics", agentapi.TopicsRequest{Topics: topics}, &r)
 	return r.Warnings, err
 }
 
 // RegisterSchema adds the schema of a topic's messages to the Schema Registry.
-func (c *AgentClient) RegisterSchema(topic string, s runtime.Schema) error {
-	return c.do(http.MethodPost, "/kafka/schema", runtime.SchemaRequest{Topic: topic, Schema: s}, nil)
+func (c *AgentClient) RegisterSchema(topic string, s agentapi.Schema) error {
+	return c.do(http.MethodPost, "/kafka/schema", agentapi.SchemaRequest{Topic: topic, Schema: s}, nil)
 }
 
 // RawTopics says which topics have messages without a registry header, instead of those of the last call.
-func (c *AgentClient) RawTopics(topics map[string]runtime.Schema) error {
-	return c.do(http.MethodPost, "/kafka/raw", runtime.RawRequest{Topics: topics}, nil)
+func (c *AgentClient) RawTopics(topics map[string]agentapi.Schema) error {
+	return c.do(http.MethodPost, "/kafka/raw", agentapi.RawRequest{Topics: topics}, nil)
 }
 
 // CreateQueues creates SQS queues that do not exist yet.
 func (c *AgentClient) CreateQueues(queues []string) error {
-	return c.do(http.MethodPost, "/sqs/queues", runtime.QueuesRequest{Queues: queues}, nil)
+	return c.do(http.MethodPost, "/sqs/queues", agentapi.QueuesRequest{Queues: queues}, nil)
 }
 
 // CreateDefinitions creates the exchanges, queues and bindings of a RabbitMQ definitions file.
-func (c *AgentClient) CreateDefinitions(d runtime.Definitions) error {
+func (c *AgentClient) CreateDefinitions(d agentapi.Definitions) error {
 	return c.do(http.MethodPost, "/rabbitmq/definitions", d, nil)
 }
 
 // Send publishes a message to RabbitMQ or SQS.
-func (c *AgentClient) Send(broker string, a runtime.ProduceAction) error {
+func (c *AgentClient) Send(broker string, a agentapi.ProduceAction) error {
 	return c.do(http.MethodPost, "/brokers/"+broker+"/send", a, nil)
 }
 
@@ -138,16 +138,16 @@ func (c *AgentClient) MarkBroker(broker string) error {
 }
 
 // Sent returns everything published to RabbitMQ or SQS since the mark.
-func (c *AgentClient) Sent(broker string) ([]runtime.Message, error) {
-	var m []runtime.Message
+func (c *AgentClient) Sent(broker string) ([]agentapi.Message, error) {
+	var m []agentapi.Message
 	err := c.do(http.MethodGet, "/brokers/"+broker+"/messages", nil, &m)
 	return m, err
 }
 
 // PendingConsumers returns which consumers of Kafka or RabbitMQ are not reading their topic yet, with the reason.
-func (c *AgentClient) PendingConsumers(broker string, consumers []runtime.Consumer) ([]string, error) {
-	var r runtime.ConsumersResult
-	err := c.do(http.MethodPost, "/"+broker+"/consumers", runtime.ConsumersRequest{Consumers: consumers}, &r)
+func (c *AgentClient) PendingConsumers(broker string, consumers []agentapi.Consumer) ([]string, error) {
+	var r agentapi.ConsumersResult
+	err := c.do(http.MethodPost, "/"+broker+"/consumers", agentapi.ConsumersRequest{Consumers: consumers}, &r)
 	return r.Pending, err
 }
 
@@ -178,22 +178,22 @@ func WaitConsumers(pending func() ([]string, error), timeout, poll time.Duration
 }
 
 // Messages returns the messages published to a topic since the last Mark.
-func (c *AgentClient) Messages(topic string) ([]runtime.Message, error) {
-	var m []runtime.Message
+func (c *AgentClient) Messages(topic string) ([]agentapi.Message, error) {
+	var m []agentapi.Message
 	err := c.do(http.MethodGet, "/kafka/messages?topic="+url.QueryEscape(topic), nil, &m)
 	return m, err
 }
 
 // Records returns the requests the proxy of a service received.
-func (c *AgentClient) Records(service string) ([]runtime.Record, error) {
-	var r []runtime.Record
+func (c *AgentClient) Records(service string) ([]agentapi.Record, error) {
+	var r []agentapi.Record
 	err := c.do(http.MethodGet, "/records?service="+url.QueryEscape(service), nil, &r)
 	return r, err
 }
 
 // Clear empties the recordings of the proxies of some services.
 func (c *AgentClient) Clear(services []string) error {
-	return c.do(http.MethodPost, "/records/clear", runtime.ClearRequest{Services: services}, nil)
+	return c.do(http.MethodPost, "/records/clear", agentapi.ClearRequest{Services: services}, nil)
 }
 
 var forwarding = regexp.MustCompile(`Forwarding from 127\.0\.0\.1:(\d+)`)
@@ -201,7 +201,7 @@ var forwarding = regexp.MustCompile(`Forwarding from 127\.0\.0\.1:(\d+)`)
 // PortForward opens `kubectl port-forward` to the agent and returns its local URL and a stop function.
 func PortForward(kubeContext string) (string, func(), error) {
 	cmd := exec.Command("kubectl", "--context", kubeContext, "-n", k8s.Namespace,
-		"port-forward", "svc/"+runtime.AgentName, fmt.Sprintf(":%d", runtime.AgentPort))
+		"port-forward", "svc/"+agentapi.AgentName, fmt.Sprintf(":%d", agentapi.AgentPort))
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return "", nil, err
@@ -256,51 +256,51 @@ func waitHealthy(base string, timeout time.Duration) error {
 }
 
 // Stubs replaces the Mock answers of the proxy of a service.
-func (c *AgentClient) Stubs(service string, stubs []runtime.Stub) error {
-	return c.do(http.MethodPost, "/stubs", runtime.StubsRequest{Service: service, Stubs: stubs}, nil)
+func (c *AgentClient) Stubs(service string, stubs []agentapi.Stub) error {
+	return c.do(http.MethodPost, "/stubs", agentapi.StubsRequest{Service: service, Stubs: stubs}, nil)
 }
 
 // SQL runs a statement or a query on a database.
-func (c *AgentClient) SQL(req runtime.SQLRequest) (runtime.SQLResult, error) {
-	var r runtime.SQLResult
+func (c *AgentClient) SQL(req agentapi.SQLRequest) (agentapi.SQLResult, error) {
+	var r agentapi.SQLResult
 	err := c.do(http.MethodPost, "/sql", req, &r)
 	return r, err
 }
 
 // Mongo runs a command or a query on a MongoDB database.
-func (c *AgentClient) Mongo(req runtime.MongoRequest) (runtime.MongoResult, error) {
-	var r runtime.MongoResult
+func (c *AgentClient) Mongo(req agentapi.MongoRequest) (agentapi.MongoResult, error) {
+	var r agentapi.MongoResult
 	err := c.do(http.MethodPost, "/mongo", req, &r)
 	return r, err
 }
 
 // Reach waits until these host:port take connections from inside the cluster.
 func (c *AgentClient) Reach(addresses []string) error {
-	return c.do(http.MethodPost, "/reach", runtime.ReachRequest{Addresses: addresses}, nil)
+	return c.do(http.MethodPost, "/reach", agentapi.ReachRequest{Addresses: addresses}, nil)
 }
 
 // SetUpConsul writes the keys and registers the services of the flow.
-func (c *AgentClient) SetUpConsul(req runtime.ConsulRequest) error {
+func (c *AgentClient) SetUpConsul(req agentapi.ConsulRequest) error {
 	return c.do(http.MethodPost, "/consul", req, nil)
 }
 
 // CreateBuckets creates S3 buckets that do not exist yet.
 func (c *AgentClient) CreateBuckets(buckets []string) error {
-	return c.do(http.MethodPost, "/s3/buckets", runtime.BucketsRequest{Buckets: buckets}, nil)
+	return c.do(http.MethodPost, "/s3/buckets", agentapi.BucketsRequest{Buckets: buckets}, nil)
 }
 
 // MarkBuckets makes Objects return only what is written from now on.
 func (c *AgentClient) MarkBuckets(buckets []string) error {
-	return c.do(http.MethodPost, "/s3/mark", runtime.BucketsRequest{Buckets: buckets}, nil)
+	return c.do(http.MethodPost, "/s3/mark", agentapi.BucketsRequest{Buckets: buckets}, nil)
 }
 
 // PutObject writes an S3 object.
-func (c *AgentClient) PutObject(o runtime.PutObject) error {
+func (c *AgentClient) PutObject(o agentapi.PutObject) error {
 	return c.do(http.MethodPost, "/s3/put", o, nil)
 }
 
 // PutFile writes a file as an S3 object, without having all of it in memory.
-func (c *AgentClient) PutFile(o runtime.PutObject, file string) error {
+func (c *AgentClient) PutFile(o agentapi.PutObject, file string) error {
 	f, err := os.Open(file)
 	if err != nil {
 		return err
@@ -310,17 +310,17 @@ func (c *AgentClient) PutFile(o runtime.PutObject, file string) error {
 	if err != nil {
 		return err
 	}
-	return c.send(runtime.FileTimeout+callTimeout, http.MethodPost, "/s3/file?object="+url.QueryEscape(string(what)), f, nil)
+	return c.send(agentapi.FileTimeout+callTimeout, http.MethodPost, "/s3/file?object="+url.QueryEscape(string(what)), f, nil)
 }
 
 // Objects returns the objects written since the mark; key may have * for any text.
-func (c *AgentClient) Objects(bucket, key string) ([]runtime.Object, error) {
-	var r runtime.ObjectsResult
-	err := c.do(http.MethodPost, "/s3/objects", runtime.ObjectsRequest{Bucket: bucket, Key: key}, &r)
+func (c *AgentClient) Objects(bucket, key string) ([]agentapi.Object, error) {
+	var r agentapi.ObjectsResult
+	err := c.do(http.MethodPost, "/s3/objects", agentapi.ObjectsRequest{Bucket: bucket, Key: key}, &r)
 	return r.Objects, err
 }
 
 // Reset cleans databases, Redis and Kafka consumer lag.
-func (c *AgentClient) Reset(req runtime.ResetRequest) error {
-	return c.doFor(runtime.ResetTimeout*2+callTimeout, http.MethodPost, "/reset", req, nil)
+func (c *AgentClient) Reset(req agentapi.ResetRequest) error {
+	return c.doFor(agentapi.ResetTimeout*2+callTimeout, http.MethodPost, "/reset", req, nil)
 }

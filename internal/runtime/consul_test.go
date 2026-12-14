@@ -9,11 +9,13 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 )
 
 func TestConsulRegistrationsPointAtTheProxy(t *testing.T) {
 	pods := []pod{{ip: "10.0.0.5", name: "devices-abc", service: "devices"}, {ip: "10.0.0.9", name: "kafka-1", service: "kafka"}}
-	services := []ConsulService{{Service: "devices", Port: 8080, Name: "devices-api"}}
+	services := []agentapi.ConsulService{{Service: "devices", Port: 8080, Name: "devices-api"}}
 	for _, c := range []struct {
 		what, body string
 		catalog    bool
@@ -61,14 +63,14 @@ func fakeConsul(t *testing.T, kv string) (*Agent, *[]string) {
 	t.Cleanup(srv.Close)
 	a := NewAgent("envyard", nil)
 	a.Consul = srv.URL
-	a.ConsulServices = []ConsulService{{Service: "devices", Port: 8080, Name: "devices"}}
+	a.ConsulServices = []agentapi.ConsulService{{Service: "devices", Port: 8080, Name: "devices"}}
 	a.listPods = func(context.Context) ([]pod, error) { return []pod{{ip: "127.0.0.1", service: "devices"}}, nil }
 	return a, &asked
 }
 
 func TestConsulStartsWithTheKeysAndTheServices(t *testing.T) {
 	a, asked := fakeConsul(t, "")
-	body, _ := json.Marshal(ConsulRequest{KV: map[string][]byte{"config/a b": []byte("1")}})
+	body, _ := json.Marshal(agentapi.ConsulRequest{KV: map[string][]byte{"config/a b": []byte("1")}})
 	w := httptest.NewRecorder()
 	a.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/consul", strings.NewReader(string(body))))
 	want := []string{"PUT /v1/kv/config/a%20b 1",
@@ -105,22 +107,11 @@ func TestServicesRegisterThroughTheAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
+	front.Close() // waits for the handler: it goes on after the service has its answer
 	want := []string{`PUT /v1/agent/service/register {"Address":"devices","Name":"devices","Port":8080}`,
 		"PUT /v1/agent/service/deregister/envyard-devices"} // the entry that Envyard had made
 	if !slices.Equal(*asked, want) {
 		t.Errorf("got %q, want %q", *asked, want)
-	}
-}
-
-func TestParseKV(t *testing.T) {
-	kv, err := ParseKV([]byte(`[{"key":"a/b","flags":0,"value":"MzA="},{"key":"empty","flags":0,"value":""}]`))
-	if err != nil || string(kv["a/b"]) != "30" || len(kv) != 2 {
-		t.Errorf("%v %v", kv, err)
-	}
-	for _, bad := range []string{`{}`, `[{"value":"MzA="}]`, `[{"key":"a","value":"not base64!"}]`} {
-		if _, err := ParseKV([]byte(bad)); err == nil {
-			t.Errorf("%s: no error", bad)
-		}
 	}
 }
 

@@ -13,20 +13,22 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/twmb/franz-go/pkg/kadm"
+
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 )
 
 func (a *Agent) handleStubs(w http.ResponseWriter, r *http.Request) {
-	var req StubsRequest
+	var req agentapi.StubsRequest
 	if err := decode(r, &req); err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return
 	}
 	if req.Stubs == nil {
-		req.Stubs = []Stub{}
+		req.Stubs = []agentapi.Stub{}
 	}
 	b, _ := json.Marshal(req.Stubs)
 	hreq, _ := http.NewRequestWithContext(r.Context(), http.MethodPut,
-		fmt.Sprintf("http://%s:%d/stubs", req.Service, AdminPort), strings.NewReader(string(b)))
+		fmt.Sprintf("http://%s:%d/stubs", req.Service, agentapi.AdminPort), strings.NewReader(string(b)))
 	resp, err := a.http.Do(hreq)
 	if err != nil {
 		fail(w, http.StatusBadGateway, fmt.Errorf("proxy of %s (is it deployed?): %w", req.Service, err))
@@ -41,7 +43,7 @@ func (a *Agent) handleStubs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *Agent) handleSQL(w http.ResponseWriter, r *http.Request) {
-	var req SQLRequest
+	var req agentapi.SQLRequest
 	if err := decode(r, &req); err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return
@@ -70,7 +72,7 @@ func (a *Agent) handleSQL(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusBadRequest, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, SQLResult{})
+		writeJSON(w, http.StatusOK, agentapi.SQLResult{})
 		return
 	}
 	if !req.Query {
@@ -82,7 +84,7 @@ func (a *Agent) handleSQL(w http.ResponseWriter, r *http.Request) {
 			fail(w, http.StatusBadRequest, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, SQLResult{Affected: tag.RowsAffected()})
+		writeJSON(w, http.StatusOK, agentapi.SQLResult{Affected: tag.RowsAffected()})
 		return
 	}
 	if crate {
@@ -94,7 +96,7 @@ func (a *Agent) handleSQL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer rows.Close()
-	res := SQLResult{Rows: []map[string]any{}}
+	res := agentapi.SQLResult{Rows: []map[string]any{}}
 	fields := rows.FieldDescriptions()
 	for rows.Next() {
 		vals, err := rows.Values()
@@ -141,11 +143,8 @@ func jsonValue(v any) any {
 // keepTables survive a reset: they record which schema migrations ran.
 var keepTables = []string{"flyway_schema_history", "databasechangelog", "databasechangeloglock", "schema_migrations"}
 
-// ResetTimeout is for the messages that wait, and then again for all the rest.
-const ResetTimeout = 30 * time.Second
-
 func (a *Agent) handleReset(w http.ResponseWriter, r *http.Request) {
-	var req ResetRequest
+	var req agentapi.ResetRequest
 	if err := decode(r, &req); err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return
@@ -153,7 +152,7 @@ func (a *Agent) handleReset(w http.ResponseWriter, r *http.Request) {
 	a.resetMu.Lock()
 	defer a.resetMu.Unlock()
 	for _, steps := range [][]resetStep{a.resetMessages(req), a.resetData(req)} {
-		ctx, cancel := context.WithTimeout(r.Context(), ResetTimeout)
+		ctx, cancel := context.WithTimeout(r.Context(), agentapi.ResetTimeout)
 		defer cancel()
 		for _, s := range steps {
 			if err := s.run(ctx); err != nil {
@@ -172,7 +171,7 @@ type resetStep struct {
 
 // resetMessages comes before resetData: a service that still has messages to read writes to its database. The queues
 // are emptied again in the end, since what is read from Kafka may send messages to them.
-func (a *Agent) resetMessages(req ResetRequest) []resetStep {
+func (a *Agent) resetMessages(req agentapi.ResetRequest) []resetStep {
 	var queues []resetStep
 	if len(req.RabbitMQ) > 0 {
 		queues = append(queues, resetStep{"rabbitmq", func(context.Context) error { return a.rabbitPurge(req.RabbitMQ) }})
@@ -186,7 +185,7 @@ func (a *Agent) resetMessages(req ResetRequest) []resetStep {
 	return slices.Concat(queues, []resetStep{{"kafka", a.waitNoLag}}, queues)
 }
 
-func (a *Agent) resetData(req ResetRequest) []resetStep {
+func (a *Agent) resetData(req agentapi.ResetRequest) []resetStep {
 	var out []resetStep
 	for _, u := range req.Databases {
 		name, empty := "postgres", truncateAll

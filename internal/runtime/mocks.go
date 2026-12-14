@@ -15,6 +15,7 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kgo"
 
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 	"github.com/sapphire-labs-dev/envyard/internal/jsonmatch"
 )
 
@@ -32,7 +33,7 @@ func recordID(topic string, partition int32, offset int64) string {
 }
 
 // tag marks the messages that mocks published.
-func (m *mockSet) tag(msgs []Message) {
+func (m *mockSet) tag(msgs []agentapi.Message) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for i, msg := range msgs {
@@ -42,7 +43,7 @@ func (m *mockSet) tag(msgs []Message) {
 
 // handleKafkaMocks replaces the mocks. They answer every message published after it returns.
 func (a *Agent) handleKafkaMocks(w http.ResponseWriter, r *http.Request) {
-	var req KafkaMocksRequest
+	var req agentapi.KafkaMocksRequest
 	if err := decode(r, &req); err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return
@@ -111,13 +112,13 @@ func (a *Agent) handleKafkaMocks(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (a *Agent) answer(ctx context.Context, cl *kgo.Client, mocks []KafkaMock, rec *kgo.Record) {
+func (a *Agent) answer(ctx context.Context, cl *kgo.Client, mocks []agentapi.KafkaMock, rec *kgo.Record) {
 	value, err := a.decode(ctx, rec.Topic, rec.Value)
 	if err != nil {
 		log.Printf("mock: message on %s: %v", rec.Topic, err) // a mock without 'with' still answers it
 	}
 	m := &a.mocks
-	encode := func(m KafkaMock, body []byte) ([]byte, error) {
+	encode := func(m agentapi.KafkaMock, body []byte) ([]byte, error) {
 		return a.encode(ctx, m.ReplyTopic, m.ReplySchema, body)
 	}
 	for _, reply := range repliesTo(mocks, rec, value, encode) {
@@ -137,7 +138,7 @@ func (a *Agent) answer(ctx context.Context, cl *kgo.Client, mocks []KafkaMock, r
 
 // repliesTo returns what the mocks publish for a message: one reply per topic, from the last mock that matches
 // (like the HTTP ones). A reply keeps the key of the message. Value is the JSON of the message.
-func repliesTo(mocks []KafkaMock, rec *kgo.Record, value string, encode func(KafkaMock, []byte) ([]byte, error)) []*kgo.Record {
+func repliesTo(mocks []agentapi.KafkaMock, rec *kgo.Record, value string, encode func(agentapi.KafkaMock, []byte) ([]byte, error)) []*kgo.Record {
 	var out []*kgo.Record
 	var topics []string
 	for _, m := range slices.Backward(mocks) {
@@ -176,20 +177,17 @@ func repliesTo(mocks []KafkaMock, rec *kgo.Record, value string, encode func(Kaf
 	return out
 }
 
-// binaryPrefix marks a Kafka header that is not text, such as the correlation id of Spring's ReplyingKafkaTemplate.
-const binaryPrefix = "base64:"
-
 // headerText is a Kafka header value as scenarios see it.
 func headerText(v []byte) string {
-	if utf8.Valid(v) && !strings.HasPrefix(string(v), binaryPrefix) {
+	if utf8.Valid(v) && !strings.HasPrefix(string(v), agentapi.BinaryPrefix) {
 		return string(v)
 	}
-	return binaryPrefix + base64.StdEncoding.EncodeToString(v)
+	return agentapi.BinaryPrefix + base64.StdEncoding.EncodeToString(v)
 }
 
 // headerBytes is the opposite of headerText.
 func headerBytes(s string) []byte {
-	if enc, ok := strings.CutPrefix(s, binaryPrefix); ok {
+	if enc, ok := strings.CutPrefix(s, agentapi.BinaryPrefix); ok {
 		if b, err := base64.StdEncoding.DecodeString(enc); err == nil {
 			return b
 		}

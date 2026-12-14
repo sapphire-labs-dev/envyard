@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
+
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 )
 
 // TestTransactions needs a broker: KAFKA_TEST_BROKER=localhost:9092, which creates topics by itself.
@@ -49,7 +51,7 @@ func TestTransactions(t *testing.T) {
 		start := time.Now()
 		w := httptest.NewRecorder()
 		a.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/kafka/messages?topic="+topic, nil))
-		var msgs []Message
+		var msgs []agentapi.Message
 		if err := json.Unmarshal(w.Body.Bytes(), &msgs); err != nil {
 			t.Fatalf("%d %s", w.Code, w.Body)
 		}
@@ -95,7 +97,7 @@ func TestTransactions(t *testing.T) {
 
 func TestResetStartsWithTheMessages(t *testing.T) {
 	a := NewAgent("ns", []string{"kafka:9092"})
-	req := ResetRequest{Databases: []string{"postgres://x"}, Redis: "redis:6379", Kafka: true, SQS: true}
+	req := agentapi.ResetRequest{Databases: []string{"postgres://x"}, Redis: "redis:6379", Kafka: true, SQS: true}
 	var got []string
 	for _, s := range append(a.resetMessages(req), a.resetData(req)...) {
 		got = append(got, s.name)

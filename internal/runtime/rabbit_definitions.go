@@ -1,7 +1,6 @@
 package runtime
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -11,71 +10,9 @@ import (
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 )
-
-// Definitions is the part of a RabbitMQ definitions file that Envyard creates.
-type Definitions struct {
-	Exchanges []RabbitExchange `json:"exchanges"`
-	Queues    []RabbitQueue    `json:"queues"`
-	Bindings  []RabbitBinding  `json:"bindings"`
-}
-
-// RabbitExchange is an exchange of a definitions file.
-type RabbitExchange struct {
-	Name       string         `json:"name"`
-	VHost      string         `json:"vhost,omitempty"`
-	Type       string         `json:"type"`
-	Durable    bool           `json:"durable"`
-	AutoDelete bool           `json:"auto_delete"`
-	Internal   bool           `json:"internal"`
-	Arguments  map[string]any `json:"arguments,omitempty"`
-}
-
-// RabbitQueue is a queue of a definitions file.
-type RabbitQueue struct {
-	Name       string         `json:"name"`
-	VHost      string         `json:"vhost,omitempty"`
-	Type       string         `json:"type,omitempty"`
-	Durable    bool           `json:"durable"`
-	AutoDelete bool           `json:"auto_delete"`
-	Arguments  map[string]any `json:"arguments,omitempty"`
-}
-
-// RabbitBinding is a binding of a definitions file.
-type RabbitBinding struct {
-	VHost       string         `json:"vhost,omitempty"`
-	Source      string         `json:"source"`
-	Destination string         `json:"destination"`
-	Kind        string         `json:"destination_type"` // "queue" or "exchange"
-	RoutingKey  string         `json:"routing_key"`
-	Arguments   map[string]any `json:"arguments,omitempty"`
-}
-
-// ParseDefinitions reads a definitions file. Only the default virtual host is supported.
-func ParseDefinitions(b []byte) (*Definitions, error) {
-	dec := json.NewDecoder(bytes.NewReader(b))
-	dec.UseNumber()
-	var d Definitions
-	if err := dec.Decode(&d); err != nil {
-		return nil, err
-	}
-	var vhosts []string
-	for _, e := range d.Exchanges {
-		vhosts = append(vhosts, e.VHost)
-	}
-	for _, q := range d.Queues {
-		vhosts = append(vhosts, q.VHost)
-	}
-	for _, b := range d.Bindings {
-		vhosts = append(vhosts, b.VHost)
-	}
-	for _, v := range vhosts {
-		if v != "" && v != "/" {
-			return nil, fmt.Errorf("virtual host '%s': only '/' is supported", v)
-		}
-	}
-	return &d, nil
-}
 
 // amqpTable converts arguments that came from JSON.
 func amqpTable(m map[string]any) amqp.Table {
@@ -106,7 +43,7 @@ func amqpValue(v any) any {
 	return v
 }
 
-func (d *Definitions) declare(ch *amqp.Channel) error {
+func declare(d *agentapi.Definitions, ch *amqp.Channel) error {
 	for _, e := range d.Exchanges {
 		if e.Name == "" || strings.HasPrefix(e.Name, "amq.") {
 			continue // RabbitMQ has them already
@@ -142,7 +79,7 @@ func (d *Definitions) declare(ch *amqp.Channel) error {
 
 // handleDefinitions runs before the services do. RabbitMQ just became ready: it may take a moment to answer.
 func (a *Agent) handleDefinitions(w http.ResponseWriter, r *http.Request) {
-	var d Definitions
+	var d agentapi.Definitions
 	dec := json.NewDecoder(r.Body)
 	dec.UseNumber()
 	if err := dec.Decode(&d); err != nil {
@@ -164,7 +101,7 @@ func (a *Agent) handleDefinitions(w http.ResponseWriter, r *http.Request) {
 	defer conn.Close()
 	ch, err := conn.Channel()
 	if err == nil {
-		err = d.declare(ch)
+		err = declare(&d, ch)
 	}
 	if err != nil {
 		fail(w, http.StatusBadGateway, fmt.Errorf("rabbitmq: %w", err))

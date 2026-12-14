@@ -5,10 +5,10 @@ import (
 	"sort"
 	"time"
 
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 	"github.com/sapphire-labs-dev/envyard/internal/flowyard"
 	"github.com/sapphire-labs-dev/envyard/internal/jsonmatch"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
-	"github.com/sapphire-labs-dev/envyard/internal/runtime"
 )
 
 // StepResult is one line of a scenario and how it went.
@@ -64,7 +64,7 @@ func (r *Runner) trace(s *flowyard.Scenario, topics, buckets []string, since tim
 		for _, rec := range recs {
 			from := rec.Caller
 			switch {
-			case from == runtime.AgentName:
+			case from == agentapi.AgentName:
 				from = Envyard
 			case from == "":
 				from = "unknown " + rec.RemoteIP
@@ -96,7 +96,7 @@ func (r *Runner) trace(s *flowyard.Scenario, topics, buckets []string, since tim
 		for _, m := range msgs {
 			from := m.From
 			switch from {
-			case runtime.AgentName:
+			case agentapi.AgentName:
 				from = Envyard
 			case "":
 				from = "?"

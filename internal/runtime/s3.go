@@ -2,14 +2,12 @@ package runtime
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -18,6 +16,7 @@ import (
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 )
 
@@ -75,7 +74,7 @@ func s3Call[T any](a *Agent, timeout time.Duration, do func(context.Context, *mi
 }
 
 // createBuckets runs before the services do. The storage just became ready: it may take a moment to answer.
-func (a *Agent) createBuckets(ctx context.Context, cl *minio.Client, req BucketsRequest) (any, error) {
+func (a *Agent) createBuckets(ctx context.Context, cl *minio.Client, req agentapi.BucketsRequest) (any, error) {
 	for _, b := range req.Buckets {
 		for {
 			exists, err := cl.BucketExists(ctx, b)
@@ -95,17 +94,14 @@ func (a *Agent) createBuckets(ctx context.Context, cl *minio.Client, req Buckets
 	return struct{}{}, nil
 }
 
-func (a *Agent) putObject(ctx context.Context, cl *minio.Client, req PutObject) (any, error) {
+func (a *Agent) putObject(ctx context.Context, cl *minio.Client, req agentapi.PutObject) (any, error) {
 	body := headerBytes(req.Body)
 	return struct{}{}, a.store(ctx, cl, req, bytes.NewReader(body), int64(len(body)))
 }
 
-// FileTimeout is how long an object may take to be written from a file.
-const FileTimeout = 5 * time.Minute
-
 // handlePutFile writes the body of the request as the object that ?object= describes.
 func (a *Agent) handlePutFile(w http.ResponseWriter, r *http.Request) {
-	var o PutObject
+	var o agentapi.PutObject
 	if err := json.Unmarshal([]byte(r.URL.Query().Get("object")), &o); err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return
@@ -115,7 +111,7 @@ func (a *Agent) handlePutFile(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, err)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), FileTimeout)
+	ctx, cancel := context.WithTimeout(r.Context(), agentapi.FileTimeout)
 	defer cancel()
 	if err := a.store(ctx, cl, o, r.Body, r.ContentLength); err != nil {
 		fail(w, http.StatusBadGateway, fmt.Errorf("s3: %w", err))
@@ -125,7 +121,7 @@ func (a *Agent) handlePutFile(w http.ResponseWriter, r *http.Request) {
 }
 
 // store writes an object and remembers that it was not a service.
-func (a *Agent) store(ctx context.Context, cl *minio.Client, req PutObject, body io.Reader, size int64) error {
+func (a *Agent) store(ctx context.Context, cl *minio.Client, req agentapi.PutObject, body io.Reader, size int64) error {
 	opt := minio.PutObjectOptions{ContentType: req.ContentType, UserMetadata: map[string]string{},
 		PartSize: 5 << 20, NumThreads: 1} // what is kept in memory of a big one
 	for k, v := range req.Headers {
@@ -158,7 +154,7 @@ func (a *Agent) store(ctx context.Context, cl *minio.Client, req PutObject, body
 	return nil
 }
 
-func (a *Agent) markBuckets(ctx context.Context, cl *minio.Client, req BucketsRequest) (any, error) {
+func (a *Agent) markBuckets(ctx context.Context, cl *minio.Client, req agentapi.BucketsRequest) (any, error) {
 	a.objects.order.Lock()
 	defer a.objects.order.Unlock()
 	seen := map[string]string{}
@@ -177,8 +173,8 @@ func (a *Agent) markBuckets(ctx context.Context, cl *minio.Client, req BucketsRe
 }
 
 // changedObjects returns the objects written since the mark whose key matches, oldest first.
-func (a *Agent) changedObjects(ctx context.Context, cl *minio.Client, req ObjectsRequest) (any, error) {
-	res := ObjectsResult{Objects: []Object{}}
+func (a *Agent) changedObjects(ctx context.Context, cl *minio.Client, req agentapi.ObjectsRequest) (any, error) {
+	res := agentapi.ObjectsResult{Objects: []agentapi.Object{}}
 	prefix, _, _ := strings.Cut(req.Key, "*")
 	for o := range cl.ListObjects(ctx, req.Bucket, minio.ListObjectsOptions{Recursive: true, Prefix: prefix}) {
 		if o.Err != nil {
@@ -191,7 +187,7 @@ func (a *Agent) changedObjects(ctx context.Context, cl *minio.Client, req Object
 		if old || !model.Matches(req.Key, o.Key) {
 			continue
 		}
-		obj := Object{Key: o.Key, Time: o.LastModified, Mine: ours}
+		obj := agentapi.Object{Key: o.Key, Time: o.LastModified, Mine: ours}
 		if err := readObject(ctx, cl, req.Bucket, &obj); err != nil {
 			if minio.ToErrorResponse(err).StatusCode == http.StatusNotFound {
 				continue // deleted in the meantime
@@ -200,11 +196,11 @@ func (a *Agent) changedObjects(ctx context.Context, cl *minio.Client, req Object
 		}
 		res.Objects = append(res.Objects, obj)
 	}
-	slices.SortStableFunc(res.Objects, func(x, y Object) int { return x.Time.Compare(y.Time) })
+	slices.SortStableFunc(res.Objects, func(x, y agentapi.Object) int { return x.Time.Compare(y.Time) })
 	return res, nil
 }
 
-func readObject(ctx context.Context, cl *minio.Client, bucket string, obj *Object) error {
+func readObject(ctx context.Context, cl *minio.Client, bucket string, obj *agentapi.Object) error {
 	body, err := cl.GetObject(ctx, bucket, obj.Key, minio.GetObjectOptions{})
 	if err != nil {
 		return err
@@ -245,29 +241,4 @@ func emptyBuckets(ctx context.Context, cl *minio.Client) error {
 		}
 	}
 	return nil
-}
-
-// ObjectText is the content of a JSON value as Envyard puts it in an object, and its content type: a string is
-// the content itself (base64:... for binary), anything else is written as JSON.
-func ObjectText(v any) (text, contentType string) {
-	if s, ok := v.(string); ok {
-		if strings.HasPrefix(s, binaryPrefix) {
-			return s, "application/octet-stream"
-		}
-		return s, "text/plain; charset=utf-8"
-	}
-	b, _ := json.Marshal(v)
-	return string(b), "application/json"
-}
-
-// contentTypes do not come from the system: they would be different on each machine.
-var contentTypes = map[string]string{
-	".pdf": "application/pdf", ".json": "application/json", ".xml": "application/xml", ".zip": "application/zip",
-	".gz": "application/gzip", ".csv": "text/csv", ".txt": "text/plain; charset=utf-8", ".html": "text/html; charset=utf-8",
-	".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".svg": "image/svg+xml",
-}
-
-// ContentTypeOf is the Content-Type of a file, by its name.
-func ContentTypeOf(name string) string {
-	return cmp.Or(contentTypes[strings.ToLower(filepath.Ext(name))], "application/octet-stream")
 }

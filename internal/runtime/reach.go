@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 )
 
 // reachTimeout is how long an address may take: the cluster needs a moment to route to a pod that has just become ready.
@@ -14,7 +16,7 @@ const reachTimeout = 20 * time.Second
 
 // handleReach waits until every address takes connections.
 func (a *Agent) handleReach(w http.ResponseWriter, r *http.Request) {
-	var req ReachRequest
+	var req agentapi.ReachRequest
 	if err := decode(r, &req); err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return

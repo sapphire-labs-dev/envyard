@@ -9,12 +9,12 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 	"github.com/sapphire-labs-dev/envyard/internal/contract"
 	"github.com/sapphire-labs-dev/envyard/internal/infra"
 	"github.com/sapphire-labs-dev/envyard/internal/k8s"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 	"github.com/sapphire-labs-dev/envyard/internal/plan"
-	"github.com/sapphire-labs-dev/envyard/internal/runtime"
 )
 
 const (
@@ -78,7 +78,7 @@ func objects(lw *model.LoadedWorkspace, p *plan.Plan, opt Options) ([]k8s.Object
 		}
 		if opt.RuntimeImage != "" && name == model.Consul { // the agent answers in its place: see runtime.ConsulHandler
 			rename(objs, infra.ConsulHost, infra.ConsulHost+"-real")
-			objs = append(objs, k8s.Service(infra.ConsulHost, "infra", runtime.AgentName, infra.ConsulPort, runtime.ConsulPort, 0))
+			objs = append(objs, k8s.Service(infra.ConsulHost, "infra", agentapi.AgentName, infra.ConsulPort, agentapi.ConsulPort, 0))
 		}
 		out = append(out, objs...)
 	}
@@ -315,16 +315,16 @@ func withProxy(objs []k8s.Object, s proxied, image string) []k8s.Object {
 			"RECORD": s.record,
 			"TCP":    strings.Trim(fmt.Sprint(s.morePorts), "[]"),
 			"LISTEN": fmt.Sprintf(":%d", port),
-			"ADMIN":  fmt.Sprintf(":%d", runtime.AdminPort),
+			"ADMIN":  fmt.Sprintf(":%d", agentapi.AdminPort),
 		}),
-		"ports":          []any{k8s.Object{"containerPort": port}, k8s.Object{"containerPort": runtime.AdminPort}},
-		"readinessProbe": k8s.Object{"httpGet": k8s.Object{"path": "/health", "port": runtime.AdminPort}, "periodSeconds": 2},
+		"ports":          []any{k8s.Object{"containerPort": port}, k8s.Object{"containerPort": agentapi.AdminPort}},
+		"readinessProbe": k8s.Object{"httpGet": k8s.Object{"path": "/health", "port": agentapi.AdminPort}, "periodSeconds": 2},
 		"resources":      k8s.Resources("64Mi", ""),
 	}
 	front := k8s.Service(s.name, s.role, proxyName, port, port, s.nodePort)
 	spec := front["spec"].(k8s.Object)
 	spec["ports"] = append(spec["ports"].([]any),
-		k8s.Object{"name": "admin", "port": runtime.AdminPort, "targetPort": runtime.AdminPort})
+		k8s.Object{"name": "admin", "port": agentapi.AdminPort, "targetPort": agentapi.AdminPort})
 	k8s.AddPorts(front, s.morePorts...)
 	return append(objs, k8s.Deployment(proxyName, s.role, proxyName, pc, nil, nil), front)
 }
@@ -339,18 +339,18 @@ func rename(objs []k8s.Object, from, to string) {
 }
 
 // consulServices are the services of the flow, real or mock, that others can find in Consul.
-func consulServices(lw *model.LoadedWorkspace, p *plan.Plan) []runtime.ConsulService {
-	var out []runtime.ConsulService
+func consulServices(lw *model.LoadedWorkspace, p *plan.Plan) []agentapi.ConsulService {
+	var out []agentapi.ConsulService
 	for _, s := range p.Services {
 		if svc := lw.MustService(s.Name); !svc.Manifest.Worker {
-			out = append(out, runtime.ConsulService{Service: s.Name, Port: svc.Manifest.Port, Name: svc.ConsulName()})
+			out = append(out, agentapi.ConsulService{Service: s.Name, Port: svc.Manifest.Port, Name: svc.ConsulName()})
 		}
 	}
 	return out
 }
 
 // agent is the in-cluster helper of `envyard test`, allowed to list pods to identify callers.
-func agent(image string, needs map[string][]string, found []runtime.ConsulService) []k8s.Object {
+func agent(image string, needs map[string][]string, found []agentapi.ConsulService) []k8s.Object {
 	env := map[string]string{"NAMESPACE": k8s.Namespace}
 	if _, ok := needs[model.RabbitMQ]; ok {
 		env["RABBITMQ"] = infra.RabbitURL
@@ -379,24 +379,24 @@ func agent(image string, needs map[string][]string, found []runtime.ConsulServic
 		"imagePullPolicy": "IfNotPresent",
 		"args":            []string{"agent"},
 		"env":             k8s.EnvList(env),
-		"ports":           []any{k8s.Object{"containerPort": runtime.AgentPort}},
-		"readinessProbe":  k8s.Object{"httpGet": k8s.Object{"path": "/health", "port": runtime.AgentPort}, "periodSeconds": 2},
+		"ports":           []any{k8s.Object{"containerPort": agentapi.AgentPort}},
+		"readinessProbe":  k8s.Object{"httpGet": k8s.Object{"path": "/health", "port": agentapi.AgentPort}, "periodSeconds": 2},
 		"resources":       k8s.Resources("128Mi", ""),
 	}
-	dep := k8s.Deployment(runtime.AgentName, "agent", runtime.AgentName, c, nil, nil)
+	dep := k8s.Deployment(agentapi.AgentName, "agent", agentapi.AgentName, c, nil, nil)
 	podSpec := k8s.Pod(dep)
-	podSpec["serviceAccountName"] = runtime.AgentName
+	podSpec["serviceAccountName"] = agentapi.AgentName
 
-	meta := func() k8s.Object { return k8s.Object{"name": runtime.AgentName, "namespace": k8s.Namespace} }
+	meta := func() k8s.Object { return k8s.Object{"name": agentapi.AgentName, "namespace": k8s.Namespace} }
 	return []k8s.Object{
 		{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": meta()},
 		{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": meta(),
 			"rules": []any{k8s.Object{"apiGroups": []string{""}, "resources": []string{"pods"}, "verbs": []string{"get", "list"}}}},
 		{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding", "metadata": meta(),
-			"roleRef":  k8s.Object{"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": runtime.AgentName},
-			"subjects": []any{k8s.Object{"kind": "ServiceAccount", "name": runtime.AgentName, "namespace": k8s.Namespace}}},
+			"roleRef":  k8s.Object{"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": agentapi.AgentName},
+			"subjects": []any{k8s.Object{"kind": "ServiceAccount", "name": agentapi.AgentName, "namespace": k8s.Namespace}}},
 		dep,
-		k8s.Service(runtime.AgentName, "agent", runtime.AgentName, runtime.AgentPort, runtime.AgentPort, 0),
+		k8s.Service(agentapi.AgentName, "agent", agentapi.AgentName, agentapi.AgentPort, agentapi.AgentPort, 0),
 	}
 }
 

@@ -16,9 +16,11 @@ import (
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 )
 
-func describe(msgs []Message) string {
+func describe(msgs []agentapi.Message) string {
 	var out []string
 	for _, m := range msgs {
 		out = append(out, fmt.Sprintf("%s %v %s", m.Topic, m.Headers, m.Value))
@@ -34,24 +36,24 @@ func TestMessagesSentToSQS(t *testing.T) {
 		"SendMessageBatchRequestEntry.1.Id": {"a"}, "SendMessageBatchRequestEntry.1.MessageBody": {"1"},
 		"SendMessageBatchRequestEntry.2.Id": {"b"}, "SendMessageBatchRequestEntry.2.MessageBody": {"2"}}
 	for name, c := range map[string]struct {
-		rec  Record
+		rec  agentapi.Record
 		want string
 	}{
-		"json": {Record{Status: 200, RequestHeaders: target("SendMessage"), RequestBody: `{"QueueUrl": "http://sqs:9324/000000000000/q.fifo",
+		"json": {agentapi.Record{Status: 200, RequestHeaders: target("SendMessage"), RequestBody: `{"QueueUrl": "http://sqs:9324/000000000000/q.fifo",
 			"MessageBody": "{}", "MessageGroupId": "g", "MessageAttributes": {"b": {"DataType": "Binary", "BinaryValue": "/w=="},
 			"n": {"DataType": "Number", "StringValue": "5"}}}`}, `q.fifo map[MessageGroupId:g b:base64:/w== n:5] {}`},
-		"json batch, one refused": {Record{Status: 200, RequestHeaders: target("SendMessageBatch"), RequestBody: `{"QueueUrl": "q",
+		"json batch, one refused": {agentapi.Record{Status: 200, RequestHeaders: target("SendMessageBatch"), RequestBody: `{"QueueUrl": "q",
 			"Entries": [{"Id": "a", "MessageBody": "1"}, {"Id": "b", "MessageBody": "2"}]}`, ResponseBody: `{"Failed": [{"Id": "a"}]}`}, `q map[] 2`},
-		"form, at the URL of the queue": {Record{Status: 200, Path: "/000000000000/q", RequestBody: form.Encode()}, `q map[trace:x] {"a": 1}`},
-		"form batch, one refused": {Record{Status: 200, Path: "/", RequestBody: batch.Encode(),
+		"form, at the URL of the queue": {agentapi.Record{Status: 200, Path: "/000000000000/q", RequestBody: form.Encode()}, `q map[trace:x] {"a": 1}`},
+		"form batch, one refused": {agentapi.Record{Status: 200, Path: "/", RequestBody: batch.Encode(),
 			ResponseBody: "<r><BatchResultErrorEntry><Code>x</Code><Id>b</Id></BatchResultErrorEntry></r>"}, `q map[] 1`},
-		"refused": {Record{Status: 400, RequestHeaders: target("SendMessage"), RequestBody: `{"QueueUrl": "q", "MessageBody": "1"}`}, ""},
+		"refused": {agentapi.Record{Status: 400, RequestHeaders: target("SendMessage"), RequestBody: `{"QueueUrl": "q", "MessageBody": "1"}`}, ""},
 	} {
 		if got := describe(sqsSent(c.rec)); got != c.want {
 			t.Errorf("%s: %s", name, got)
 		}
 	}
-	if m := sqsSent(Record{Status: 200, RequestHeaders: target("SendMessage"), RequestBody: `{"cut`}); len(m) != 1 || m[0].Error == "" {
+	if m := sqsSent(agentapi.Record{Status: 200, RequestHeaders: target("SendMessage"), RequestBody: `{"cut`}); len(m) != 1 || m[0].Error == "" {
 		t.Errorf("a broken request is hidden: %+v", m)
 	}
 }
@@ -86,7 +88,7 @@ func TestProxyKeepsOnlySends(t *testing.T) {
 }
 
 func TestParseDefinitions(t *testing.T) {
-	d, err := ParseDefinitions([]byte(`{"rabbit_version": "4", "users": [{"name": "x"}], "queues": [{"name": "q", "vhost": "/",
+	d, err := agentapi.ParseDefinitions([]byte(`{"rabbit_version": "4", "users": [{"name": "x"}], "queues": [{"name": "q", "vhost": "/",
 		"arguments": {"x-message-ttl": 5000, "x-list": [1.5]}}]}`))
 	if err != nil {
 		t.Fatal(err)
@@ -95,7 +97,7 @@ func TestParseDefinitions(t *testing.T) {
 	if args["x-message-ttl"] != int64(5000) || fmt.Sprint(args["x-list"]) != "[1.5]" || args.Validate() != nil {
 		t.Errorf("arguments: %#v", args)
 	}
-	if _, err := ParseDefinitions([]byte(`{"queues": [{"name": "q", "vhost": "other"}]}`)); err == nil {
+	if _, err := agentapi.ParseDefinitions([]byte(`{"queues": [{"name": "q", "vhost": "other"}]}`)); err == nil {
 		t.Error("another virtual host was accepted")
 	}
 }
@@ -143,22 +145,22 @@ func TestRabbitMQ(t *testing.T) {
 		_ = ch.ExchangeDelete(exchange, false, false)
 	}()
 
-	read := Consumer{Service: "svc", Topic: queue}
-	if body := ok("/rabbitmq/consumers", ConsumersRequest{[]Consumer{read, {Service: "svc", Topic: "none-" + suffix}}}); !strings.Contains(body, "svc is not reading queue q-") || !strings.Contains(body, "does not exist") {
+	read := agentapi.Consumer{Service: "svc", Topic: queue}
+	if body := ok("/rabbitmq/consumers", agentapi.ConsumersRequest{Consumers: []agentapi.Consumer{read, {Service: "svc", Topic: "none-" + suffix}}}); !strings.Contains(body, "svc is not reading queue q-") || !strings.Contains(body, "does not exist") {
 		t.Errorf("pending: %s", body)
 	}
 
 	// from before the mark
 	_ = ch.PublishWithContext(context.Background(), exchange, "order.old", false, false, amqp.Publishing{Body: []byte("old")})
-	ok("/reset", ResetRequest{RabbitMQ: []string{queue, "none-" + suffix}})
+	ok("/reset", agentapi.ResetRequest{RabbitMQ: []string{queue, "none-" + suffix}})
 	if q, err := ch.QueueDeclarePassive(queue, true, false, false, false, nil); err != nil || q.Messages != 0 {
 		t.Errorf("the reset left %d message(s), %v", q.Messages, err)
 	}
 	ok("/brokers/rabbitmq/mark", nil)
 
-	ok("/brokers/rabbitmq/send", ProduceAction{Topic: exchange + "/order.created", Value: json.RawMessage(`{"id":1}`),
+	ok("/brokers/rabbitmq/send", agentapi.ProduceAction{Topic: exchange + "/order.created", Value: json.RawMessage(`{"id":1}`),
 		Headers: map[string]string{"correlation-id": "c-1", "tenant": "acme", "bin": "base64:/w=="}})
-	ok("/brokers/rabbitmq/send", ProduceAction{Topic: queue, Value: json.RawMessage(`{"id":2}`)})
+	ok("/brokers/rabbitmq/send", agentapi.ProduceAction{Topic: queue, Value: json.RawMessage(`{"id":2}`)})
 	if err := ch.PublishWithContext(context.Background(), exchange, "nobody.listens", false, false,
 		amqp.Publishing{Body: []byte{0xff}, Headers: amqp.Table{"n": int32(7), "t": amqp.Table{"a": "b"}}, Type: "X"}); err != nil {
 		t.Fatal(err)
@@ -168,7 +170,7 @@ func TestRabbitMQ(t *testing.T) {
 		"none-" + suffix:    "queue 'none-" + suffix + "' does not exist",
 		"nope/x":            "exchange 'nope' does not exist",
 	} {
-		if code, body := call("/brokers/rabbitmq/send", ProduceAction{Topic: topic, Value: json.RawMessage(`{}`)}); code < 300 || !strings.Contains(body, want) {
+		if code, body := call("/brokers/rabbitmq/send", agentapi.ProduceAction{Topic: topic, Value: json.RawMessage(`{}`)}); code < 300 || !strings.Contains(body, want) {
 			t.Errorf("%s: %d %s", topic, code, body)
 		}
 	}
@@ -176,7 +178,7 @@ func TestRabbitMQ(t *testing.T) {
 	time.Sleep(50 * time.Millisecond) // the last publishing above has no confirmation
 	w := httptest.NewRecorder()
 	a.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/brokers/rabbitmq/messages", nil))
-	var msgs []Message
+	var msgs []agentapi.Message
 	if err := json.Unmarshal(w.Body.Bytes(), &msgs); err != nil || w.Code != http.StatusOK {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}

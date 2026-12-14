@@ -12,6 +12,8 @@ import (
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 )
 
 // rabbitState is what was published to RabbitMQ since the last mark. RabbitMQ has no way to look at a queue without
@@ -20,7 +22,7 @@ type rabbitState struct {
 	mu    sync.Mutex
 	conn  *amqp.Connection
 	ch    *amqp.Channel
-	msgs  []Message
+	msgs  []agentapi.Message
 	syncs map[string]chan struct{}
 	n     int
 	lost  error // the connection broke after the last mark: messages may be missing
@@ -36,7 +38,7 @@ func (a *Agent) rabbitDial() (*amqp.Connection, error) {
 		return nil, errors.New("there is no rabbitmq in this flow")
 	}
 	return amqp.DialConfig(a.Rabbit, amqp.Config{Dial: amqp.DefaultDial(10 * time.Second), Heartbeat: 10 * time.Second,
-		Properties: amqp.Table{"connection_name": AgentName}})
+		Properties: amqp.Table{"connection_name": agentapi.AgentName}})
 }
 
 // observe starts reading the copies, unless it already is. It needs mu.
@@ -123,19 +125,19 @@ func (a *Agent) rabbitMark(ctx context.Context) error {
 	return nil
 }
 
-func (a *Agent) rabbitMessages(ctx context.Context) ([]Message, error) {
+func (a *Agent) rabbitMessages(ctx context.Context) ([]agentapi.Message, error) {
 	if err := a.rabbitSync(ctx); err != nil {
 		return nil, err
 	}
 	a.rabbit.mu.Lock()
 	defer a.rabbit.mu.Unlock()
-	return append([]Message{}, a.rabbit.msgs...), a.rabbit.lost
+	return append([]agentapi.Message{}, a.rabbit.msgs...), a.rabbit.lost
 }
 
 // tracedMessage reads a copy made by the tracer: the body is the one of the message, and everything else about it is
 // in the headers. The routing key comes apart too.
-func tracedMessage(d amqp.Delivery) (Message, string) {
-	m := Message{Value: headerText(d.Body), Headers: map[string]string{}, Time: time.Now()}
+func tracedMessage(d amqp.Delivery) (agentapi.Message, string) {
+	m := agentapi.Message{Value: headerText(d.Body), Headers: map[string]string{}, Time: time.Now()}
 	exchange, _ := d.Headers["exchange_name"].(string)
 	key := ""
 	if keys, _ := d.Headers["routing_keys"].([]any); len(keys) > 0 {
@@ -144,7 +146,7 @@ func tracedMessage(d amqp.Delivery) (Message, string) {
 	m.Topic = rabbitAddress(exchange, key)
 	if c, ok := d.Headers["connection"].(string); ok { // "10.0.0.1:5000 -> 10.0.0.2:5672"
 		from, _, _ := strings.Cut(c, " -> ")
-		m.fromIP, _, _ = net.SplitHostPort(strings.TrimSpace(from))
+		m.FromIP, _, _ = net.SplitHostPort(strings.TrimSpace(from))
 	}
 	props, _ := d.Headers["properties"].(amqp.Table)
 	if hs, ok := props["headers"].(amqp.Table); ok {
@@ -193,7 +195,7 @@ func amqpText(v any) string {
 }
 
 // rabbitPublishing turns the headers of a scenario into properties, for the names that are one, and headers.
-func rabbitPublishing(act ProduceAction) amqp.Publishing {
+func rabbitPublishing(act agentapi.ProduceAction) amqp.Publishing {
 	p := amqp.Publishing{ContentType: "application/json", DeliveryMode: amqp.Persistent, Body: act.Value, Headers: amqp.Table{}}
 	props := map[string]*string{"content-type": &p.ContentType, "content-encoding": &p.ContentEncoding,
 		"correlation-id": &p.CorrelationId, "reply-to": &p.ReplyTo, "expiration": &p.Expiration,
@@ -202,7 +204,7 @@ func rabbitPublishing(act ProduceAction) amqp.Publishing {
 		switch field, ok := props[k]; {
 		case ok:
 			*field = string(headerBytes(v))
-		case strings.HasPrefix(v, binaryPrefix):
+		case strings.HasPrefix(v, agentapi.BinaryPrefix):
 			p.Headers[k] = headerBytes(v)
 		default:
 			p.Headers[k] = v
@@ -213,7 +215,7 @@ func rabbitPublishing(act ProduceAction) amqp.Publishing {
 
 // rabbitSend publishes a message and fails when no queue receives it: the service that should is not ready, or the
 // scenario has the wrong name.
-func (a *Agent) rabbitSend(ctx context.Context, act ProduceAction) error {
+func (a *Agent) rabbitSend(ctx context.Context, act agentapi.ProduceAction) error {
 	conn, err := a.rabbitDial()
 	if err != nil {
 		return err
@@ -267,7 +269,7 @@ func (a *Agent) rabbitSend(ctx context.Context, act ProduceAction) error {
 
 // handleRabbitConsumers tells which queues nobody reads yet.
 func (a *Agent) handleRabbitConsumers(w http.ResponseWriter, r *http.Request) {
-	var req ConsumersRequest
+	var req agentapi.ConsumersRequest
 	if err := decode(r, &req); err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return
@@ -278,7 +280,7 @@ func (a *Agent) handleRabbitConsumers(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.Close()
-	var res ConsumersResult
+	var res agentapi.ConsumersResult
 	for _, c := range req.Consumers {
 		ch, err := conn.Channel() // an error closes it
 		if err != nil {

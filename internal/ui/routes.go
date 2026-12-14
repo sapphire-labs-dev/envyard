@@ -5,20 +5,20 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
-	"github.com/sapphire-labs-dev/envyard/internal/runtime"
 )
 
 // routes knows which exchanges send messages to each RabbitMQ queue: what the definitions files of the workspace and the
 // "from" of the consumers say. The queues that a service binds in its code, without a "from", are not known.
 type routes struct {
-	types     map[string]string                  // exchange -> type
-	bindings  map[string][]runtime.RabbitBinding // exchange -> its bindings
-	published []string                           // the "exchange/key" addresses of the workspace; * is any text
+	types     map[string]string                   // exchange -> type
+	bindings  map[string][]agentapi.RabbitBinding // exchange -> its bindings
+	published []string                            // the "exchange/key" addresses of the workspace; * is any text
 }
 
 func routesOf(lw *model.LoadedWorkspace) *routes {
-	r := &routes{bindings: map[string][]runtime.RabbitBinding{},
+	r := &routes{bindings: map[string][]agentapi.RabbitBinding{},
 		types: map[string]string{"amq.direct": "direct", "amq.topic": "topic", "amq.fanout": "fanout", "amq.headers": "headers", "amq.match": "headers"}}
 	for _, name := range lw.Names() {
 		s := lw.Services[name]
@@ -35,7 +35,7 @@ func routesOf(lw *model.LoadedWorkspace) *routes {
 		if err != nil {
 			continue // load.Validate reports it
 		}
-		d, err := runtime.ParseDefinitions(b)
+		d, err := agentapi.ParseDefinitions(b)
 		if err != nil {
 			continue
 		}

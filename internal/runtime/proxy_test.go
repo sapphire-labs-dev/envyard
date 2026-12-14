@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 )
 
 // The target starts listening only after the first request arrives: the proxy must retry, not answer 502.
@@ -51,7 +53,7 @@ func TestProxyStubs(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "real") }))
 	defer backend.Close()
 	p, _ := NewProxy(backend.URL)
-	p.stubs = []Stub{{Method: "POST", Path: "/payments", Status: 201, Body: []byte(`{"status":"DECLINED"}`)}}
+	p.stubs = []agentapi.Stub{{Method: "POST", Path: "/payments", Status: 201, Body: []byte(`{"status":"DECLINED"}`)}}
 	front := httptest.NewServer(p.Handler())
 	defer front.Close()
 
@@ -120,7 +122,7 @@ func TestProxyHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.stubs = []Stub{{Method: "GET", Path: "/x", Status: 200, Headers: map[string]string{"X-Id": "7"}}}
+	p.stubs = []agentapi.Stub{{Method: "GET", Path: "/x", Status: 200, Headers: map[string]string{"X-Id": "7"}}}
 	r := httptest.NewRequest(http.MethodGet, "/x", nil)
 	r.Header.Add("X-Tenant", "a")
 	r.Header.Add("X-Tenant", "b")

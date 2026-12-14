@@ -3,6 +3,8 @@ package runtime
 import (
 	"strings"
 	"testing"
+
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 )
 
 func TestPendingConsumers(t *testing.T) {
@@ -27,13 +29,13 @@ func TestPendingConsumers(t *testing.T) {
 		"no topic":                           {nil, 0, "does not exist"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got := strings.Join(pendingConsumers([]Consumer{{"a", "z"}}, pods, tc.groups, map[string]int{"z": tc.partitions}), "; ")
+			got := strings.Join(pendingConsumers([]agentapi.Consumer{{Service: "a", Topic: "z"}}, pods, tc.groups, map[string]int{"z": tc.partitions}), "; ")
 			if (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
 				t.Errorf("pending = %q, want %q", got, tc.want)
 			}
 		})
 	}
-	if got := pendingConsumers([]Consumer{{"gone", "z"}}, pods, nil, map[string]int{"z": 1}); len(got) != 1 || !strings.Contains(got[0], "no running pod") {
+	if got := pendingConsumers([]agentapi.Consumer{{Service: "gone", Topic: "z"}}, pods, nil, map[string]int{"z": 1}); len(got) != 1 || !strings.Contains(got[0], "no running pod") {
 		t.Errorf("pending = %v", got)
 	}
 }

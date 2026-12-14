@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 	"github.com/sapphire-labs-dev/envyard/internal/runtime"
 )
 
@@ -43,7 +44,7 @@ func main() {
 			go func() { log.Fatal(runtime.ForwardTCP(l, net.JoinHostPort(p.Target.Hostname(), port))) }()
 		}
 		listen := env("LISTEN", ":8080")
-		admin := env("ADMIN", fmt.Sprintf(":%d", runtime.AdminPort))
+		admin := env("ADMIN", fmt.Sprintf(":%d", agentapi.AdminPort))
 		go func() { log.Fatal(http.ListenAndServe(admin, p.AdminHandler())) }()
 		log.Printf("proxy %s -> %s (admin %s)", listen, p.Target, admin)
 		log.Fatal(http.ListenAndServe(listen, traffic))
@@ -65,9 +66,9 @@ func main() {
 			if err != nil {
 				log.Fatal(err)
 			}
-			go func() { log.Fatal(http.ListenAndServe(fmt.Sprintf(":%d", runtime.ConsulPort), front)) }()
+			go func() { log.Fatal(http.ListenAndServe(fmt.Sprintf(":%d", agentapi.ConsulPort), front)) }()
 		}
-		listen := env("LISTEN", fmt.Sprintf(":%d", runtime.AgentPort))
+		listen := env("LISTEN", fmt.Sprintf(":%d", agentapi.AgentPort))
 		log.Printf("agent on %s (kafka: %v)", listen, kafka)
 		log.Fatal(http.ListenAndServe(listen, a.Handler()))
 	default:

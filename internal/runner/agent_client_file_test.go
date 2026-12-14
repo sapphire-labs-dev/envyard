@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sapphire-labs-dev/envyard/internal/runtime"
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 )
 
 // The file goes as it is, also a binary one, and an error does not repeat the whole request.
@@ -22,7 +22,7 @@ func TestPutFile(t *testing.T) {
 	}
 	status := http.StatusNoContent
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var o runtime.PutObject
+		var o agentapi.PutObject
 		b, _ := io.ReadAll(r.Body)
 		if err := json.Unmarshal([]byte(r.URL.Query().Get("object")), &o); err != nil || r.URL.Path != "/s3/file" ||
 			o.Key != "in/1 é&+.bin" || o.Headers["a"] != "b" || string(b) != content {
@@ -32,7 +32,7 @@ func TestPutFile(t *testing.T) {
 	}))
 	defer srv.Close()
 	put := func() error {
-		return NewAgentClient(srv.URL).PutFile(runtime.PutObject{Bucket: "b", Key: "in/1 é&+.bin", Headers: map[string]string{"a": "b"}}, file)
+		return NewAgentClient(srv.URL).PutFile(agentapi.PutObject{Bucket: "b", Key: "in/1 é&+.bin", Headers: map[string]string{"a": "b"}}, file)
 	}
 	if err := put(); err != nil {
 		t.Fatal(err)

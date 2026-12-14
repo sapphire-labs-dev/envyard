@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 )
 
 func TestHTTPActionTimeout(t *testing.T) {
@@ -24,7 +26,7 @@ func TestHTTPActionTimeout(t *testing.T) {
 	u, _ := url.Parse(slow.URL)
 	port, _ := strconv.Atoi(u.Port())
 
-	body, _ := json.Marshal(HTTPAction{Service: u.Hostname(), Port: port, Method: "POST", Path: "/orders", TimeoutMS: 100})
+	body, _ := json.Marshal(agentapi.HTTPAction{Service: u.Hostname(), Port: port, Method: "POST", Path: "/orders", TimeoutMS: 100})
 	w := httptest.NewRecorder()
 	start := time.Now()
 	NewAgent("ns", nil).Handler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/http", strings.NewReader(string(body))))

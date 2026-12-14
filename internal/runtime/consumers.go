@@ -11,11 +11,13 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
+
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 )
 
 // handleTopics creates topics before the services run.
 func (a *Agent) handleTopics(w http.ResponseWriter, r *http.Request) {
-	var req TopicsRequest
+	var req agentapi.TopicsRequest
 	if err := decode(r, &req); err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return
@@ -44,7 +46,7 @@ func (a *Agent) handleTopics(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var res TopicsResult
+	var res agentapi.TopicsResult
 	for topic, n := range req.Topics {
 		_, err := adm.CreateTopic(ctx, int32(n), 1, nil, topic)
 		if errors.Is(err, kerr.TopicAlreadyExists) {
@@ -85,7 +87,7 @@ func growTopic(ctx context.Context, adm *kadm.Client, topic string, n int) (stri
 
 // handleConsumers tells which services are not reading their topics yet.
 func (a *Agent) handleConsumers(w http.ResponseWriter, r *http.Request) {
-	var req ConsumersRequest
+	var req agentapi.ConsumersRequest
 	if err := decode(r, &req); err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return
@@ -123,7 +125,7 @@ func (a *Agent) handleConsumers(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadGateway, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, ConsumersResult{Pending: pendingConsumers(req.Consumers, pods, groupsOf(described), partitions)})
+	writeJSON(w, http.StatusOK, agentapi.ConsumersResult{Pending: pendingConsumers(req.Consumers, pods, groupsOf(described), partitions)})
 }
 
 // group is a consumer group, as far as readiness goes.
@@ -162,7 +164,7 @@ func groupsOf(described kadm.DescribedGroups) []group {
 // pendingConsumers returns the consumers that would miss a message published now. A service reads a topic when
 // one of its groups has every partition with its running pod. A pod that is gone keeps its partitions until its
 // session times out, so a ready service may still be reading nothing.
-func pendingConsumers(want []Consumer, pods []pod, groups []group, partitions map[string]int) []string {
+func pendingConsumers(want []agentapi.Consumer, pods []pod, groups []group, partitions map[string]int) []string {
 	var out []string
 	for _, c := range want {
 		ips := map[string]bool{}

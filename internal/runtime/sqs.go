@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 )
 
 // SQS has no way to look at a queue without hiding its messages from the readers. Instead, a recording proxy stands
@@ -93,7 +95,7 @@ func (a *Agent) sqsCall(ctx context.Context, action string, in, out any) error {
 
 // handleQueues creates the queues before the services start.
 func (a *Agent) handleQueues(w http.ResponseWriter, r *http.Request) {
-	var req QueuesRequest
+	var req agentapi.QueuesRequest
 	if err := decode(r, &req); err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return
@@ -121,10 +123,10 @@ func (a *Agent) handleQueues(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (a *Agent) sqsSend(ctx context.Context, act ProduceAction) error {
+func (a *Agent) sqsSend(ctx context.Context, act agentapi.ProduceAction) error {
 	req := sqsSendRequest{QueueURL: a.SQS + "/000000000000/" + act.Topic, sqsMessage: sqsMessage{MessageBody: string(act.Value)}}
 	if strings.HasSuffix(act.Topic, ".fifo") {
-		req.GroupID, req.DeduplicationID = AgentName, fmt.Sprint(AgentName, "-", time.Now().UnixNano())
+		req.GroupID, req.DeduplicationID = agentapi.AgentName, fmt.Sprint(agentapi.AgentName, "-", time.Now().UnixNano())
 	}
 	for k, v := range act.Headers {
 		switch {
@@ -137,7 +139,7 @@ func (a *Agent) sqsSend(ctx context.Context, act ProduceAction) error {
 		case req.MessageAttributes == nil:
 			req.MessageAttributes = map[string]sqsAttribute{}
 		}
-		if strings.HasPrefix(v, binaryPrefix) {
+		if strings.HasPrefix(v, agentapi.BinaryPrefix) {
 			req.MessageAttributes[k] = sqsAttribute{DataType: "Binary", BinaryValue: headerBytes(v)}
 		} else {
 			req.MessageAttributes[k] = sqsAttribute{DataType: "String", StringValue: v}
@@ -180,7 +182,7 @@ func (a *Agent) sqsMark(ctx context.Context) error {
 	return a.clearProxy(ctx, host)
 }
 
-func (a *Agent) sqsMessages(ctx context.Context) ([]Message, error) {
+func (a *Agent) sqsMessages(ctx context.Context) ([]agentapi.Message, error) {
 	host, err := a.sqsProxy()
 	if err != nil {
 		return nil, err
@@ -189,7 +191,7 @@ func (a *Agent) sqsMessages(ctx context.Context) ([]Message, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []Message
+	var out []agentapi.Message
 	for _, r := range recs {
 		out = append(out, sqsSent(r)...)
 	}
@@ -200,7 +202,7 @@ var sqsFailedXML = regexp.MustCompile(`(?s)<BatchResultErrorEntry>.*?<Id>(.*?)</
 
 // sqsSent returns the messages that a recorded request put in a queue. SDKs speak JSON or, the older ones, the query
 // protocol (a form).
-func sqsSent(r Record) []Message {
+func sqsSent(r agentapi.Record) []agentapi.Message {
 	if r.Status != http.StatusOK {
 		return nil
 	}
@@ -208,7 +210,7 @@ func sqsSent(r Record) []Message {
 	failed := map[string]bool{}
 	if r.RequestHeaders["X-Amz-Target"] != "" {
 		if err := json.Unmarshal([]byte(r.RequestBody), &req); err != nil {
-			return []Message{{Error: "the request cannot be read: " + err.Error(), Time: r.Time, fromIP: r.RemoteIP}}
+			return []agentapi.Message{{Error: "the request cannot be read: " + err.Error(), Time: r.Time, FromIP: r.RemoteIP}}
 		}
 		var res struct {
 			Failed []struct {
@@ -229,13 +231,13 @@ func sqsSent(r Record) []Message {
 	if len(entries) == 0 {
 		entries = []sqsMessage{req.sqsMessage}
 	}
-	var out []Message
+	var out []agentapi.Message
 	for _, e := range entries {
 		if e.ID != "" && failed[e.ID] {
 			continue
 		}
-		m := Message{Topic: req.QueueURL[strings.LastIndex(req.QueueURL, "/")+1:], Value: e.MessageBody,
-			Headers: map[string]string{}, Time: r.Time, fromIP: r.RemoteIP}
+		m := agentapi.Message{Topic: req.QueueURL[strings.LastIndex(req.QueueURL, "/")+1:], Value: e.MessageBody,
+			Headers: map[string]string{}, Time: r.Time, FromIP: r.RemoteIP}
 		for k, v := range e.MessageAttributes {
 			if strings.HasPrefix(v.DataType, "Binary") {
 				m.Headers[k] = headerText(v.BinaryValue)
@@ -255,7 +257,7 @@ func sqsSent(r Record) []Message {
 }
 
 // sqsForm reads a request of the query protocol.
-func sqsForm(r Record) sqsSendRequest {
+func sqsForm(r agentapi.Record) sqsSendRequest {
 	form, _ := url.ParseQuery(r.RequestBody)
 	path, query, _ := strings.Cut(r.Path, "?")
 	more, _ := url.ParseQuery(query)

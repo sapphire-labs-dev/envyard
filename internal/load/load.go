@@ -15,11 +15,11 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 	"github.com/sapphire-labs-dev/envyard/internal/fetch"
 	"github.com/sapphire-labs-dev/envyard/internal/gitcache"
 	"github.com/sapphire-labs-dev/envyard/internal/infra"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
-	"github.com/sapphire-labs-dev/envyard/internal/runtime"
 )
 
 // ServiceManifest is the file name expected at the root of each service.
@@ -203,7 +203,7 @@ func checkName(name string) error {
 			return model.Errorf("service name '%s': names that end with %s are reserved", name, end)
 		}
 	}
-	if name == runtime.AgentName {
+	if name == agentapi.AgentName {
 		return model.Errorf("service name '%s' is reserved", name)
 	}
 	return nil
@@ -227,7 +227,7 @@ func checkPorts(r *Result, where string, m *model.Service) {
 		switch {
 		case port < 1 || port > 65535:
 			errf("morePorts must be from 1 to 65535 (got %d)", port)
-		case port == runtime.AdminPort:
+		case port == agentapi.AdminPort:
 			errf("morePorts: Envyard uses the port %d", port)
 		case seen[port]:
 			errf("morePorts: the port %d is there twice", port)
@@ -373,7 +373,7 @@ func Validate(lw *model.LoadedWorkspace) Result {
 					errf("%srequires.infra.%s: definitions are only for rabbitmq", p, cap)
 				} else if b, err := os.ReadFile(s.Resolve(f)); err != nil {
 					errf("%srequires.infra.rabbitmq.definitions file not found: %s", p, f)
-				} else if _, err := runtime.ParseDefinitions(b); err != nil {
+				} else if _, err := agentapi.ParseDefinitions(b); err != nil {
 					errf("%srequires.infra.rabbitmq.definitions: %s: %v", p, f, err)
 				}
 			}
@@ -512,7 +512,7 @@ func ConsulKV(s *model.LoadedService) (map[string][]byte, error) {
 		if err != nil {
 			return nil, model.Errorf("%s: requires.infra.consul.kvFile file not found: %s", s.Name, req.KVFile)
 		}
-		if out, err = runtime.ParseKV(b); err != nil {
+		if out, err = agentapi.ParseKV(b); err != nil {
 			return nil, model.Errorf("%s: requires.infra.consul.kvFile: %s: %v (it is what 'consul kv export' writes)", s.Name, req.KVFile, err)
 		}
 	}

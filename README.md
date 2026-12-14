@@ -268,6 +268,7 @@ Field and output reference (`{{jdbcUrl}}`, `{{bootstrapServers}}`...):
 ```
 cmd/envyard          CLI
 cmd/envyard-runtime  in-cluster binary: recording proxy and agent
+internal/agentapi    what the CLI and the agent say to each other
 internal/engine      orchestration (deploy, test) shared by the CLI and the UI
 internal/ui          server of `envyard ui` (embedded app)
 ui/                  the app's source (Svelte)

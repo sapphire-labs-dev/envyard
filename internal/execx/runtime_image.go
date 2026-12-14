@@ -11,9 +11,9 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 	"github.com/sapphire-labs-dev/envyard/internal/embedded"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
-	"github.com/sapphire-labs-dev/envyard/internal/runtime"
 )
 
 const modulePath = "github.com/sapphire-labs-dev/envyard"
@@ -31,7 +31,7 @@ func BuildRuntimeImage(version string) (string, error) {
 	}
 	// Tag by content: a changed runtime gets a new tag, so its pods roll; an unchanged one is built once.
 	sum := sha256.Sum256(append(slices.Clone(program), runtimeDockerfile...))
-	image := fmt.Sprintf("%s:%s-%x", runtime.ImageName, version, sum[:6])
+	image := fmt.Sprintf("%s:%s-%x", agentapi.ImageName, version, sum[:6])
 	if _, ok := Capture("docker", "image", "inspect", image); ok {
 		return image, nil
 	}

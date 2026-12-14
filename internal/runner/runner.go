@@ -10,35 +10,35 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 	"github.com/sapphire-labs-dev/envyard/internal/contract"
 	"github.com/sapphire-labs-dev/envyard/internal/flowyard"
 	"github.com/sapphire-labs-dev/envyard/internal/infra"
 	"github.com/sapphire-labs-dev/envyard/internal/jsonmatch"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
-	"github.com/sapphire-labs-dev/envyard/internal/runtime"
 )
 
 // Agent is what the runner needs from the agent (an interface so it can be faked in tests).
 type Agent interface {
-	HTTP(runtime.HTTPAction) (runtime.HTTPResult, error)
-	Produce(runtime.ProduceAction) error
-	KafkaMocks([]runtime.KafkaMock) error
-	RawTopics(topics map[string]runtime.Schema) error
+	HTTP(agentapi.HTTPAction) (agentapi.HTTPResult, error)
+	Produce(agentapi.ProduceAction) error
+	KafkaMocks([]agentapi.KafkaMock) error
+	RawTopics(topics map[string]agentapi.Schema) error
 	Mark(topics []string) error
-	Messages(topic string) ([]runtime.Message, error)
-	Records(service string) ([]runtime.Record, error)
+	Messages(topic string) ([]agentapi.Message, error)
+	Records(service string) ([]agentapi.Record, error)
 	Clear(services []string) error
-	Stubs(service string, stubs []runtime.Stub) error
-	SQL(runtime.SQLRequest) (runtime.SQLResult, error)
-	Mongo(runtime.MongoRequest) (runtime.MongoResult, error)
-	PutObject(runtime.PutObject) error
-	PutFile(o runtime.PutObject, file string) error
+	Stubs(service string, stubs []agentapi.Stub) error
+	SQL(agentapi.SQLRequest) (agentapi.SQLResult, error)
+	Mongo(agentapi.MongoRequest) (agentapi.MongoResult, error)
+	PutObject(agentapi.PutObject) error
+	PutFile(o agentapi.PutObject, file string) error
 	MarkBuckets(buckets []string) error
-	Objects(bucket, key string) ([]runtime.Object, error)
-	Send(broker string, a runtime.ProduceAction) error
+	Objects(bucket, key string) ([]agentapi.Object, error)
+	Send(broker string, a agentapi.ProduceAction) error
 	MarkBroker(broker string) error
-	Sent(broker string) ([]runtime.Message, error)
-	Reset(runtime.ResetRequest) error
+	Sent(broker string) ([]agentapi.Message, error)
+	Reset(agentapi.ResetRequest) error
 }
 
 // Runner runs the scenarios of one flow.
@@ -46,13 +46,13 @@ type Runner struct {
 	LW       *model.LoadedWorkspace
 	Agent    Agent
 	Out      io.Writer
-	Recorded []string             // services behind proxies (every deployed service with an HTTP port)
-	Workers  []string             // deployed services without one
-	Brokers  []string             // RabbitMQ and SQS, when they are deployed
-	ResetAll bool                 // --reset: reset before every scenario
-	Reset    runtime.ResetRequest // what a reset cleans (from the plan's infra)
-	Poll     time.Duration        // between checks; default 500ms
-	Progress func(Progress)       // optional: told about each scenario and line as the run goes
+	Recorded []string              // services behind proxies (every deployed service with an HTTP port)
+	Workers  []string              // deployed services without one
+	Brokers  []string              // RabbitMQ and SQS, when they are deployed
+	ResetAll bool                  // --reset: reset before every scenario
+	Reset    agentapi.ResetRequest // what a reset cleans (from the plan's infra)
+	Poll     time.Duration         // between checks; default 500ms
+	Progress func(Progress)        // optional: told about each scenario and line as the run goes
 
 	stubbed map[string]bool // services whose proxy currently has stubs
 	mocking bool            // there are Kafka mocks listening
@@ -199,11 +199,11 @@ func (r *Runner) fail(s *flowyard.Scenario, errs []string) {
 
 // installStubs replaces the stubs of every proxy (grouped by service) and the Kafka mocks with the Mock lines given.
 func (r *Runner) installStubs(steps []flowyard.Step) error {
-	var mocks []runtime.KafkaMock
-	want := map[string][]runtime.Stub{}
+	var mocks []agentapi.KafkaMock
+	want := map[string][]agentapi.Stub{}
 	for _, st := range steps {
 		if st.Kind == flowyard.KafkaMock {
-			m := runtime.KafkaMock{Topic: st.Topic, Headers: st.Headers, ReplyTopic: st.Reply.Topic, ReplyHeaders: st.Reply.Headers}
+			m := agentapi.KafkaMock{Topic: st.Topic, Headers: st.Headers, ReplyTopic: st.Reply.Topic, ReplyHeaders: st.Reply.Headers}
 			if st.HasBody {
 				m.Match, _ = json.Marshal(st.Body)
 			}
@@ -218,7 +218,7 @@ func (r *Runner) installStubs(steps []flowyard.Step) error {
 		if st.Kind != flowyard.HTTPMock {
 			continue
 		}
-		stub := runtime.Stub{Method: st.Method, Path: st.Path, Status: st.Status, Headers: st.Headers}
+		stub := agentapi.Stub{Method: st.Method, Path: st.Path, Status: st.Status, Headers: st.Headers}
 		if st.HasBody {
 			stub.Body, _ = json.Marshal(st.Body)
 		}
@@ -267,10 +267,10 @@ func (r *Runner) hooks(name string, steps []flowyard.Step, timeout time.Duration
 	return nil
 }
 
-func (r *Runner) schema(topic string) (*runtime.Schema, error) { return SchemaOf(r.LW, topic) }
+func (r *Runner) schema(topic string) (*agentapi.Schema, error) { return SchemaOf(r.LW, topic) }
 
 // SchemaOf is what messages of a topic are encoded with, or nil when they are JSON.
-func SchemaOf(lw *model.LoadedWorkspace, topic string) (*runtime.Schema, error) {
+func SchemaOf(lw *model.LoadedWorkspace, topic string) (*agentapi.Schema, error) {
 	s, evs := lw.Publisher(model.Address{Broker: model.Kafka, Name: topic})
 	if s == nil {
 		return nil, nil
@@ -280,16 +280,16 @@ func SchemaOf(lw *model.LoadedWorkspace, topic string) (*runtime.Schema, error) 
 	switch {
 	case ev.Avro != "":
 		text, err := contract.AvroText(contract.Of(s, ev.Avro))
-		return &runtime.Schema{Type: runtime.Avro, Text: text, Raw: raw}, err
+		return &agentapi.Schema{Type: agentapi.Avro, Text: text, Raw: raw}, err
 	case ev.Proto != "":
 		files, err := contract.ProtoFiles(contract.Of(s, ev.Proto))
 		if err != nil {
 			return nil, err
 		}
 		last := len(files) - 1
-		out := &runtime.Schema{Type: runtime.Protobuf, Text: files[last].Text, Imports: files[last].Imports, Message: ev.Message, Raw: raw}
+		out := &agentapi.Schema{Type: agentapi.Protobuf, Text: files[last].Text, Imports: files[last].Imports, Message: ev.Message, Raw: raw}
 		for _, f := range files[:last] {
-			out.Files = append(out.Files, runtime.SchemaFile(f))
+			out.Files = append(out.Files, agentapi.SchemaFile(f))
 		}
 		return out, nil
 	}
@@ -298,7 +298,7 @@ func SchemaOf(lw *model.LoadedWorkspace, topic string) (*runtime.Schema, error) 
 
 // rawTopics tells the agent how to read the topics without a registry.
 func (r *Runner) rawTopics(topics []string) error {
-	raw := map[string]runtime.Schema{}
+	raw := map[string]agentapi.Schema{}
 	for _, t := range topics {
 		s, err := r.schema(t)
 		if err != nil {
@@ -326,15 +326,15 @@ func (r *Runner) databaseURL(service string, lang infra.Language) (string, error
 
 // act performs an action (HTTP call, Kafka publish or database statement) through the agent. An HTTP call waits for
 // its response as long as the checks do, but never less than the default.
-func (r *Runner) act(st flowyard.Step, timeout time.Duration) (*runtime.HTTPResult, error) {
+func (r *Runner) act(st flowyard.Step, timeout time.Duration) (*agentapi.HTTPResult, error) {
 	switch st.Kind {
 	case flowyard.HTTPRequest:
 		svc, err := r.LW.Service(st.Target)
 		if err != nil {
 			return nil, err
 		}
-		a := runtime.HTTPAction{Service: st.Target, Port: svc.Manifest.Port, Method: st.Method, Path: st.Path, Headers: st.Headers,
-			TimeoutMS: max(timeout, runtime.DefaultHTTPTimeout).Milliseconds()}
+		a := agentapi.HTTPAction{Service: st.Target, Port: svc.Manifest.Port, Method: st.Method, Path: st.Path, Headers: st.Headers,
+			TimeoutMS: max(timeout, agentapi.DefaultHTTPTimeout).Milliseconds()}
 		if st.HasBody {
 			b, _ := json.Marshal(st.Body)
 			a.Body = b
@@ -344,34 +344,34 @@ func (r *Runner) act(st flowyard.Step, timeout time.Duration) (*runtime.HTTPResu
 	case flowyard.MessageInput:
 		b, _ := json.Marshal(st.Body)
 		if st.Broker != model.Kafka {
-			return nil, r.Agent.Send(st.Broker, runtime.ProduceAction{Topic: st.Topic, Headers: st.Headers, Value: b})
+			return nil, r.Agent.Send(st.Broker, agentapi.ProduceAction{Topic: st.Topic, Headers: st.Headers, Value: b})
 		}
 		schema, err := r.schema(st.Topic)
 		if err != nil {
 			return nil, err
 		}
-		return nil, r.Agent.Produce(runtime.ProduceAction{Topic: st.Topic, Headers: st.Headers, Value: b, Schema: schema})
+		return nil, r.Agent.Produce(agentapi.ProduceAction{Topic: st.Topic, Headers: st.Headers, Value: b, Schema: schema})
 	case flowyard.S3Input:
 		if st.File != "" {
-			return nil, r.Agent.PutFile(runtime.PutObject{Bucket: st.Bucket, Key: st.Key,
-				ContentType: runtime.ContentTypeOf(st.File), Headers: st.Headers}, st.File)
+			return nil, r.Agent.PutFile(agentapi.PutObject{Bucket: st.Bucket, Key: st.Key,
+				ContentType: agentapi.ContentTypeOf(st.File), Headers: st.Headers}, st.File)
 		}
-		text, contentType := runtime.ObjectText(st.Body)
-		return nil, r.Agent.PutObject(runtime.PutObject{Bucket: st.Bucket, Key: st.Key, Body: text,
+		text, contentType := agentapi.ObjectText(st.Body)
+		return nil, r.Agent.PutObject(agentapi.PutObject{Bucket: st.Bucket, Key: st.Key, Body: text,
 			ContentType: contentType, Headers: st.Headers})
 	case flowyard.MongoExec:
 		url, err := r.databaseURL(st.Service, infra.Mongo)
 		if err != nil {
 			return nil, err
 		}
-		_, err = r.Agent.Mongo(runtime.MongoRequest{URL: url, Document: st.Document})
+		_, err = r.Agent.Mongo(agentapi.MongoRequest{URL: url, Document: st.Document})
 		return nil, err
 	case flowyard.SQLExec:
 		url, err := r.databaseURL(st.Service, st.Language)
 		if err != nil {
 			return nil, err
 		}
-		_, err = r.Agent.SQL(runtime.SQLRequest{URL: url, SQL: st.SQL})
+		_, err = r.Agent.SQL(agentapi.SQLRequest{URL: url, SQL: st.SQL})
 		return nil, err
 	}
 	return nil, fmt.Errorf("line %d: not an action", st.Line)
@@ -566,7 +566,7 @@ func (r *Runner) violation(st flowyard.Step) string {
 // check evaluates one Then as if it were positive: "" means what it describes happened.
 // Then it also returns the variables it captured.
 // The error is for infrastructure problems (agent unreachable, bad SQL), which fail the scenario at once.
-func (r *Runner) check(st flowyard.Step, resp *runtime.HTTPResult, vars jsonmatch.Vars) (string, jsonmatch.Vars, error) {
+func (r *Runner) check(st flowyard.Step, resp *agentapi.HTTPResult, vars jsonmatch.Vars) (string, jsonmatch.Vars, error) {
 	switch st.Kind {
 	case flowyard.HTTPResponds:
 		if resp == nil {
@@ -615,7 +615,7 @@ func (r *Runner) check(st flowyard.Step, resp *runtime.HTTPResult, vars jsonmatc
 		}
 		var near []string
 		for _, m := range msgs {
-			if m.Mocked || m.From == runtime.AgentName {
+			if m.Mocked || m.From == agentapi.AgentName {
 				continue // Envyard published it, not the service
 			}
 			if m.From != "" && m.From != st.Service {
@@ -669,7 +669,7 @@ func (r *Runner) check(st flowyard.Step, resp *runtime.HTTPResult, vars jsonmatc
 		if err != nil {
 			return "", nil, err
 		}
-		res, err := r.Agent.Mongo(runtime.MongoRequest{URL: url, Collection: st.Collection,
+		res, err := r.Agent.Mongo(agentapi.MongoRequest{URL: url, Collection: st.Collection,
 			Document: jsonmatch.FillText(st.Document, vars)})
 		if err != nil {
 			return "", nil, err
@@ -682,7 +682,7 @@ func (r *Runner) check(st flowyard.Step, resp *runtime.HTTPResult, vars jsonmatc
 		if err != nil {
 			return "", nil, err
 		}
-		res, err := r.Agent.SQL(runtime.SQLRequest{URL: url, SQL: st.SQL, Query: true})
+		res, err := r.Agent.SQL(agentapi.SQLRequest{URL: url, SQL: st.SQL, Query: true})
 		if err != nil {
 			return "", nil, err
 		}
@@ -693,12 +693,12 @@ func (r *Runner) check(st flowyard.Step, resp *runtime.HTTPResult, vars jsonmatc
 }
 
 // messages returns what was published, after the trigger, to the topic or queue of a step.
-func (r *Runner) messages(st flowyard.Step) ([]runtime.Message, error) {
+func (r *Runner) messages(st flowyard.Step) ([]agentapi.Message, error) {
 	if st.Broker == model.Kafka {
 		return r.Agent.Messages(st.Topic)
 	}
 	all, err := r.Agent.Sent(st.Broker)
-	return slices.DeleteFunc(all, func(m runtime.Message) bool { return !model.Matches(st.Topic, m.Topic) }), err
+	return slices.DeleteFunc(all, func(m agentapi.Message) bool { return !model.Matches(st.Topic, m.Topic) }), err
 }
 
 // rowsDiff compares query rows: [..] must match the rows in order; {..} must match one of them;
@@ -755,16 +755,16 @@ func objectDiff(st flowyard.Step, headers map[string]string, body string, vars j
 	return "", captured
 }
 
-func samePath(expected, actual string) bool { return runtime.PathMatches(expected, actual) }
+func samePath(expected, actual string) bool { return agentapi.PathMatches(expected, actual) }
 
-func callerName(rec runtime.Record) string {
+func callerName(rec agentapi.Record) string {
 	if rec.Caller == "" {
 		return "unknown " + rec.RemoteIP
 	}
 	return rec.Caller
 }
 
-func seen(recs []runtime.Record) string {
+func seen(recs []agentapi.Record) string {
 	if len(recs) == 0 {
 		return "it received no requests after the trigger"
 	}

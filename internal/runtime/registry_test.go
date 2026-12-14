@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 )
 
 const (
@@ -52,7 +54,7 @@ func TestAvroMessages(t *testing.T) {
 	a, calls := fakeRegistry(t)
 	ctx := context.Background()
 
-	b, err := a.encode(ctx, "t", &Schema{Type: Avro, Text: flatSchema}, []byte(`{"n": 5}`))
+	b, err := a.encode(ctx, "t", &agentapi.Schema{Type: agentapi.Avro, Text: flatSchema}, []byte(`{"n": 5}`))
 	if err != nil || fmt.Sprint(b) != "[0 0 0 0 7 10]" {
 		t.Fatalf("encoded %v, %v", b, err)
 	}
@@ -80,7 +82,7 @@ func TestAvroMessages(t *testing.T) {
 			t.Errorf("schema %d: %v", id, err)
 		}
 	}
-	if _, err := a.encode(ctx, "t", &Schema{Type: Avro, Text: flatSchema}, []byte(`{"n": "x"}`)); err == nil {
+	if _, err := a.encode(ctx, "t", &agentapi.Schema{Type: agentapi.Avro, Text: flatSchema}, []byte(`{"n": "x"}`)); err == nil {
 		t.Error("an invalid message was encoded")
 	}
 	if b, err := a.encode(ctx, "t", nil, []byte(`{"n": 5}`)); err != nil || string(b) != `{"n": 5}` {
@@ -91,7 +93,7 @@ func TestAvroMessages(t *testing.T) {
 func TestProtobufMessages(t *testing.T) {
 	a, _ := fakeRegistry(t)
 	ctx := context.Background()
-	schema := &Schema{Type: Protobuf, Text: protoSchema, Message: "B"}
+	schema := &agentapi.Schema{Type: agentapi.Protobuf, Text: protoSchema, Message: "B"}
 	b, err := a.encode(ctx, "p", schema, []byte(`{"userId": 5}`))
 	if err != nil || fmt.Sprint(b) != "[0 0 0 0 8 2 2 8 5]" { // id 8, one index: 1, field 1 = 5
 		t.Fatalf("encoded %v, %v", b, err)
@@ -99,7 +101,7 @@ func TestProtobufMessages(t *testing.T) {
 	if got, err := a.decode(ctx, "t", b); err != nil || got != `{"userId":5}` {
 		t.Errorf("decoded %s, %v", got, err)
 	}
-	if _, err := a.encode(ctx, "p", &Schema{Type: Protobuf, Text: protoSchema, Message: "C"}, []byte(`{}`)); err == nil {
+	if _, err := a.encode(ctx, "p", &agentapi.Schema{Type: agentapi.Protobuf, Text: protoSchema, Message: "C"}, []byte(`{}`)); err == nil {
 		t.Error("an unknown message was encoded")
 	}
 }
@@ -117,9 +119,9 @@ func TestProtobufImports(t *testing.T) {
 	defer srv.Close()
 	a := NewAgent("ns", nil)
 	a.Registry = srv.URL
-	schema := &Schema{Type: Protobuf, Imports: []string{"c/money.proto"},
+	schema := &agentapi.Schema{Type: agentapi.Protobuf, Imports: []string{"c/money.proto"},
 		Text:  `syntax = "proto3"; import "c/money.proto"; message A { c.Money m = 1; }`,
-		Files: []SchemaFile{{Name: "c/money.proto", Text: `syntax = "proto3"; package c; message Money { int32 v = 1; }`}}}
+		Files: []agentapi.SchemaFile{{Name: "c/money.proto", Text: `syntax = "proto3"; package c; message Money { int32 v = 1; }`}}}
 	b, err := a.encode(context.Background(), "t", schema, []byte(`{"m": {"v": 5}}`))
 	if err != nil || fmt.Sprint(b) != "[0 0 0 0 4 0 10 2 8 5]" {
 		t.Fatalf("%v %v", b, err)
@@ -134,19 +136,19 @@ func TestMessagesWithoutRegistry(t *testing.T) {
 	a := NewAgent("ns", nil) // it has none
 	ctx := context.Background()
 	for name, c := range map[string]struct {
-		schema Schema
+		schema agentapi.Schema
 		json   string
 		bytes  string
 	}{
-		"protobuf": {Schema{Type: Protobuf, Text: protoSchema, Message: "B", Raw: true}, `{"userId":5}`, "[8 5]"},
-		"avro":     {Schema{Type: Avro, Text: flatSchema, Raw: true}, `{"n":0}`, "[0]"},
+		"protobuf": {agentapi.Schema{Type: agentapi.Protobuf, Text: protoSchema, Message: "B", Raw: true}, `{"userId":5}`, "[8 5]"},
+		"avro":     {agentapi.Schema{Type: agentapi.Avro, Text: flatSchema, Raw: true}, `{"n":0}`, "[0]"},
 	} {
 		b, err := a.encode(ctx, name, &c.schema, []byte(c.json))
 		if err != nil || fmt.Sprint(b) != c.bytes {
 			t.Errorf("%s: encoded %v, %v", name, b, err)
 		}
 		set := httptest.NewRecorder()
-		body, _ := json.Marshal(RawRequest{Topics: map[string]Schema{name: c.schema}})
+		body, _ := json.Marshal(agentapi.RawRequest{Topics: map[string]agentapi.Schema{name: c.schema}})
 		a.Handler().ServeHTTP(set, httptest.NewRequest("POST", "/kafka/raw", bytes.NewReader(body)))
 		if set.Code != http.StatusNoContent {
 			t.Fatalf("%d %s", set.Code, set.Body)

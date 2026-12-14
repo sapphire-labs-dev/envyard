@@ -18,6 +18,7 @@ import (
 	"github.com/hamba/avro/v2"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 	"github.com/sapphire-labs-dev/envyard/internal/avrojson"
 	"github.com/sapphire-labs-dev/envyard/internal/jsonmatch"
 	"github.com/sapphire-labs-dev/envyard/internal/protomsg"
@@ -64,16 +65,16 @@ func (jsonCodec) encode(v any) ([]byte, error)    { return json.Marshal(v) }
 func (c jsonCodec) decodeRaw(data []byte) (any, error) { return c.decode(data) }
 func (c jsonCodec) encodeRaw(v any) ([]byte, error)    { return c.encode(v) }
 
-func newCodec(s Schema, refs []reference) (codec, error) {
+func newCodec(s agentapi.Schema, refs []reference) (codec, error) {
 	switch s.Type {
-	case "", Avro:
+	case "", agentapi.Avro:
 		var texts []string
 		for _, r := range refs {
 			texts = append(texts, r.schema)
 		}
 		schema, err := avrojson.Parse(s.Text, texts...)
 		return avroCodec{schema}, err
-	case Protobuf:
+	case agentapi.Protobuf:
 		imports := map[string]string{}
 		for _, r := range refs {
 			imports[r.name] = r.schema
@@ -134,7 +135,7 @@ func (a *Agent) decode(ctx context.Context, topic string, value []byte) (string,
 }
 
 // encode returns the bytes to publish for a JSON value: itself or, with a schema, what it says.
-func (a *Agent) encode(ctx context.Context, topic string, schema *Schema, value []byte) ([]byte, error) {
+func (a *Agent) encode(ctx context.Context, topic string, schema *agentapi.Schema, value []byte) ([]byte, error) {
 	if schema == nil {
 		return value, nil
 	}
@@ -143,7 +144,7 @@ func (a *Agent) encode(ctx context.Context, topic string, schema *Schema, value 
 		return nil, err
 	}
 	if schema.Raw {
-		c, err := newCodec(*schema, schema.files())
+		c, err := newCodec(*schema, filesOf(*schema))
 		if err != nil {
 			return nil, err
 		}
@@ -161,7 +162,7 @@ func (a *Agent) encode(ctx context.Context, topic string, schema *Schema, value 
 }
 
 // register adds a schema to the registry for the values of a topic, as the usual serializers do.
-func (a *Agent) register(ctx context.Context, topic string, schema *Schema) (uint32, codec, error) {
+func (a *Agent) register(ctx context.Context, topic string, schema *agentapi.Schema) (uint32, codec, error) {
 	files, _ := json.Marshal(schema.Files)
 	key := strings.Join([]string{topic, schema.Type, schema.Message, schema.Text, string(files)}, "\n")
 	a.schemas.mu.Lock()
@@ -170,7 +171,7 @@ func (a *Agent) register(ctx context.Context, topic string, schema *Schema) (uin
 	if ok {
 		return r.id, r.codec, nil
 	}
-	c, err := newCodec(*schema, schema.files())
+	c, err := newCodec(*schema, filesOf(*schema))
 	if err != nil {
 		return 0, nil, err
 	}
@@ -215,14 +216,14 @@ func (a *Agent) register(ctx context.Context, topic string, schema *Schema) (uin
 
 // handleRaw replaces the topics without a registry.
 func (a *Agent) handleRaw(w http.ResponseWriter, r *http.Request) {
-	var req RawRequest
+	var req agentapi.RawRequest
 	if err := decode(r, &req); err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return
 	}
 	raw := map[string]codec{}
 	for topic, s := range req.Topics {
-		c, err := newCodec(s, s.files())
+		c, err := newCodec(s, filesOf(s))
 		if err != nil {
 			fail(w, http.StatusBadRequest, fmt.Errorf("messages of %s: %w", topic, err))
 			return
@@ -237,7 +238,7 @@ func (a *Agent) handleRaw(w http.ResponseWriter, r *http.Request) {
 
 // handleSchema registers a schema before the services run.
 func (a *Agent) handleSchema(w http.ResponseWriter, r *http.Request) {
-	var req SchemaRequest
+	var req agentapi.SchemaRequest
 	if err := decode(r, &req); err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return
@@ -280,7 +281,7 @@ type registryReference struct {
 // reference is a schema another one uses: by type name in Avro, by import path in Protobuf.
 type reference struct{ name, schema string }
 
-func (s Schema) files() []reference {
+func filesOf(s agentapi.Schema) []reference {
 	var out []reference
 	for _, f := range s.Files {
 		out = append(out, reference{f.Name, f.Text})
@@ -303,7 +304,7 @@ func (a *Agent) codecByID(ctx context.Context, id uint32) (codec, error) {
 	if err != nil {
 		return nil, err
 	}
-	if c, err = newCodec(Schema{Type: res.Type, Text: res.Schema}, refs); err != nil {
+	if c, err = newCodec(agentapi.Schema{Type: res.Type, Text: res.Schema}, refs); err != nil {
 		return nil, err
 	}
 	a.schemas.mu.Lock()

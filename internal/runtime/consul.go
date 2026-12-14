@@ -15,41 +15,15 @@ import (
 	"strconv"
 	"strings"
 	"time"
-)
 
-// ConsulPort is where the agent answers as Consul.
-const ConsulPort = 8500
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
+)
 
 // maxRegistration is more than any registration of a service needs.
 const maxRegistration = 1 << 20
 
-// ConsulService is a service of the flow as others find it in Consul.
-type ConsulService struct {
-	Service string `json:"service"` // its host in the cluster, which is its proxy
-	Port    int    `json:"port"`
-	Name    string `json:"name"` // in Consul
-}
-
-func (s ConsulService) id() string { return "envyard-" + s.Service }
-
-// ParseKV reads what "consul kv export" writes.
-func ParseKV(b []byte) (map[string][]byte, error) {
-	var entries []struct {
-		Key   string `json:"key"`
-		Value []byte `json:"value"`
-	}
-	if err := json.Unmarshal(b, &entries); err != nil {
-		return nil, err
-	}
-	out := map[string][]byte{}
-	for _, e := range entries {
-		if e.Key == "" {
-			return nil, fmt.Errorf("an entry has no key")
-		}
-		out[e.Key] = e.Value
-	}
-	return out, nil
-}
+// consulID is the id of a service that Envyard registers.
+func consulID(s agentapi.ConsulService) string { return "envyard-" + s.Service }
 
 // ConsulHandler stands in front of Consul and changes one thing: a service that registers itself does it with the
 // address of its pod, and who found it there would call it without passing by its proxy, unseen. It is registered with
@@ -87,7 +61,7 @@ func (a *Agent) ConsulHandler() (http.Handler, error) {
 		}
 		for _, s := range a.ConsulServices { // it is there twice: the entry of the service has its tags and its health
 			if s.Name == name {
-				if err := a.consulDo(r.Context(), http.MethodPut, "/v1/agent/service/deregister/"+s.id(), nil, nil); err != nil {
+				if err := a.consulDo(r.Context(), http.MethodPut, "/v1/agent/service/deregister/"+consulID(s), nil, nil); err != nil {
 					log.Printf("consul: %v", err)
 				}
 			}
@@ -105,7 +79,7 @@ func (s *statusWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }
 
 // consulThroughProxy changes the address of a registration to the one of the proxy of the pod that it points to. It
 // returns the name of the service in Consul too. What is not of a service of the flow stays as it was, with no name.
-func consulThroughProxy(body []byte, catalog bool, callerIP string, pods []pod, services []ConsulService) ([]byte, string) {
+func consulThroughProxy(body []byte, catalog bool, callerIP string, pods []pod, services []agentapi.ConsulService) ([]byte, string) {
 	var reg map[string]any
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
@@ -145,7 +119,7 @@ func consulThroughProxy(body []byte, catalog bool, callerIP string, pods []pod, 
 	if i < 0 {
 		return body, ""
 	}
-	j := slices.IndexFunc(services, func(s ConsulService) bool { return s.Service == pods[i].service })
+	j := slices.IndexFunc(services, func(s agentapi.ConsulService) bool { return s.Service == pods[i].service })
 	if j < 0 {
 		return body, ""
 	}
@@ -170,7 +144,7 @@ func consulThroughProxy(body []byte, catalog bool, callerIP string, pods []pod, 
 // handleConsul runs before the services do: it writes the keys and registers the services of the flow, also the mocks
 // and those that expect somebody else to register them.
 func (a *Agent) handleConsul(w http.ResponseWriter, r *http.Request) {
-	var req ConsulRequest
+	var req agentapi.ConsulRequest
 	if err := decode(r, &req); err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return
@@ -180,7 +154,7 @@ func (a *Agent) handleConsul(w http.ResponseWriter, r *http.Request) {
 	err := a.consulReset(ctx, req.KV)
 	for _, s := range a.ConsulServices {
 		if err == nil {
-			b, _ := json.Marshal(map[string]any{"ID": s.id(), "Name": s.Name, "Address": s.Service, "Port": s.Port})
+			b, _ := json.Marshal(map[string]any{"ID": consulID(s), "Name": s.Name, "Address": s.Service, "Port": s.Port})
 			err = a.consulDo(ctx, http.MethodPut, "/v1/agent/service/register", b, nil)
 		}
 	}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 	"github.com/sapphire-labs-dev/envyard/internal/jsonmatch"
 )
 
@@ -41,8 +42,8 @@ func mysqlConn(ctx context.Context, rawURL string) (*sql.DB, *sql.Conn, error) {
 	return db, conn, nil
 }
 
-func mysqlRun(ctx context.Context, req SQLRequest) (SQLResult, error) {
-	var res SQLResult
+func mysqlRun(ctx context.Context, req agentapi.SQLRequest) (agentapi.SQLResult, error) {
+	var res agentapi.SQLResult
 	db, conn, err := mysqlConn(ctx, req.URL)
 	if err != nil {
 		return res, err

@@ -6,14 +6,15 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 )
 
 // broker is what RabbitMQ and SQS have in common for the scenarios.
 type broker struct {
-	send     func(context.Context, ProduceAction) error
+	send     func(context.Context, agentapi.ProduceAction) error
 	mark     func(context.Context) error // messages only returns what comes after it
-	messages func(context.Context) ([]Message, error)
+	messages func(context.Context) ([]agentapi.Message, error)
 }
 
 func (a *Agent) broker(name string) (broker, bool) {
@@ -47,7 +48,7 @@ func (a *Agent) brokerCall(do func(context.Context, broker, *http.Request) (any,
 }
 
 func brokerSend(ctx context.Context, b broker, r *http.Request) (any, error) {
-	var act ProduceAction
+	var act agentapi.ProduceAction
 	if err := decode(r, &act); err != nil {
 		return nil, err
 	}
@@ -68,7 +69,7 @@ func (a *Agent) brokerMessages(ctx context.Context, b broker, _ *http.Request) (
 		return nil, err
 	}
 	if len(msgs) == 0 {
-		return []Message{}, nil
+		return []agentapi.Message{}, nil
 	}
 	if pods, err := a.pods(ctx); err == nil { // without them, who published is unknown
 		byIP := map[string]string{}
@@ -76,7 +77,7 @@ func (a *Agent) brokerMessages(ctx context.Context, b broker, _ *http.Request) (
 			byIP[p.ip] = p.service
 		}
 		for i := range msgs {
-			msgs[i].From = byIP[msgs[i].fromIP]
+			msgs[i].From = byIP[msgs[i].FromIP]
 		}
 	}
 	return msgs, nil

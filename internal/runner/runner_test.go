@@ -13,29 +13,29 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 	"github.com/sapphire-labs-dev/envyard/internal/flowyard"
 	"github.com/sapphire-labs-dev/envyard/internal/load"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
-	"github.com/sapphire-labs-dev/envyard/internal/runtime"
 )
 
 // fakeAgent simulates the cluster: the trigger produces some records/messages.
 type fakeAgent struct {
-	onHTTP   func(a runtime.HTTPAction) runtime.HTTPResult
+	onHTTP   func(a agentapi.HTTPAction) agentapi.HTTPResult
 	httpErr  error // HTTP actions fail with it
-	actions  []runtime.HTTPAction
-	mocks    [][]runtime.KafkaMock
-	records  map[string][]runtime.Record
-	messages map[string][]runtime.Message
+	actions  []agentapi.HTTPAction
+	mocks    [][]agentapi.KafkaMock
+	records  map[string][]agentapi.Record
+	messages map[string][]agentapi.Message
 	rows     map[string][]map[string]any // SQL -> rows
 	calls    []string
 
-	objects   map[string][]runtime.Object  // S3 bucket -> objects
-	sent      map[string][]runtime.Message // RabbitMQ and SQS: broker -> messages
-	documents map[string][]json.RawMessage // MongoDB collection -> documents
+	objects   map[string][]agentapi.Object  // S3 bucket -> objects
+	sent      map[string][]agentapi.Message // RabbitMQ and SQS: broker -> messages
+	documents map[string][]json.RawMessage  // MongoDB collection -> documents
 }
 
-func (f *fakeAgent) Stubs(svc string, stubs []runtime.Stub) error {
+func (f *fakeAgent) Stubs(svc string, stubs []agentapi.Stub) error {
 	var parts []string
 	for _, s := range stubs {
 		parts = append(parts, fmt.Sprintf("%s %s %d %s", s.Method, s.Path, s.Status, s.Body))
@@ -43,15 +43,15 @@ func (f *fakeAgent) Stubs(svc string, stubs []runtime.Stub) error {
 	f.calls = append(f.calls, "stubs "+svc+" ["+strings.Join(parts, "; ")+"]")
 	return nil
 }
-func (f *fakeAgent) SQL(req runtime.SQLRequest) (runtime.SQLResult, error) {
+func (f *fakeAgent) SQL(req agentapi.SQLRequest) (agentapi.SQLResult, error) {
 	f.calls = append(f.calls, "sql "+req.URL+" "+req.SQL)
-	return runtime.SQLResult{Rows: f.rows[req.SQL]}, nil
+	return agentapi.SQLResult{Rows: f.rows[req.SQL]}, nil
 }
-func (f *fakeAgent) Mongo(req runtime.MongoRequest) (runtime.MongoResult, error) {
+func (f *fakeAgent) Mongo(req agentapi.MongoRequest) (agentapi.MongoResult, error) {
 	f.calls = append(f.calls, "mongo "+req.URL+" ("+req.Collection+") "+req.Document)
-	return runtime.MongoResult{Documents: f.documents[req.Collection]}, nil
+	return agentapi.MongoResult{Documents: f.documents[req.Collection]}, nil
 }
-func (f *fakeAgent) Send(broker string, a runtime.ProduceAction) error {
+func (f *fakeAgent) Send(broker string, a agentapi.ProduceAction) error {
 	f.calls = append(f.calls, fmt.Sprintf("send %s %s %v %s", broker, a.Topic, a.Headers, a.Value))
 	return nil
 }
@@ -59,14 +59,14 @@ func (f *fakeAgent) MarkBroker(broker string) error {
 	f.calls = append(f.calls, "mark "+broker)
 	return nil
 }
-func (f *fakeAgent) Sent(broker string) ([]runtime.Message, error) {
+func (f *fakeAgent) Sent(broker string) ([]agentapi.Message, error) {
 	return slices.Clone(f.sent[broker]), nil
 }
-func (f *fakeAgent) PutObject(o runtime.PutObject) error {
+func (f *fakeAgent) PutObject(o agentapi.PutObject) error {
 	f.calls = append(f.calls, fmt.Sprintf("put %s/%s %s %v %s", o.Bucket, o.Key, o.ContentType, o.Headers, o.Body))
 	return nil
 }
-func (f *fakeAgent) PutFile(o runtime.PutObject, file string) error {
+func (f *fakeAgent) PutFile(o agentapi.PutObject, file string) error {
 	f.calls = append(f.calls, fmt.Sprintf("put %s/%s %s %v from %s", o.Bucket, o.Key, o.ContentType, o.Headers, filepath.Base(file)))
 	return nil
 }
@@ -74,8 +74,8 @@ func (f *fakeAgent) MarkBuckets(buckets []string) error {
 	f.calls = append(f.calls, "mark buckets "+strings.Join(buckets, ","))
 	return nil
 }
-func (f *fakeAgent) Objects(bucket, key string) ([]runtime.Object, error) {
-	var out []runtime.Object
+func (f *fakeAgent) Objects(bucket, key string) ([]agentapi.Object, error) {
+	var out []agentapi.Object
 	for _, o := range f.objects[bucket] {
 		if model.Matches(key, o.Key) {
 			out = append(out, o)
@@ -83,26 +83,26 @@ func (f *fakeAgent) Objects(bucket, key string) ([]runtime.Object, error) {
 	}
 	return out, nil
 }
-func (f *fakeAgent) Reset(req runtime.ResetRequest) error {
+func (f *fakeAgent) Reset(req agentapi.ResetRequest) error {
 	f.calls = append(f.calls, fmt.Sprintf("reset pg=%d redis=%s kafka=%v", len(req.Databases), req.Redis, req.Kafka))
 	return nil
 }
 
-func (f *fakeAgent) HTTP(a runtime.HTTPAction) (runtime.HTTPResult, error) {
+func (f *fakeAgent) HTTP(a agentapi.HTTPAction) (agentapi.HTTPResult, error) {
 	f.calls = append(f.calls, "http "+a.Method+" "+a.Service+a.Path)
 	f.actions = append(f.actions, a)
 	if f.httpErr != nil {
-		return runtime.HTTPResult{}, f.httpErr
+		return agentapi.HTTPResult{}, f.httpErr
 	}
 	return f.onHTTP(a), nil
 }
-func (f *fakeAgent) Produce(a runtime.ProduceAction) error {
+func (f *fakeAgent) Produce(a agentapi.ProduceAction) error {
 	f.calls = append(f.calls, "produce "+a.Topic)
 	return nil
 }
-func (f *fakeAgent) RawTopics(map[string]runtime.Schema) error { return nil }
+func (f *fakeAgent) RawTopics(map[string]agentapi.Schema) error { return nil }
 
-func (f *fakeAgent) KafkaMocks(mocks []runtime.KafkaMock) error {
+func (f *fakeAgent) KafkaMocks(mocks []agentapi.KafkaMock) error {
 	f.calls = append(f.calls, fmt.Sprintf("kafka mocks %d", len(mocks)))
 	f.mocks = append(f.mocks, mocks)
 	return nil
@@ -111,8 +111,8 @@ func (f *fakeAgent) Mark(topics []string) error {
 	f.calls = append(f.calls, "mark "+strings.Join(topics, ","))
 	return nil
 }
-func (f *fakeAgent) Messages(topic string) ([]runtime.Message, error) { return f.messages[topic], nil }
-func (f *fakeAgent) Records(svc string) ([]runtime.Record, error)     { return f.records[svc], nil }
+func (f *fakeAgent) Messages(topic string) ([]agentapi.Message, error) { return f.messages[topic], nil }
+func (f *fakeAgent) Records(svc string) ([]agentapi.Record, error)     { return f.records[svc], nil }
 func (f *fakeAgent) Clear([]string) error {
 	f.calls = append(f.calls, "clear")
 	return nil
@@ -149,7 +149,7 @@ func runWith(t *testing.T, agent *fakeAgent, src string, setup func(*Runner)) (R
 	}
 	var out bytes.Buffer
 	r := &Runner{LW: lw, Agent: agent, Out: &out, Recorded: []string{"gateway", "orders", "payments", "inventory"},
-		Poll: 50 * time.Millisecond, Reset: runtime.ResetRequest{Databases: []string{"pg"}, Redis: "redis:6379", Kafka: true}}
+		Poll: 50 * time.Millisecond, Reset: agentapi.ResetRequest{Databases: []string{"pg"}, Redis: "redis:6379", Kafka: true}}
 	if setup != nil {
 		setup(r)
 	}
@@ -159,17 +159,17 @@ func runWith(t *testing.T, agent *fakeAgent, src string, setup func(*Runner)) (R
 
 func happyAgent() *fakeAgent {
 	return &fakeAgent{
-		onHTTP: func(a runtime.HTTPAction) runtime.HTTPResult {
+		onHTTP: func(a agentapi.HTTPAction) agentapi.HTTPResult {
 			if a.Service == "gateway" {
-				return runtime.HTTPResult{Status: 200, Body: `{"via":"gateway","order":{"id":7,"status":"CONFIRMED","amount":39.8}}`}
+				return agentapi.HTTPResult{Status: 200, Body: `{"via":"gateway","order":{"id":7,"status":"CONFIRMED","amount":39.8}}`}
 			}
-			return runtime.HTTPResult{Status: 200, Body: `{}`}
+			return agentapi.HTTPResult{Status: 200, Body: `{}`}
 		},
-		records: map[string][]runtime.Record{
+		records: map[string][]agentapi.Record{
 			"orders":   {{Method: "POST", Path: "/orders", Caller: "gateway", RequestBody: `{"sku":"SKU-1","quantity":2}`}},
 			"payments": {{Method: "POST", Path: "/payments", Caller: "orders", RequestBody: `{"orderRef":"SKU-1","amount":39.8}`}},
 		},
-		messages: map[string][]runtime.Message{
+		messages: map[string][]agentapi.Message{
 			"payment-processed": {{Value: `{"paymentId":"p-1","orderRef":"SKU-1","amount":39.8,"status":"APPROVED"}`}},
 		},
 	}
@@ -214,10 +214,10 @@ func TestFailuresExplainWhatHappened(t *testing.T) {
 
 func TestNothingHappened(t *testing.T) {
 	a := happyAgent()
-	a.records = map[string][]runtime.Record{}
-	a.messages = map[string][]runtime.Message{}
-	a.onHTTP = func(runtime.HTTPAction) runtime.HTTPResult {
-		return runtime.HTTPResult{Status: 409, Body: `{"error":"x"}`}
+	a.records = map[string][]agentapi.Record{}
+	a.messages = map[string][]agentapi.Message{}
+	a.onHTTP = func(agentapi.HTTPAction) agentapi.HTTPResult {
+		return agentapi.HTTPResult{Status: 409, Body: `{"error":"x"}`}
 	}
 	_, out := run(t, a, flow)
 	// the Before Flow PUT failing (409) stops the scenario with a clear message
@@ -228,8 +228,8 @@ func TestNothingHappened(t *testing.T) {
 
 func TestNoRequestsAndNoMessages(t *testing.T) {
 	a := happyAgent()
-	a.records = map[string][]runtime.Record{}
-	a.messages = map[string][]runtime.Message{}
+	a.records = map[string][]agentapi.Record{}
+	a.messages = map[string][]agentapi.Message{}
 	_, out := run(t, a, flow)
 	for _, s := range []string{"received no requests after the trigger", "nothing was published after the trigger"} {
 		if !strings.Contains(out, s) {
@@ -260,7 +260,7 @@ Scenario: no stubs left
 
 func TestMocksResetSQLAndNegatives(t *testing.T) {
 	a := happyAgent()
-	a.messages = map[string][]runtime.Message{}
+	a.messages = map[string][]agentapi.Message{}
 	a.rows = map[string][]map[string]any{
 		"SELECT status FROM orders":        {{"status": "CONFIRMED"}, {"status": "REJECTED"}},
 		"SELECT count(*) AS n FROM orders": {{"n": 1}},
@@ -351,7 +351,7 @@ func TestProgressReportsEveryLine(t *testing.T) {
 func TestFailedTriggerIsStillCheckedAndTraced(t *testing.T) {
 	a := happyAgent()
 	a.httpErr = errors.New("no response after 30s")
-	a.messages = map[string][]runtime.Message{} // payments never published
+	a.messages = map[string][]agentapi.Message{} // payments never published
 	src := strings.Replace(flow, "Before Flow:\n  [HTTP] PUT /inventory/SKU-1 inputs [inventory] with { \"available\": 10, \"unitPrice\": 19.90 }\n", "", 1)
 	start := time.Now()
 	res, out := run(t, a, src)
@@ -432,13 +432,13 @@ Scenario: no mocks
 
 func followAgent() *fakeAgent {
 	return &fakeAgent{
-		onHTTP: func(runtime.HTTPAction) runtime.HTTPResult {
-			return runtime.HTTPResult{Status: 200, Headers: map[string]string{"X-Id": "42"}}
+		onHTTP: func(agentapi.HTTPAction) agentapi.HTTPResult {
+			return agentapi.HTTPResult{Status: 200, Headers: map[string]string{"X-Id": "42"}}
 		},
-		records: map[string][]runtime.Record{"payments": {
+		records: map[string][]agentapi.Record{"payments": {
 			{Method: "POST", Path: "/payments", Caller: "orders", RequestHeaders: map[string]string{"X-Id": "41"}},
 			{Method: "POST", Path: "/payments", Caller: "orders", RequestHeaders: map[string]string{"X-Id": "42"}}}},
-		messages: map[string][]runtime.Message{
+		messages: map[string][]agentapi.Message{
 			"payment-processed": {{Value: `{"paymentId":42}`, Headers: map[string]string{"tenant": "acme"}}},
 			"order-created":     {{Value: `{"id":41}`}},
 		},
@@ -502,8 +502,8 @@ func TestMongoInstructions(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := &fakeAgent{
-		onHTTP: func(runtime.HTTPAction) runtime.HTTPResult {
-			return runtime.HTTPResult{Status: 201, Body: `{"id":"65f0"}`}
+		onHTTP: func(agentapi.HTTPAction) agentapi.HTTPResult {
+			return agentapi.HTTPResult{Status: 201, Body: `{"id":"65f0"}`}
 		},
 		documents: map[string][]json.RawMessage{
 			"reviews": {json.RawMessage(`{"_id":"65f0","stars":5}`)},
@@ -582,7 +582,7 @@ func TestS3Instructions(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := &fakeAgent{
-		objects: map[string][]runtime.Object{"review-files": {
+		objects: map[string][]agentapi.Object{"review-files": {
 			{Key: "in/1", Body: `[1]`, Mine: true},
 			{Key: "out/1.json", Body: `{"id":"a","n":2}`, Headers: map[string]string{"Content-Type": "application/json"}},
 			{Key: "out/2.csv", Body: "a,b\n", Headers: map[string]string{"Content-Type": "text/csv"}},
@@ -642,9 +642,9 @@ func queues(t *testing.T) *model.LoadedWorkspace {
 }
 
 func TestQueues(t *testing.T) {
-	a := &fakeAgent{sent: map[string][]runtime.Message{
+	a := &fakeAgent{sent: map[string][]agentapi.Message{
 		"rabbitmq": {{Topic: "orders/order.created", Value: `{"orderId":"o-1","items":3}`, From: "orders"}, {Topic: "reply", Value: `{}`, From: "shipping"}},
-		"sqs": {{Topic: "labels", Value: `{"orderId":"o-1","parcels":1}`, From: runtime.AgentName}, {Topic: "labels", Value: `{"orderId":"o-1","parcels":2}`, From: "shipping"},
+		"sqs": {{Topic: "labels", Value: `{"orderId":"o-1","parcels":1}`, From: agentapi.AgentName}, {Topic: "labels", Value: `{"orderId":"o-1","parcels":2}`, From: "shipping"},
 			{Topic: "labels", Value: `{"orderId":"o-2","parcels":2}`}},
 	}}
 	res, out := runWith(t, a, `@flow('x')

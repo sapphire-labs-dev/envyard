@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 )
 
@@ -49,10 +50,10 @@ func TestS3(t *testing.T) {
 		}
 		return w.Body.String()
 	}
-	objects := func(key string) []Object {
+	objects := func(key string) []agentapi.Object {
 		t.Helper()
-		var res ObjectsResult
-		if err := json.Unmarshal([]byte(call("/s3/objects", ObjectsRequest{"b-1", key})), &res); err != nil {
+		var res agentapi.ObjectsResult
+		if err := json.Unmarshal([]byte(call("/s3/objects", agentapi.ObjectsRequest{Bucket: "b-1", Key: key})), &res); err != nil {
 			t.Fatal(err)
 		}
 		return res.Objects
@@ -62,7 +63,7 @@ func TestS3(t *testing.T) {
 	service.S3 = a.S3
 	put := func(who *Agent, key, body string) {
 		t.Helper()
-		b, _ := json.Marshal(PutObject{Bucket: "b-1", Key: key, Body: body, ContentType: "text/csv", Headers: map[string]string{"X-Amz-Meta-Origin": "test"}})
+		b, _ := json.Marshal(agentapi.PutObject{Bucket: "b-1", Key: key, Body: body, ContentType: "text/csv", Headers: map[string]string{"X-Amz-Meta-Origin": "test"}})
 		w := httptest.NewRecorder()
 		who.Handler().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/s3/put", bytes.NewReader(b)))
 		if w.Code >= 300 {
@@ -70,11 +71,11 @@ func TestS3(t *testing.T) {
 		}
 	}
 
-	call("/s3/buckets", BucketsRequest{[]string{"b-1", "b-2"}})
-	call("/s3/buckets", BucketsRequest{[]string{"b-1", "b-2"}}) // again: nothing to do
-	call("/reset", ResetRequest{S3: true})
+	call("/s3/buckets", agentapi.BucketsRequest{Buckets: []string{"b-1", "b-2"}})
+	call("/s3/buckets", agentapi.BucketsRequest{Buckets: []string{"b-1", "b-2"}}) // again: nothing to do
+	call("/reset", agentapi.ResetRequest{S3: true})
 	put(service, "old/kept.csv", "x")
-	call("/s3/mark", BucketsRequest{[]string{"b-1"}})
+	call("/s3/mark", agentapi.BucketsRequest{Buckets: []string{"b-1"}})
 	if got := objects("*"); len(got) != 0 {
 		t.Fatalf("after the mark: %+v", got)
 	}
@@ -91,7 +92,7 @@ func TestS3(t *testing.T) {
 	if got := objects("old/kept.csv"); len(got) != 1 || got[0].Body != "changed" {
 		t.Errorf("overwritten: %+v", got)
 	}
-	call("/s3/mark", BucketsRequest{[]string{"b-1"}})
+	call("/s3/mark", agentapi.BucketsRequest{Buckets: []string{"b-1"}})
 	put(service, "out/1.csv", "a,b\n1,2\n")
 	if got := objects("*"); len(got) != 1 || got[0].Key != "out/1.csv" {
 		t.Errorf("written again with the same content: %+v", got)
@@ -100,7 +101,7 @@ func TestS3(t *testing.T) {
 	if got := objects("out/big"); len(got) != 1 || !strings.Contains(got[0].Error, "bytes") {
 		t.Errorf("big: %d", len(got))
 	}
-	call("/reset", ResetRequest{S3: true})
+	call("/reset", agentapi.ResetRequest{S3: true})
 	if got := objects("*"); len(got) != 0 {
 		t.Errorf("after the reset: %+v", got)
 	}

@@ -14,6 +14,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 	"github.com/sapphire-labs-dev/envyard/internal/mongojson"
 )
 
@@ -36,7 +37,7 @@ func mongoDB(rawURL string) (*mongo.Database, error) {
 }
 
 func (a *Agent) handleMongo(w http.ResponseWriter, r *http.Request) {
-	var req MongoRequest
+	var req agentapi.MongoRequest
 	if err := decode(r, &req); err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return
@@ -51,8 +52,8 @@ func (a *Agent) handleMongo(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-func mongoRun(ctx context.Context, req MongoRequest) (MongoResult, error) {
-	res := MongoResult{Documents: []json.RawMessage{}}
+func mongoRun(ctx context.Context, req agentapi.MongoRequest) (agentapi.MongoResult, error) {
+	res := agentapi.MongoResult{Documents: []json.RawMessage{}}
 	db, err := mongoDB(req.URL)
 	if err != nil {
 		return res, err

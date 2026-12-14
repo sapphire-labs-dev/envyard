@@ -17,6 +17,8 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
+
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 )
 
 // Agent runs inside the cluster: it performs scenario actions and reads what happened.
@@ -30,8 +32,8 @@ type Agent struct {
 	Rabbit string // AMQP URL; empty when the flow has no RabbitMQ
 	SQS    string // URL of the proxy in front of SQS; empty without one
 
-	Consul         string          // URL of Consul; empty when the flow has none
-	ConsulServices []ConsulService // those that others can find there
+	Consul         string                   // URL of Consul; empty when the flow has none
+	ConsulServices []agentapi.ConsulService // those that others can find there
 
 	listPods func(context.Context) ([]pod, error) // a field for the tests
 
@@ -102,7 +104,7 @@ func (a *Agent) Handler() http.Handler {
 }
 
 func fail(w http.ResponseWriter, status int, err error) {
-	writeJSON(w, status, ErrorBody{Error: err.Error()})
+	writeJSON(w, status, agentapi.ErrorBody{Error: err.Error()})
 }
 
 func decode(r *http.Request, v any) error {
@@ -110,7 +112,7 @@ func decode(r *http.Request, v any) error {
 }
 
 func (a *Agent) handleHTTP(w http.ResponseWriter, r *http.Request) {
-	var act HTTPAction
+	var act agentapi.HTTPAction
 	if err := decode(r, &act); err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return
@@ -161,7 +163,7 @@ func (a *Agent) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadGateway, fmt.Errorf("%s %s: the response has more than %d MB", act.Method, url, maxResponse>>20))
 		return
 	}
-	writeJSON(w, http.StatusOK, HTTPResult{Status: resp.StatusCode, Headers: flatten(resp.Header), Body: string(b)})
+	writeJSON(w, http.StatusOK, agentapi.HTTPResult{Status: resp.StatusCode, Headers: flatten(resp.Header), Body: string(b)})
 }
 
 func (a *Agent) client(opts ...kgo.Opt) (*kgo.Client, error) {
@@ -173,7 +175,7 @@ func (a *Agent) client(opts ...kgo.Opt) (*kgo.Client, error) {
 }
 
 func (a *Agent) handleProduce(w http.ResponseWriter, r *http.Request) {
-	var act ProduceAction
+	var act agentapi.ProduceAction
 	if err := decode(r, &act); err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return
@@ -233,7 +235,7 @@ func (a *Agent) offsets(ctx context.Context, topics []string,
 }
 
 func (a *Agent) handleMark(w http.ResponseWriter, r *http.Request) {
-	var req MarkRequest
+	var req agentapi.MarkRequest
 	if err := decode(r, &req); err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return
@@ -280,14 +282,14 @@ func (a *Agent) handleMessages(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadGateway, err)
 		return
 	}
-	msgs := []Message{}
+	msgs := []agentapi.Message{}
 	for _, rec := range recs {
 		value, err := a.decode(ctx, rec.Topic, rec.Value)
 		problem := ""
 		if err != nil {
 			problem = err.Error()
 		}
-		msgs = append(msgs, Message{Topic: rec.Topic, Partition: rec.Partition, Offset: rec.Offset,
+		msgs = append(msgs, agentapi.Message{Topic: rec.Topic, Partition: rec.Partition, Offset: rec.Offset,
 			Key: string(rec.Key), Value: value, Error: problem, Headers: headersText(rec.Headers), Time: rec.Timestamp})
 	}
 	a.mocks.tag(msgs)
@@ -368,7 +370,7 @@ func (a *Agent) handleRecords(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *Agent) handleClear(w http.ResponseWriter, r *http.Request) {
-	var req ClearRequest
+	var req agentapi.ClearRequest
 	if err := decode(r, &req); err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return
@@ -382,14 +384,14 @@ func (a *Agent) handleClear(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (a *Agent) proxyRecords(ctx context.Context, svc string) ([]Record, error) {
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://%s:%d/records", svc, AdminPort), nil)
+func (a *Agent) proxyRecords(ctx context.Context, svc string) ([]agentapi.Record, error) {
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://%s:%d/records", svc, agentapi.AdminPort), nil)
 	resp, err := a.http.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("proxy of %s: %w", svc, err)
 	}
 	defer resp.Body.Close()
-	var recs []Record
+	var recs []agentapi.Record
 	if err := json.NewDecoder(resp.Body).Decode(&recs); err != nil {
 		return nil, fmt.Errorf("proxy of %s: %w", svc, err)
 	}
@@ -397,7 +399,7 @@ func (a *Agent) proxyRecords(ctx context.Context, svc string) ([]Record, error) 
 }
 
 func (a *Agent) clearProxy(ctx context.Context, svc string) error {
-	req, _ := http.NewRequestWithContext(ctx, http.MethodDelete, fmt.Sprintf("http://%s:%d/records", svc, AdminPort), nil)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodDelete, fmt.Sprintf("http://%s:%d/records", svc, agentapi.AdminPort), nil)
 	resp, err := a.http.Do(req)
 	if err != nil {
 		return fmt.Errorf("proxy of %s: %w", svc, err)

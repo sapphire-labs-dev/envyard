@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 )
 
 const (
@@ -34,8 +36,8 @@ type Proxy struct {
 
 	mu      sync.Mutex
 	seq     int64
-	records []Record
-	stubs   []Stub
+	records []agentapi.Record
+	stubs   []agentapi.Stub
 }
 
 // NewProxy builds a proxy for target (e.g. http://orders-real:8080).
@@ -56,7 +58,7 @@ func (p *Proxy) Handler() http.Handler {
 	tr.DialContext = retryDial(10 * time.Second)
 	rp.Transport = tr
 	rp.ModifyResponse = func(resp *http.Response) error {
-		rec, _ := resp.Request.Context().Value(recordKey{}).(*Record)
+		rec, _ := resp.Request.Context().Value(recordKey{}).(*agentapi.Record)
 		if rec == nil {
 			return nil
 		}
@@ -77,7 +79,7 @@ func (p *Proxy) Handler() http.Handler {
 		return nil
 	}
 	rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		if rec, _ := r.Context().Value(recordKey{}).(*Record); rec != nil {
+		if rec, _ := r.Context().Value(recordKey{}).(*agentapi.Record); rec != nil {
 			rec.Status, rec.Error = http.StatusBadGateway, err.Error()
 			p.add(*rec)
 		}
@@ -99,7 +101,7 @@ func (p *Proxy) Handler() http.Handler {
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		r.ContentLength = int64(len(body))
 		host, _, _ := net.SplitHostPort(r.RemoteAddr)
-		rec := &Record{
+		rec := &agentapi.Record{
 			Time:        time.Now(),
 			Method:      r.Method,
 			Path:        r.URL.RequestURI(),
@@ -144,7 +146,7 @@ func (p *Proxy) AdminHandler() http.Handler {
 	mux.HandleFunc("GET /records", func(w http.ResponseWriter, r *http.Request) {
 		since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
 		p.mu.Lock()
-		out := make([]Record, 0, len(p.records))
+		out := make([]agentapi.Record, 0, len(p.records))
 		for _, rec := range p.records {
 			if rec.Seq > since {
 				out = append(out, rec)
@@ -154,9 +156,9 @@ func (p *Proxy) AdminHandler() http.Handler {
 		writeJSON(w, http.StatusOK, out)
 	})
 	mux.HandleFunc("PUT /stubs", func(w http.ResponseWriter, r *http.Request) {
-		var stubs []Stub
+		var stubs []agentapi.Stub
 		if err := json.NewDecoder(r.Body).Decode(&stubs); err != nil {
-			writeJSON(w, http.StatusBadRequest, ErrorBody{Error: err.Error()})
+			writeJSON(w, http.StatusBadRequest, agentapi.ErrorBody{Error: err.Error()})
 			return
 		}
 		p.mu.Lock()
@@ -174,32 +176,19 @@ func (p *Proxy) AdminHandler() http.Handler {
 }
 
 // stubFor returns the last stub matching the request (later Mock lines win).
-func (p *Proxy) stubFor(r *http.Request) (Stub, bool) {
+func (p *Proxy) stubFor(r *http.Request) (agentapi.Stub, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for i := len(p.stubs) - 1; i >= 0; i-- {
 		st := p.stubs[i]
-		if st.Method == r.Method && PathMatches(st.Path, r.URL.RequestURI()) {
+		if st.Method == r.Method && agentapi.PathMatches(st.Path, r.URL.RequestURI()) {
 			return st, true
 		}
 	}
-	return Stub{}, false
+	return agentapi.Stub{}, false
 }
 
-// PathMatches compares an expected path with an actual request URI; the query string only counts
-// when the expectation has one.
-func PathMatches(expected, actual string) bool {
-	if strings.Contains(expected, "?") {
-		return expected == actual
-	}
-	u, err := url.Parse(actual)
-	if err != nil {
-		return expected == actual
-	}
-	return u.Path == expected
-}
-
-func (p *Proxy) add(rec Record) {
+func (p *Proxy) add(rec agentapi.Record) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.seq++

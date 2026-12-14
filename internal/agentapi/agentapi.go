@@ -1,0 +1,40 @@
+// Package agentapi is what the CLI and the agent in the cluster say to each other: the messages of the HTTP API of the
+// agent and the formats that both read. It depends on nothing else, so the CLI does not carry the agent.
+package agentapi
+
+import "time"
+
+const (
+	// AdminPort is where each proxy serves its recordings.
+	AdminPort = 9901
+	// AgentPort is the agent's HTTP API.
+	AgentPort = 8080
+	// AgentName is the agent's Deployment/Service name.
+	AgentName = "envyard-agent"
+	// ImageName is the runtime image (proxy + agent).
+	ImageName = "envyard.local/runtime"
+)
+
+// ErrorBody is returned with non-2xx statuses by the agent and proxies.
+type ErrorBody struct {
+	Error string `json:"error"`
+}
+
+// ResetRequest cleans state without recreating anything.
+type ResetRequest struct {
+	Databases []string       `json:"databases,omitempty"` // URLs: every table or collection is emptied
+	S3        bool           `json:"s3,omitempty"`        // delete every object
+	Redis     string         `json:"redis,omitempty"`     // host:port: FLUSHALL
+	Kafka     bool           `json:"kafka"`               // wait until every consumer group has no lag
+	RabbitMQ  []string       `json:"rabbitmq,omitempty"`  // queues to purge
+	SQS       bool           `json:"sqs,omitempty"`       // purge every queue
+	Consul    *ConsulRequest `json:"consul,omitempty"`    // back to these keys
+}
+
+// ReachRequest waits until these host:port take connections.
+type ReachRequest struct {
+	Addresses []string `json:"addresses"`
+}
+
+// ResetTimeout is for the messages that wait, and then again for all the rest.
+const ResetTimeout = 30 * time.Second

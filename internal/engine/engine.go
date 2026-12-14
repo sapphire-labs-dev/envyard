@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 	"github.com/sapphire-labs-dev/envyard/internal/execx"
 	"github.com/sapphire-labs-dev/envyard/internal/flowyard"
 	"github.com/sapphire-labs-dev/envyard/internal/infra"
@@ -24,7 +25,6 @@ import (
 	"github.com/sapphire-labs-dev/envyard/internal/plan"
 	"github.com/sapphire-labs-dev/envyard/internal/render"
 	"github.com/sapphire-labs-dev/envyard/internal/runner"
-	"github.com/sapphire-labs-dev/envyard/internal/runtime"
 	"github.com/sapphire-labs-dev/envyard/internal/secret"
 )
 
@@ -436,7 +436,7 @@ func (e *Engine) definitions(lw *model.LoadedWorkspace, agent *runner.AgentClien
 		if err != nil {
 			return err
 		}
-		d, err := runtime.ParseDefinitions(b)
+		d, err := agentapi.ParseDefinitions(b)
 		if err == nil {
 			err = agent.CreateDefinitions(*d)
 		}
@@ -461,7 +461,7 @@ func (e *Engine) scripts(lw *model.LoadedWorkspace, agent *runner.AgentClient, p
 		for _, f := range req.Scripts {
 			b, err := os.ReadFile(svc.Resolve(f))
 			if err == nil {
-				_, err = agent.SQL(runtime.SQLRequest{URL: db.URL(s.Name, name), SQL: string(b), Script: true})
+				_, err = agent.SQL(agentapi.SQLRequest{URL: db.URL(s.Name, name), SQL: string(b), Script: true})
 			}
 			if err != nil {
 				return model.Errorf("%s: %s: %v", s.Name, f, err)
@@ -526,7 +526,7 @@ func (e *Engine) prepare(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Pl
 	if _, ok := p.Infra[model.Consul]; ok {
 		kv, err := e.consulKV(lw, p)
 		if err == nil {
-			err = agent.SetUpConsul(runtime.ConsulRequest{KV: kv})
+			err = agent.SetUpConsul(agentapi.ConsulRequest{KV: kv})
 		}
 		if err != nil {
 			return err
@@ -565,9 +565,9 @@ func (e *Engine) consumers(cl execx.Cluster, agent *runner.AgentClient, p *plan.
 	if len(p.Consumers) == 0 {
 		return nil
 	}
-	want := map[string][]runtime.Consumer{}
+	want := map[string][]agentapi.Consumer{}
 	for _, c := range p.Consumers {
-		want[c.From.Broker] = append(want[c.From.Broker], runtime.Consumer{Service: c.Service, Topic: c.From.Name})
+		want[c.From.Broker] = append(want[c.From.Broker], agentapi.Consumer{Service: c.Service, Topic: c.From.Name})
 	}
 	fmt.Fprintln(e.out(), "  waiting for the consumers")
 	start := time.Now()
@@ -873,7 +873,7 @@ func (e *Engine) run(lw *model.LoadedWorkspace, fl *flowyard.Flow, p *plan.Plan,
 			e.done(fl.Name, StageRun, err)
 			return runner.Result{}, err
 		}
-		clean.Consul = &runtime.ConsulRequest{KV: kv}
+		clean.Consul = &agentapi.ConsulRequest{KV: kv}
 	}
 	r := &runner.Runner{Brokers: brokers, LW: lw, Agent: agent, Out: e.out(),
 		Recorded: recorded, Workers: workers, ResetAll: reset, Reset: clean,
@@ -900,7 +900,7 @@ func addresses(lw *model.LoadedWorkspace, p *plan.Plan) []string {
 	for _, s := range p.Services {
 		if m := lw.MustService(s.Name).Manifest; !m.Worker {
 			out = append(out, fmt.Sprintf("%s:%d", s.Name, m.Port), fmt.Sprintf("%s-real:%d", s.Name, m.Port),
-				fmt.Sprintf("%s:%d", s.Name, runtime.AdminPort))
+				fmt.Sprintf("%s:%d", s.Name, agentapi.AdminPort))
 		}
 	}
 	return append(out, infraAddresses(lw, p)...)
@@ -939,8 +939,8 @@ func (e *Engine) saveLogs(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.P
 }
 
 // ResetFor lists what a reset cleans in this plan: every database, S3, Redis, the queues and the Kafka consumers' lag.
-func ResetFor(p *plan.Plan) runtime.ResetRequest {
-	var req runtime.ResetRequest
+func ResetFor(p *plan.Plan) agentapi.ResetRequest {
+	var req agentapi.ResetRequest
 	for _, name := range infra.Databases(infra.AnyLanguage) {
 		c, _ := infra.Find(name)
 		for _, db := range p.Infra[name] {
