@@ -2,6 +2,7 @@
 package runner
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -66,6 +67,8 @@ const (
 	Running Status = "running"
 	Passed  Status = "passed"
 	Failed  Status = "failed"
+	// Cancelled is neither: the run ended before it was known.
+	Cancelled Status = "cancelled"
 )
 
 // Progress is a live update: a scenario (Line 0, Role "scenario") or one of its lines changed status.
@@ -132,8 +135,9 @@ func (r *Result) Add(o Result) {
 	r.Cases = append(r.Cases, o.Cases...)
 }
 
-// RunFlow executes every scenario of the flow; hooks of a file apply to that file's scenarios.
-func (r *Runner) RunFlow(fl *flowyard.Flow) Result {
+// RunFlow executes every scenario of the flow; hooks of a file apply to that file's scenarios. When ctx ends, the
+// scenario that runs and those after it are not in the result.
+func (r *Runner) RunFlow(ctx context.Context, fl *flowyard.Flow) Result {
 	if r.Poll == 0 {
 		r.Poll = 500 * time.Millisecond
 	}
@@ -154,6 +158,9 @@ func (r *Runner) RunFlow(fl *flowyard.Flow) Result {
 			hookErr = r.hooks("Before Flow", f.BeforeFlow, f.Timeout)
 		}
 		for i := range f.Scenarios {
+			if ctx.Err() != nil {
+				return res
+			}
 			s := &f.Scenarios[i]
 			start := time.Now()
 			c := Case{Flow: fl.Name, File: f.Path, Name: s.Name, Line: s.Line}
@@ -161,7 +168,12 @@ func (r *Runner) RunFlow(fl *flowyard.Flow) Result {
 			if hookErr != nil {
 				c.Failures = []string{"Before Flow failed: " + hookErr.Error()}
 			} else {
-				c.Failures = r.scenario(f, s, topics, buckets, &c)
+				c.Failures = r.scenario(ctx, f, s, topics, buckets, &c)
+			}
+			if ctx.Err() != nil { // its failures only say so
+				r.progress(&c, 0, "scenario", Cancelled, "")
+				fmt.Fprintf(r.Out, "  CANCELLED  %s\n", s.Name)
+				return res
 			}
 			c.Duration = time.Since(start)
 			errs := c.Failures
@@ -179,9 +191,15 @@ func (r *Runner) RunFlow(fl *flowyard.Flow) Result {
 			}
 		}
 	}
-	// leave no stubs behind for whoever uses the environment next
-	_ = r.installStubs(nil)
+	r.RemoveStubs(r.Agent)
 	return res
+}
+
+// RemoveStubs leaves no Mock answers behind for whoever uses the environment next. RunFlow does it, unless its context
+// ends: then it takes an agent that can still be asked.
+func (r *Runner) RemoveStubs(agent Agent) {
+	r.Agent = agent
+	_ = r.installStubs(nil)
 }
 
 func (r *Runner) fail(s *flowyard.Scenario, errs []string) {
@@ -378,7 +396,7 @@ func (r *Runner) act(st flowyard.Step, timeout time.Duration) (*agentapi.HTTPRes
 }
 
 // scenario runs reset, stubs, hooks, the trigger and the checks; it returns the failures.
-func (r *Runner) scenario(f *flowyard.File, s *flowyard.Scenario, topics, buckets []string, c *Case) []string {
+func (r *Runner) scenario(ctx context.Context, f *flowyard.File, s *flowyard.Scenario, topics, buckets []string, c *Case) []string {
 	if s.Reset || r.ResetAll {
 		if err := r.Agent.Reset(r.Reset); err != nil {
 			return []string{"reset: " + err.Error()}
@@ -505,10 +523,16 @@ func (r *Runner) scenario(f *flowyard.File, s *flowyard.Scenario, topics, bucket
 		}
 		now := time.Now()
 		waiting := len(pending) - len(final)
+		if ctx.Err() != nil {
+			return []string{ctx.Err().Error()}
+		}
 		if whenErr != nil || now.After(deadline) || (waiting == 0 && (len(watching) == 0 || now.After(settle))) {
 			break
 		}
-		time.Sleep(r.Poll)
+		select {
+		case <-ctx.Done():
+		case <-time.After(r.Poll):
+		}
 	}
 
 	var errs []string

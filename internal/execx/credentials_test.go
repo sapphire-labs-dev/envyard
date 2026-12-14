@@ -65,7 +65,7 @@ func TestDockerLogins(t *testing.T) {
 	auth := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
 	useDockerConfig(t, fmt.Sprintf(`{"auths": {"ghcr.io": {"auth": %q}, "https://index.docker.io/v1/": {"auth": %q}, "helped.io": {}, "other.io": {"auth": %q}},
 		"credHelpers": {"helped.io": "fake", "unknown.io": "fake"}}`, auth("me:a:b"), auth("hub:h"), auth("x:y")))
-	got, err := DockerLogins([]string{"ghcr.io", "docker.io", "helped.io", "unknown.io", "nowhere.io"})
+	got, err := (Docker{}).Logins([]string{"ghcr.io", "docker.io", "helped.io", "unknown.io", "nowhere.io"})
 	want := map[string]Login{"ghcr.io": {"me", "a:b"}, "docker.io": {"hub", "h"}, "helped.io": {"u", "from-helper"}}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Errorf("got %d logins, %v", len(got), err)
@@ -75,26 +75,26 @@ func TestDockerLogins(t *testing.T) {
 	}
 
 	useDockerConfig(t, `{"credsStore": "fake"}`)
-	if got, err := DockerLogins([]string{"helped.io", "acme.azurecr.io", "nowhere.io"}); err != nil || len(got) != 2 ||
+	if got, err := (Docker{}).Logins([]string{"helped.io", "acme.azurecr.io", "nowhere.io"}); err != nil || len(got) != 2 ||
 		got["acme.azurecr.io"] != (Login{"00000000-0000-0000-0000-000000000000", "t"}) {
 		t.Errorf("store: %d logins, %v", len(got), err)
 	}
-	if _, err := DockerLogins([]string{"token.io"}); err == nil || !strings.Contains(err.Error(), "identity token") {
+	if _, err := (Docker{}).Logins([]string{"token.io"}); err == nil || !strings.Contains(err.Error(), "identity token") {
 		t.Errorf("identity token: %v", err)
 	}
 	useDockerConfig(t, `{"credsStore": "not-installed"}`)
-	if _, err := DockerLogins([]string{"x.io"}); err == nil || !strings.Contains(err.Error(), "docker-credential-not-installed") {
+	if _, err := (Docker{}).Logins([]string{"x.io"}); err == nil || !strings.Contains(err.Error(), "docker-credential-not-installed") {
 		t.Errorf("missing helper: %v", err)
 	}
 	if store := defaultStore(); store != "" { // without a configuration, docker uses the store of the system
 		installHelper(t, store)
 		t.Setenv("DOCKER_CONFIG", t.TempDir())
-		if got, err := DockerLogins([]string{"helped.io"}); err != nil || len(got) != 1 {
+		if got, err := (Docker{}).Logins([]string{"helped.io"}); err != nil || len(got) != 1 {
 			t.Errorf("default store: %d logins, %v", len(got), err)
 		}
 	}
 	t.Setenv("DOCKER_CONFIG", t.TempDir())
-	if got, err := DockerLogins([]string{"x.io"}); err != nil || len(got) != 0 {
+	if got, err := (Docker{}).Logins([]string{"x.io"}); err != nil || len(got) != 0 {
 		t.Errorf("no configuration: %d %v", len(got), err)
 	}
 }

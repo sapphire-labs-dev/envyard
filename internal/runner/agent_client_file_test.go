@@ -32,7 +32,7 @@ func TestPutFile(t *testing.T) {
 	}))
 	defer srv.Close()
 	put := func() error {
-		return NewAgentClient(srv.URL).PutFile(agentapi.PutObject{Bucket: "b", Key: "in/1 é&+.bin", Headers: map[string]string{"a": "b"}}, file)
+		return NewAgentClient(t.Context(), srv.URL).PutFile(agentapi.PutObject{Bucket: "b", Key: "in/1 é&+.bin", Headers: map[string]string{"a": "b"}}, file)
 	}
 	if err := put(); err != nil {
 		t.Fatal(err)

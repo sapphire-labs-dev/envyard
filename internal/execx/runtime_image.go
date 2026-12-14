@@ -2,10 +2,10 @@ package execx
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
 	"slices"
@@ -22,17 +22,17 @@ const runtimeDockerfile = "FROM gcr.io/distroless/static-debian12:nonroot\n" +
 	"COPY envyard-runtime /envyard-runtime\n" +
 	"ENTRYPOINT [\"/envyard-runtime\"]\n"
 
-// BuildRuntimeImage builds the proxy/agent image (envyard.local/runtime:<version>) with the program that comes inside a
+// BuildRuntime builds the proxy/agent image (envyard.local/runtime:<version>) with the program that comes inside a
 // released binary, or else with one compiled from the Envyard source tree.
-func BuildRuntimeImage(version string) (string, error) {
-	program, err := runtimeProgram(dockerArch())
+func (d Docker) BuildRuntime(ctx context.Context, version string) (string, error) {
+	program, err := d.runtimeProgram(ctx, dockerArch(ctx))
 	if err != nil {
 		return "", err
 	}
 	// Tag by content: a changed runtime gets a new tag, so its pods roll; an unchanged one is built once.
 	sum := sha256.Sum256(append(slices.Clone(program), runtimeDockerfile...))
 	image := fmt.Sprintf("%s:%s-%x", agentapi.ImageName, version, sum[:6])
-	if _, ok := Capture("docker", "image", "inspect", image); ok {
+	if _, ok := Capture(ctx, "docker", "image", "inspect", image); ok {
 		return image, nil
 	}
 	tmp, err := os.MkdirTemp("", "envyard-runtime-")
@@ -46,17 +46,17 @@ func BuildRuntimeImage(version string) (string, error) {
 	if err := os.WriteFile(filepath.Join(tmp, "envyard-runtime"), program, 0o755); err != nil {
 		return "", err
 	}
-	return image, Run(tmp, "docker", "build", "-q", "-t", image, ".")
+	return image, run(ctx, d.Out, tmp, "docker", "build", "-q", "-t", image, ".")
 }
 
 // runtimeProgram is envyard-runtime for Linux on an architecture.
-func runtimeProgram(arch string) ([]byte, error) {
+func (d Docker) runtimeProgram(ctx context.Context, arch string) ([]byte, error) {
 	program, released, err := embedded.Runtime()
 	if err != nil {
 		return nil, model.Errorf("this envyard is damaged; download it again: %v", err)
 	}
 	if !released {
-		return compileRuntime(arch)
+		return d.compileRuntime(ctx, arch)
 	}
 	if arch != goruntime.GOARCH {
 		return nil, model.Errorf("this envyard is for %s and Docker runs on %s: download the one for %s", goruntime.GOARCH, arch, arch)
@@ -64,7 +64,7 @@ func runtimeProgram(arch string) ([]byte, error) {
 	return program, nil
 }
 
-func compileRuntime(arch string) ([]byte, error) {
+func (d Docker) compileRuntime(ctx context.Context, arch string) ([]byte, error) {
 	root := sourceRoot()
 	if root == "" {
 		return nil, model.Errorf("this envyard was built from the sources and they are not here: keep it inside its checkout, or use a released one")
@@ -74,12 +74,12 @@ func compileRuntime(arch string) ([]byte, error) {
 		return nil, err
 	}
 	defer os.RemoveAll(tmp)
-	fmt.Fprintf(Out, "  building runtime (linux/%s) from %s\n", arch, root)
+	say(d.Out, "  building runtime (linux/%s) from %s", arch, root)
 	file := filepath.Join(tmp, "envyard-runtime")
-	cmd := exec.Command("go", "build", "-trimpath", "-ldflags", "-s -w", "-o", file, "./cmd/envyard-runtime")
+	cmd := command(ctx, "go", "build", "-trimpath", "-ldflags", "-s -w", "-o", file, "./cmd/envyard-runtime")
 	cmd.Dir = root
 	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH="+arch, "CGO_ENABLED=0")
-	cmd.Stdout, cmd.Stderr = Out, Out
+	cmd.Stdout, cmd.Stderr = d.Out, d.Out
 	if err := cmd.Run(); err != nil {
 		return nil, model.Errorf("cannot build the runtime (is Go installed?): %v", err)
 	}
@@ -123,8 +123,8 @@ func isModule(gomod string) bool {
 	return false
 }
 
-func dockerArch() string {
-	out, ok := Capture("docker", "info", "--format", "{{.Architecture}}")
+func dockerArch(ctx context.Context) string {
+	out, ok := Capture(ctx, "docker", "info", "--format", "{{.Architecture}}")
 	if ok && (strings.Contains(out, "aarch64") || strings.Contains(out, "arm64")) {
 		return "arm64"
 	}

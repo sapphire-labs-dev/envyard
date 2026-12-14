@@ -26,14 +26,18 @@ func (a *fakeAgent) CreateQueues(q []string) error  { return a.call("queues %v",
 func (a *fakeAgent) CreateDefinitions(d agentapi.Definitions) error {
 	return a.call("definitions %d", len(d.Queues))
 }
-func (a *fakeAgent) CreateTopics(t map[string]int) ([]string, error) { return nil, a.call("topics %v", t) }
+func (a *fakeAgent) CreateTopics(t map[string]int) ([]string, error) {
+	return nil, a.call("topics %v", t)
+}
 func (a *fakeAgent) RegisterSchema(topic string, _ agentapi.Schema) error {
 	if topic == "refused" {
 		return errors.New("409")
 	}
 	return a.call("schema %s", topic)
 }
-func (a *fakeAgent) SetUpConsul(r agentapi.ConsulRequest) error { return a.call("consul %s", r.KV["k"]) }
+func (a *fakeAgent) SetUpConsul(r agentapi.ConsulRequest) error {
+	return a.call("consul %s", r.KV["k"])
+}
 func (a *fakeAgent) SQL(r agentapi.SQLRequest) (agentapi.SQLResult, error) {
 	return agentapi.SQLResult{}, a.call("sql %s %s", r.URL, r.SQL)
 }

@@ -30,7 +30,7 @@ func TestFlowsThatCannotRunFailWithoutStoppingTheRest(t *testing.T) {
 			failed++
 		}
 	}}
-	res, _, err := e.Test(lw, cat, []string{"checkout", "orders"}, TestOptions{Plan: plan.Options{Local: []string{"notifications"}}})
+	res, _, err := e.Test(t.Context(), lw, cat, []string{"checkout", "orders"}, TestOptions{Plan: plan.Options{Local: []string{"notifications"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func TestFlowsThatCannotRunFailWithoutStoppingTheRest(t *testing.T) {
 		t.Errorf("output:\n%s", out.String())
 	}
 
-	if _, _, err := e.Test(lw, cat, []string{"nope"}, TestOptions{}); err == nil {
+	if _, _, err := e.Test(t.Context(), lw, cat, []string{"nope"}, TestOptions{}); err == nil {
 		t.Error("an unknown flow is a mistake in the command")
 	}
 }

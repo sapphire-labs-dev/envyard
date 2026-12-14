@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,8 +12,8 @@ import (
 	"github.com/sapphire-labs-dev/envyard/internal/engine"
 	"github.com/sapphire-labs-dev/envyard/internal/execx"
 	"github.com/sapphire-labs-dev/envyard/internal/flowyard"
-	"github.com/sapphire-labs-dev/envyard/internal/k8s"
 	"github.com/sapphire-labs-dev/envyard/internal/infra"
+	"github.com/sapphire-labs-dev/envyard/internal/k8s"
 	"github.com/sapphire-labs-dev/envyard/internal/load"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 	"github.com/sapphire-labs-dev/envyard/internal/plan"
@@ -75,9 +76,9 @@ func (f *planFlags) register(c *cobra.Command) {
 }
 
 // makePlan loads the workspace, finds the @flow in the .flowyard files (args, default: workspace dir) and slices.
-func (f *planFlags) makePlan(args []string) (*model.LoadedWorkspace, *plan.Plan, error) {
+func (f *planFlags) makePlan(ctx context.Context, args []string) (*model.LoadedWorkspace, *plan.Plan, error) {
 	f.useWorkingCopies()
-	lw, err := loadWorkspace()
+	lw, err := loadWorkspace(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -104,8 +105,8 @@ func validateCmd() *cobra.Command {
 		Use:     "validate",
 		GroupID: groupInspect,
 		Short:   "Validate the workspace and every service manifest",
-		RunE: func(*cobra.Command, []string) error {
-			lw, err := load.WorkspaceWith(workspaceFile, loadOpts)
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			lw, err := load.WorkspaceWith(cmd.Context(), workspaceFile, loadOpts)
 			if err != nil {
 				return err
 			}
@@ -134,8 +135,8 @@ func planCmd() *cobra.Command {
 		Example: `  envyard plan --flow checkout
   envyard plan --flow orders --with payments`,
 		Short: "Show what a flow needs: real services, mocks and infra (derived from its scenarios)",
-		RunE: func(_ *cobra.Command, args []string) error {
-			lw, p, err := f.makePlan(args)
+		RunE: func(cmd *cobra.Command, args []string) error {
+			lw, p, err := f.makePlan(cmd.Context(), args)
 			if err != nil {
 				return err
 			}
@@ -209,8 +210,8 @@ func renderCmd() *cobra.Command {
 		Use:     "render --flow <name> " + flowArgs,
 		GroupID: groupInspect,
 		Short:   "Write the Kubernetes manifests for a flow (no cluster needed)",
-		RunE: func(_ *cobra.Command, args []string) error {
-			lw, p, err := f.makePlan(args)
+		RunE: func(cmd *cobra.Command, args []string) error {
+			lw, p, err := f.makePlan(cmd.Context(), args)
 			if err != nil {
 				return err
 			}
@@ -247,24 +248,23 @@ func renderCmd() *cobra.Command {
 
 func upCmd() *cobra.Command {
 	var f planFlags
-	var timeout string
-	var skipBuild bool
+	var opt engine.DeployOptions
 	c := &cobra.Command{
 		Use:     "up --flow <name> " + flowArgs,
 		GroupID: groupRun,
 		Example: `  envyard up --flow checkout --local orders
   envyard up --flow checkout --local orders=../orders   # your working copy`,
 		Short: "Create/reuse the kind cluster, build local services, deploy the flow and wait",
-		RunE: func(_ *cobra.Command, args []string) error {
-			if err := requireTools(); err != nil {
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := requireTools(cmd.Context()); err != nil {
 				return err
 			}
-			lw, p, err := f.makePlan(args)
+			lw, p, err := f.makePlan(cmd.Context(), args)
 			if err != nil {
 				return err
 			}
 			printPlan(lw, p)
-			cl, resources, err := newEngine().Up(lw, p, skipBuild, timeout)
+			resources, err := newEngine().Up(cmd.Context(), lw, p, opt)
 			if err != nil {
 				return err
 			}
@@ -274,15 +274,20 @@ func upCmd() *cobra.Command {
 				fmt.Printf("  entrypoint %s -> http://localhost:%d\n", p.Entrypoint, lw.Workspace.Cluster.HostPort)
 			}
 			fmt.Printf("  other services: kubectl --context %s -n %s port-forward svc/<name> <localPort>:<port>\n",
-				cl.Context(), k8s.Namespace)
+				execx.Cluster{Name: lw.Workspace.Cluster.Name}.Context(), k8s.Namespace)
 			fmt.Println("  manifests:", resources)
 			return nil
 		},
 	}
 	f.register(c)
-	c.Flags().StringVar(&timeout, "timeout", "300s", "rollout timeout per deployment")
-	c.Flags().BoolVar(&skipBuild, "skip-build", false, "do not rebuild --local images (reuse what is in Docker)")
+	deployFlags(c, &opt)
 	return c
+}
+
+// deployFlags are the flags of the commands that deploy.
+func deployFlags(c *cobra.Command, opt *engine.DeployOptions) {
+	c.Flags().DurationVar(&opt.Timeout, "timeout", engine.DefaultTimeout, "rollout timeout per deployment")
+	c.Flags().BoolVar(&opt.SkipBuild, "skip-build", false, "do not rebuild --local images (reuse what is in Docker)")
 }
 
 func statusCmd() *cobra.Command {
@@ -290,13 +295,14 @@ func statusCmd() *cobra.Command {
 		Use:     "status",
 		GroupID: groupRun,
 		Short:   "Show the deployments, pods and services of the active flow",
-		RunE: func(*cobra.Command, []string) error {
+		RunE: func(cmd *cobra.Command, _ []string) error {
 			lw, err := load.File(workspaceFile)
 			if err != nil {
 				return err
 			}
-			cl := execx.Cluster{Name: lw.Workspace.Cluster.Name}
-			exists, err := cl.Exists()
+			ctx := cmd.Context()
+			cl := execx.Cluster{Name: lw.Workspace.Cluster.Name, Out: os.Stdout}
+			exists, err := cl.Exists(ctx)
 			if err != nil {
 				return err
 			}
@@ -304,12 +310,12 @@ func statusCmd() *cobra.Command {
 				fmt.Printf("cluster '%s' does not exist (run 'envyard up')\n", cl.Name)
 				return errSilent
 			}
-			flow := cl.ActiveFlow()
+			flow, _ := cl.Active(ctx)
 			if flow == "" {
 				flow = "(none)"
 			}
 			fmt.Println("active flow:", flow)
-			return cl.Status()
+			return cl.Status(ctx)
 		},
 	}
 }
@@ -319,12 +325,12 @@ func downCmd() *cobra.Command {
 		Use:     "down",
 		GroupID: groupRun,
 		Short:   "Delete the kind cluster (and everything in it)",
-		RunE: func(*cobra.Command, []string) error {
+		RunE: func(cmd *cobra.Command, _ []string) error {
 			lw, err := load.File(workspaceFile)
 			if err != nil {
 				return err
 			}
-			existed, err := newEngine().Down(lw)
+			existed, err := newEngine().Down(cmd.Context(), lw)
 			if err != nil {
 				return err
 			}
@@ -338,8 +344,8 @@ func downCmd() *cobra.Command {
 	}
 }
 
-func requireTools() error {
-	if p := engine.CheckTools(nil); len(p) > 0 {
+func requireTools(ctx context.Context) error {
+	if p := engine.CheckTools(ctx); len(p) > 0 {
 		return model.Errorf("%s (run 'envyard doctor')", strings.Join(p, "; "))
 	}
 	return nil

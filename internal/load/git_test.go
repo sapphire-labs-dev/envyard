@@ -90,7 +90,7 @@ func copyDir(t *testing.T, from, to string) {
 // check runs `envyard check` logic on the workspace's flows.
 func check(t *testing.T, wsFile string, opt load.Options) []string {
 	t.Helper()
-	lw, err := load.WorkspaceWith(wsFile, opt)
+	lw, err := load.WorkspaceWith(t.Context(), wsFile, opt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +113,7 @@ func check(t *testing.T, wsFile string, opt load.Options) []string {
 func TestGitCatalog(t *testing.T) {
 	wsFile, _ := gitWorkspace(t)
 
-	lw, err := load.WorkspaceWith(wsFile, load.Options{})
+	lw, err := load.WorkspaceWith(t.Context(), wsFile, load.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +134,7 @@ func TestGitCatalog(t *testing.T) {
 	if !strings.Contains(joined, "unknown field 'amount'") {
 		t.Fatalf("--ref payments=feature-x should break checkout:\n%s", joined)
 	}
-	lw, _ = load.WorkspaceWith(wsFile, load.Options{Refs: map[string]string{"payments": "feature-x"}})
+	lw, _ = load.WorkspaceWith(t.Context(), wsFile, load.Options{Refs: map[string]string{"payments": "feature-x"}})
 	if !strings.Contains(lw.Services["payments"].Source, "@ feature-x") {
 		t.Errorf("source = %q", lw.Services["payments"].Source)
 	}
@@ -143,7 +143,7 @@ func TestGitCatalog(t *testing.T) {
 // The UI reads the workspace while a run builds another ref of the same service.
 func TestARefDoesNotChangeTheFilesOfAnother(t *testing.T) {
 	wsFile, _ := gitWorkspace(t)
-	feature, err := load.WorkspaceWith(wsFile, load.Options{Refs: map[string]string{"payments": "feature-x"}})
+	feature, err := load.WorkspaceWith(t.Context(), wsFile, load.Options{Refs: map[string]string{"payments": "feature-x"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,17 +158,17 @@ func TestARefDoesNotChangeTheFilesOfAnother(t *testing.T) {
 
 func TestGitCatalogErrors(t *testing.T) {
 	wsFile, repos := gitWorkspace(t)
-	_, err := load.WorkspaceWith(wsFile, load.Options{Refs: map[string]string{"payments": "nope"}})
+	_, err := load.WorkspaceWith(t.Context(), wsFile, load.Options{Refs: map[string]string{"payments": "nope"}})
 	if err == nil || !strings.Contains(err.Error(), "unknown ref 'nope'") || !strings.Contains(err.Error(), "feature-x") {
 		t.Errorf("unknown ref: %v", err)
 	}
-	_, err = load.WorkspaceWith(wsFile, load.Options{Refs: map[string]string{"billing": "x"}})
+	_, err = load.WorkspaceWith(t.Context(), wsFile, load.Options{Refs: map[string]string{"billing": "x"}})
 	if err == nil || !strings.Contains(err.Error(), "not in the workspace catalog") {
 		t.Errorf("unknown service: %v", err)
 	}
 
 	// a working copy wins over the repo (e.g. uncommitted changes)
-	lw, err := load.WorkspaceWith(wsFile, load.Options{Paths: map[string]string{"orders": filepath.Join(repos, "orders")}})
+	lw, err := load.WorkspaceWith(t.Context(), wsFile, load.Options{Paths: map[string]string{"orders": filepath.Join(repos, "orders")}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -178,7 +178,7 @@ func TestGitCatalogErrors(t *testing.T) {
 }
 
 func TestRefOnPathService(t *testing.T) {
-	_, err := load.WorkspaceWith(filepath.Join("..", "..", "examples", "acme", "envyard-workspace.yaml"),
+	_, err := load.WorkspaceWith(t.Context(), filepath.Join("..", "..", "examples", "acme", "envyard-workspace.yaml"),
 		load.Options{Refs: map[string]string{"payments": "feature-x"}})
 	if err == nil || !strings.Contains(err.Error(), "not a git repo") {
 		t.Errorf("err = %v", err)

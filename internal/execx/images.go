@@ -1,8 +1,8 @@
 package execx
 
 import (
+	"context"
 	"encoding/json"
-	"fmt"
 	"slices"
 	"strings"
 )
@@ -12,17 +12,17 @@ import (
 const loadedFile = "/var/lib/envyard-images"
 
 // LoadImage copies an image from the local Docker daemon into the cluster, unless it is there already.
-func (c Cluster) LoadImage(image string) error {
-	id, ok := Capture("docker", "image", "inspect", "-f", "{{.Id}}", image)
-	if ok && slices.Contains(c.loaded(), record(image, id, c.nodeImages()[image])) {
-		fmt.Fprintf(Out, "  %s is in the cluster already\n", image)
+func (c Cluster) LoadImage(ctx context.Context, image string) error {
+	id, ok := Capture(ctx, "docker", "image", "inspect", "-f", "{{.Id}}", image)
+	if ok && slices.Contains(c.loaded(ctx), record(image, id, c.nodeImages(ctx)[image])) {
+		say(c.Out, "  %s is in the cluster already", image)
 		return nil
 	}
-	if err := Run("", "kind", "load", "docker-image", image, "--name", c.Name); err != nil {
+	if err := run(ctx, c.Out, "", "kind", "load", "docker-image", image, "--name", c.Name); err != nil {
 		return err
 	}
-	if inNode := c.nodeImages()[image]; ok && inNode != "" { // without this line it is only copied again
-		_, _ = Capture("docker", "exec", c.node(), "sh", "-c", `echo "$1" >> `+loadedFile, "sh", record(image, id, inNode))
+	if inNode := c.nodeImages(ctx)[image]; ok && inNode != "" { // without this line it is only copied again
+		_, _ = Capture(ctx, "docker", "exec", c.node(), "sh", "-c", `echo "$1" >> `+loadedFile, "sh", record(image, id, inNode))
 	}
 	return nil
 }
@@ -31,8 +31,8 @@ func (c Cluster) node() string { return c.Name + "-control-plane" }
 
 func record(image, id, inNode string) string { return image + " " + id + " " + inNode }
 
-func (c Cluster) loaded() []string {
-	out, ok := Capture("docker", "exec", c.node(), "cat", loadedFile)
+func (c Cluster) loaded(ctx context.Context) []string {
+	out, ok := Capture(ctx, "docker", "exec", c.node(), "cat", loadedFile)
 	if !ok {
 		return nil
 	}
@@ -40,8 +40,8 @@ func (c Cluster) loaded() []string {
 }
 
 // nodeImages are the images in the node: name -> id. It removes those it does not need when its disk is full.
-func (c Cluster) nodeImages() map[string]string {
-	out, ok := Capture("docker", "exec", c.node(), "crictl", "images", "-o", "json")
+func (c Cluster) nodeImages(ctx context.Context) map[string]string {
+	out, ok := Capture(ctx, "docker", "exec", c.node(), "crictl", "images", "-o", "json")
 	var list struct {
 		Images []struct {
 			ID       string   `json:"id"`

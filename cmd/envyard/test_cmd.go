@@ -12,8 +12,8 @@ import (
 
 func testCmd() *cobra.Command {
 	var f planFlags
-	var timeout string
-	var skipBuild, skipDeploy, reset bool
+	var deploy engine.DeployOptions
+	var skipDeploy, reset bool
 	var junit, reportFile string
 	c := &cobra.Command{
 		Use:     "test " + flowArgs,
@@ -26,8 +26,9 @@ func testCmd() *cobra.Command {
 		Long: "Deploy each @flow (or only --flow) and run its scenarios.\n" +
 			"Every real service runs behind a recording proxy; an in-cluster agent performs the actions,\n" +
 			"reads Kafka and collects what each service received, so the Then lines can be verified.",
-		RunE: func(_ *cobra.Command, args []string) error {
-			if err := requireTools(); err != nil {
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
+			if err := requireTools(ctx); err != nil {
 				return err
 			}
 			f.useWorkingCopies()
@@ -35,7 +36,7 @@ func testCmd() *cobra.Command {
 			if f.flow != "" {
 				only = []string{f.flow}
 			}
-			lw, cat, err := loadCatalog(args, only...)
+			lw, cat, err := loadCatalog(ctx, args, only...)
 			if err != nil {
 				return err
 			}
@@ -46,8 +47,8 @@ func testCmd() *cobra.Command {
 
 			eng := newEngine()
 			eng.OnPlan = printPlan
-			total, modes, err := eng.Test(lw, cat, names, engine.TestOptions{
-				Plan: f.options(), Timeout: timeout, SkipBuild: skipBuild, SkipDeploy: skipDeploy, Reset: reset})
+			total, modes, err := eng.Test(ctx, lw, cat, names, engine.TestOptions{
+				Plan: f.options(), Deploy: deploy, SkipDeploy: skipDeploy, Reset: reset})
 			if err != nil {
 				return err
 			}
@@ -77,8 +78,7 @@ func testCmd() *cobra.Command {
 	c.Flags().StringSliceVar(&f.with, "with", nil, "also run these services for real")
 	c.Flags().StringSliceVar(&f.mock, "mock", nil, "force these services to be mocked")
 	c.Flags().StringSliceVar(&f.tag, "tag", nil, tagHelp)
-	c.Flags().StringVar(&timeout, "timeout", "300s", "rollout timeout per deployment")
-	c.Flags().BoolVar(&skipBuild, "skip-build", false, "do not rebuild --local images (reuse what is in Docker)")
+	deployFlags(c, &deploy)
 	c.Flags().BoolVar(&skipDeploy, "skip-deploy", false, "run against what is already deployed (after 'up')")
 	c.Flags().BoolVar(&reset, "reset", false, "reset state before every scenario (as if each had @reset)")
 	c.Flags().StringVar(&junit, "junit", "", "write a JUnit XML report to this file")

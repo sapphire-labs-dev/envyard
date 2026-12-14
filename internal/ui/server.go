@@ -3,6 +3,7 @@
 package ui
 
 import (
+	"context"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -18,8 +19,6 @@ import (
 
 	"github.com/sapphire-labs-dev/envyard/internal/engine"
 	"github.com/sapphire-labs-dev/envyard/internal/execx"
-	"github.com/sapphire-labs-dev/envyard/internal/fetch"
-	"github.com/sapphire-labs-dev/envyard/internal/gitcache"
 	"github.com/sapphire-labs-dev/envyard/internal/load"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 	"github.com/sapphire-labs-dev/envyard/internal/plan"
@@ -40,6 +39,7 @@ type Config struct {
 type Server struct {
 	cfg     Config
 	history *history
+	sources load.Sources // what the map shows, and then the runs
 
 	mu     sync.Mutex
 	active *Run // one operation drives the cluster at a time
@@ -124,7 +124,7 @@ func (s *Server) info(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) workspace(w http.ResponseWriter, r *http.Request) {
-	_, _, v, err := s.loadAll(load.Options{Refs: refsFrom(r)})
+	_, _, v, err := s.loadAll(r.Context(), load.Options{Refs: refsFrom(r)})
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
@@ -135,7 +135,7 @@ func (s *Server) workspace(w http.ResponseWriter, r *http.Request) {
 // plan answers "what would run for real in this flow?" with the options of the run form.
 func (s *Server) plan(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	lw, cat, _, err := s.loadAll(load.Options{Refs: refsFrom(r)})
+	lw, cat, _, err := s.loadAll(r.Context(), load.Options{Refs: refsFrom(r)})
 	if err == nil && cat == nil {
 		err = model.Errorf("the workspace has errors; see the map")
 	}
@@ -157,19 +157,20 @@ func (s *Server) plan(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, engine.ViewOf(p))
 }
 
-func (s *Server) cluster(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) cluster(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	lw, err := load.File(s.cfg.WorkspaceFile) // the browser asks this all the time
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
 	cl := execx.Cluster{Name: lw.Workspace.Cluster.Name}
-	out := map[string]any{"name": cl.Name, "problems": engine.CheckTools(nil)}
-	if exists, err := cl.Exists(); err != nil {
-		out["exists"], out["problems"] = false, append(engine.CheckTools(nil), err.Error())
+	out := map[string]any{"name": cl.Name, "problems": engine.CheckTools(ctx)}
+	if exists, err := cl.Exists(ctx); err != nil {
+		out["exists"], out["problems"] = false, append(engine.CheckTools(ctx), err.Error())
 	} else if exists {
 		out["exists"] = true
-		out["activeFlow"] = cl.ActiveFlow()
+		out["activeFlow"], _ = cl.Active(ctx)
 	} else {
 		out["exists"] = false
 	}
@@ -301,13 +302,8 @@ func (s *Server) execute(run *Run) {
 		s.active = nil
 		s.mu.Unlock()
 	}()
-	prevOut, prevWarn := execx.Out, gitcache.Warnings
-	execx.Out, gitcache.Warnings, fetch.Warnings = run, run, run
-	defer func() { execx.Out, gitcache.Warnings, fetch.Warnings = prevOut, prevWarn, prevWarn }()
-	gitcache.NewRun()
-	fetch.NewRun()
-
-	err := s.operate(run)
+	s.sources.Refresh() // to test what is there now, not what the map shows
+	err := s.operate(context.Background(), run)
 	if err != nil {
 		fmt.Fprintf(run, "\nerror: %v\n", err)
 	}
@@ -320,21 +316,21 @@ func (s *Server) execute(run *Run) {
 	}
 }
 
-func (s *Server) operate(run *Run) (err error) {
+func (s *Server) operate(ctx context.Context, run *Run) (err error) {
 	defer func() { // a bug must not take the UI down
 		if p := recover(); p != nil {
 			err = fmt.Errorf("internal error: %v", p)
 		}
 	}()
 	req := run.Request
-	if problems := engine.CheckTools(nil); len(problems) > 0 {
+	if problems := engine.CheckTools(ctx); len(problems) > 0 {
 		return model.Errorf("%s (run 'envyard doctor')", strings.Join(problems, "; "))
 	}
 	var only []string
 	if req.Flow != "" {
 		only = []string{req.Flow}
 	}
-	lw, cat, v, err := s.loadAll(load.Options{Refs: req.Refs}, only...)
+	lw, cat, v, err := s.loadAll(ctx, load.Options{Refs: req.Refs, Warnings: run}, only...)
 	if err != nil {
 		return err
 	}
@@ -359,7 +355,7 @@ func (s *Server) operate(run *Run) (err error) {
 
 	switch req.Kind {
 	case "down":
-		existed, err := eng.Down(lw)
+		existed, err := eng.Down(ctx, lw)
 		if err == nil && !existed {
 			fmt.Fprintf(run, "cluster '%s' does not exist; nothing to do\n", lw.Workspace.Cluster.Name)
 		}
@@ -373,6 +369,7 @@ func (s *Server) operate(run *Run) (err error) {
 	if req.Flow != "" {
 		flows = []string{req.Flow}
 	}
+	deploy := engine.DeployOptions{Timeout: engine.DefaultTimeout, SkipBuild: req.SkipBuild}
 	if req.Kind == "up" {
 		fl, err := cat.Get(req.Flow)
 		if err != nil {
@@ -383,12 +380,11 @@ func (s *Server) operate(run *Run) (err error) {
 			return err
 		}
 		run.event(engine.Event{Type: "plan", Flow: fl.Name, Plan: engine.ViewOf(p)})
-		_, _, err = eng.Up(lw, p, req.SkipBuild, "300s")
+		_, err = eng.Up(ctx, lw, p, deploy)
 		return err
 	}
 
-	res, modes, err := eng.Test(lw, cat, flows, engine.TestOptions{Plan: popt, Timeout: "300s",
-		SkipBuild: req.SkipBuild, SkipDeploy: req.SkipDeploy, Reset: req.Reset})
+	res, modes, err := eng.Test(ctx, lw, cat, flows, engine.TestOptions{Plan: popt, Deploy: deploy, SkipDeploy: req.SkipDeploy, Reset: req.Reset})
 	for i := range res.Cases {
 		res.Cases[i].File = relPath(lw.Root(), res.Cases[i].File)
 	}

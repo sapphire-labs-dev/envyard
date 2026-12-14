@@ -3,6 +3,7 @@ package load
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -32,10 +33,28 @@ type Options struct {
 	// Paths reads services from a folder instead (a working copy): service -> path relative to the
 	// current directory.
 	Paths map[string]string
+	// Sources are shared by those who read the same repositories and contracts; nil: nobody else does.
+	Sources *Sources
+	// Warnings receives what is wrong but does not stop it, e.g. that a repository could not be fetched; nil: stderr.
+	Warnings io.Writer
+}
+
+// Sources are the git repositories and contracts that were fetched already: each one is fetched once, until Refresh.
+type Sources struct {
+	repos     gitcache.Cache
+	contracts fetch.Cache
+}
+
+// Refresh makes the next Workspace see what changed there.
+func (s *Sources) Refresh() {
+	s.repos.Refresh()
+	s.contracts.Refresh()
 }
 
 // Workspace reads a workspace file and every service manifest it references.
-func Workspace(file string) (*model.LoadedWorkspace, error) { return WorkspaceWith(file, Options{}) }
+func Workspace(file string) (*model.LoadedWorkspace, error) {
+	return WorkspaceWith(context.Background(), file, Options{})
+}
 
 // File reads only the workspace file, without its services: enough for what only needs the cluster.
 func File(file string) (*model.LoadedWorkspace, error) {
@@ -58,8 +77,15 @@ func File(file string) (*model.LoadedWorkspace, error) {
 	return &model.LoadedWorkspace{File: abs, Workspace: &ws, Services: map[string]*model.LoadedService{}}, nil
 }
 
-// WorkspaceWith reads a workspace, cloning git services into .envyard/repos and applying overrides.
-func WorkspaceWith(file string, opt Options) (*model.LoadedWorkspace, error) {
+// WorkspaceWith reads a workspace, cloning git services into .envyard/repos and applying overrides. The end of ctx also
+// stops fetching the contracts, which happens later, when they are needed.
+func WorkspaceWith(ctx context.Context, file string, opt Options) (*model.LoadedWorkspace, error) {
+	if opt.Sources == nil {
+		opt.Sources = &Sources{}
+	}
+	if opt.Warnings == nil {
+		opt.Warnings = os.Stderr
+	}
 	lw, err := File(file)
 	if err != nil {
 		return nil, err
@@ -72,11 +98,13 @@ func WorkspaceWith(file string, opt Options) (*model.LoadedWorkspace, error) {
 	}
 	var get func(id string) (string, error)
 	if ws.Contracts.Fetch != "" {
-		get = func(id string) (string, error) { return fetch.Get(lw.Root(), ws.Contracts, id) }
+		get = func(id string) (string, error) {
+			return opt.Sources.contracts.Get(ctx, opt.Warnings, lw.Root(), ws.Contracts, id)
+		}
 	}
 	for _, name := range model.SortedKeys(ws.Services) {
 		ref := ws.Services[name]
-		dir, source, fromPath, err := serviceDir(lw, name, ref, opt)
+		dir, source, fromPath, err := serviceDir(ctx, lw, name, ref, opt)
 		if err != nil {
 			return nil, err
 		}
@@ -98,7 +126,7 @@ func WorkspaceWith(file string, opt Options) (*model.LoadedWorkspace, error) {
 }
 
 // serviceDir finds the folder of a service: an override path, a git checkout, or a workspace path.
-func serviceDir(lw *model.LoadedWorkspace, name string, ref model.ServiceRef, opt Options) (dir, source string, fromPath bool, err error) {
+func serviceDir(ctx context.Context, lw *model.LoadedWorkspace, name string, ref model.ServiceRef, opt Options) (dir, source string, fromPath bool, err error) {
 	if p, ok := opt.Paths[name]; ok {
 		abs, err := filepath.Abs(p)
 		if err != nil {
@@ -126,7 +154,7 @@ func serviceDir(lw *model.LoadedWorkspace, name string, ref model.ServiceRef, op
 		if err != nil {
 			return "", "", false, err
 		}
-		co, err := gitcache.Get(gitcache.Dir(repos, name, want), ref.Repo, want)
+		co, err := opt.Sources.repos.Get(ctx, opt.Warnings, gitcache.Dir(repos, name, want), ref.Repo, want)
 		if err != nil {
 			return "", "", false, model.Errorf("services.%s: %v", name, err)
 		}

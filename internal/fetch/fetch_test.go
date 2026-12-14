@@ -35,18 +35,16 @@ func TestGet(t *testing.T) {
 	}))
 	defer srv.Close()
 	var warnings bytes.Buffer
-	old := Warnings
-	Warnings = &warnings
-	defer func() { Warnings = old }()
+	var c Cache
 
-	NewRun()
+	c.Refresh()
 	root := filepath.Join(t.TempDir(), "a folder") // quotes, an ampersand and a space must survive the shell
 	if err := os.Mkdir(root, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	command := `curl -sS -f -o {{file}} "` + srv.URL + `/{{id}}/content?a=1&b=2"`
 	get := func(id string) (string, error) {
-		path, err := Get(root, model.Contracts{Fetch: command, Limit: 5}, id)
+		path, err := c.Get(t.Context(), &warnings, root, model.Contracts{Fetch: command, Limit: 5}, id)
 		if err != nil {
 			return "", err
 		}
@@ -87,7 +85,7 @@ func TestGet(t *testing.T) {
 	}
 
 	down.Store(true)
-	NewRun()
+	c.Refresh()
 	if got, err := get("team/payments:3"); err != nil || got == "" || !strings.Contains(warnings.String(), "using the last copy") {
 		t.Errorf("offline: %q, %v, warnings %q", got, err, warnings.String())
 	}

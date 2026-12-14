@@ -35,27 +35,25 @@ const (
 // maxSize is for one contract: more than this is not a contract but a whole repository of them.
 var maxSize int64 = 5 << 20
 
-var (
+// validID keeps ids, which come from the repositories of other teams, from adding anything to the command.
+var validID = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._/:@=+-]*$`)
+
+// Cache remembers the contracts of a run: it fetches each one once, until Refresh.
+type Cache struct {
 	mu   sync.Mutex
-	done = map[string]result{} // by file: each contract is fetched once per run
-
-	// Warnings receives non-fatal problems (offline: using the last copy).
-	Warnings io.Writer = os.Stderr
-
-	// validID keeps ids, which come from the repositories of other teams, from adding anything to the command.
-	validID = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._/:@=+-]*$`)
-)
+	done map[string]result // by file
+}
 
 type result struct {
 	path string
 	err  error
 }
 
-// NewRun makes the next Get of each contract fetch it again (see gitcache.NewRun).
-func NewRun() {
-	mu.Lock()
-	defer mu.Unlock()
-	done = map[string]result{}
+// Refresh makes the next Get of each contract fetch it again.
+func (c *Cache) Refresh() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.done)
 }
 
 // CheckID tells whether an id can go in the command.
@@ -67,8 +65,9 @@ func CheckID(id string) error {
 }
 
 // Get runs the command for a contract, in the folder of the workspace, and returns the file with it. If the command
-// fails, it returns the copy of an earlier run, if there is one. It stops at from.Limit contracts per run.
-func Get(root string, from model.Contracts, id string) (string, error) {
+// fails, it returns the copy of an earlier run, if there is one. It stops at from.Limit contracts per run. What is wrong but
+// does not stop it goes to warnings.
+func (c *Cache) Get(ctx context.Context, warnings io.Writer, root string, from model.Contracts, id string) (string, error) {
 	command := from.Fetch
 	if err := CheckID(id); err != nil {
 		return "", err
@@ -78,27 +77,33 @@ func Get(root string, from model.Contracts, id string) (string, error) {
 	name := fmt.Sprintf("%.60s-%x", strings.NewReplacer("/", "_", ":", "_").Replace(id), sum[:6])
 	path := filepath.Join(root, ".envyard", "contracts", name)
 
-	mu.Lock()
-	defer mu.Unlock()
-	if r, ok := done[path]; ok {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if r, ok := c.done[path]; ok {
 		return r.path, r.err
 	}
-	if limit := cmp.Or(from.Limit, DefaultLimit); len(done) >= limit {
+	if limit := cmp.Or(from.Limit, DefaultLimit); len(c.done) >= limit {
 		return "", model.Errorf("contract:%s was not fetched: this run already fetched %d contracts (contracts.limit in the workspace)", id, limit)
 	}
 	r := result{path: path}
-	if err := run(root, command, id, name); err != nil {
+	if err := run(ctx, root, command, id, name); err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		if _, missing := os.Stat(path); missing != nil {
 			r = result{err: err}
 		} else {
-			fmt.Fprintf(Warnings, "warning: %v; using the last copy\n", err)
+			fmt.Fprintf(warnings, "warning: %v; using the last copy\n", err)
 		}
 	}
-	done[path] = r
+	if c.done == nil {
+		c.done = map[string]result{}
+	}
+	c.done[path] = r
 	return r.path, r.err
 }
 
-func run(root, command, id, name string) error {
+func run(ctx context.Context, root, command, id, name string) error {
 	dir, err := model.WorkDir(root, "contracts")
 	if err != nil {
 		return err
@@ -107,7 +112,7 @@ func run(root, command, id, name string) error {
 	defer os.Remove(tmp)
 	_ = os.Remove(tmp) // of a run that was interrupted
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	// relative, so that a workspace in a folder with spaces needs no quotes
 	line := strings.NewReplacer(ID, id, File, ".envyard/contracts/"+name+".new").Replace(command)

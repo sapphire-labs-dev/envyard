@@ -1,0 +1,319 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
+	"github.com/sapphire-labs-dev/envyard/internal/flowyard"
+	"github.com/sapphire-labs-dev/envyard/internal/infra"
+	"github.com/sapphire-labs-dev/envyard/internal/model"
+	"github.com/sapphire-labs-dev/envyard/internal/plan"
+	"github.com/sapphire-labs-dev/envyard/internal/runner"
+	"github.com/sapphire-labs-dev/envyard/internal/secret"
+)
+
+// TestOptions configures `test`.
+type TestOptions struct {
+	Plan       plan.Options
+	Deploy     DeployOptions
+	SkipDeploy bool
+	Reset      bool // reset before every scenario
+}
+
+// Test deploys each flow and runs its scenarios, one flow at a time. A flow that cannot be planned, deployed or
+// reached counts as failed (all its scenarios) and the next one runs; only a cluster that does not come up stops
+// everything, or ctx: then the result has what had finished by then. Modes (flow -> service -> mode) feed the reports.
+func (e *Engine) Test(ctx context.Context, lw *model.LoadedWorkspace, cat *flowyard.Catalog, flows []string, opt TestOptions) (runner.Result, map[string]map[string]string, error) {
+	total := runner.Result{}
+	modes := map[string]map[string]string{}
+	release, err := e.lock(lw)
+	if err != nil {
+		return total, modes, err
+	}
+	defer release()
+	for _, name := range flows {
+		fl, known := cat.Flows[name]
+		if !known {
+			_, err := cat.Get(name)
+			return total, modes, err
+		}
+		res, err := e.testFlow(ctx, lw, cat, name, opt, modes)
+		if ctx.Err() != nil {
+			total.Add(res)
+			e.hiding.Flush()
+			return total, modes, ErrCancelled
+		}
+		var down clusterError
+		if !errors.As(err, &down) {
+			err = e.hide(err)
+		}
+		if err != nil {
+			fmt.Fprintf(e.out(), "\nerror: flow '%s' did not run: %v\n", name, err)
+			res = e.notRun(fl, err)
+		}
+		total.Add(res)
+		e.hiding.Flush()
+		if errors.As(err, &down) {
+			return total, modes, err
+		}
+	}
+	return total, modes, nil
+}
+
+func (e *Engine) testFlow(ctx context.Context, lw *model.LoadedWorkspace, cat *flowyard.Catalog, name string, opt TestOptions,
+	modes map[string]map[string]string) (runner.Result, error) {
+	fl, err := cat.Get(name) // refuses flows with errors
+	if err != nil {
+		return runner.Result{}, err
+	}
+	p, err := PlanFor(lw, fl, opt.Plan)
+	if err != nil {
+		return runner.Result{}, err
+	}
+	if e.OnPlan != nil {
+		e.OnPlan(lw, p)
+	}
+	e.emit(Event{Type: "plan", Flow: fl.Name, Plan: ViewOf(p)})
+	modes[fl.Name] = map[string]string{}
+	for _, s := range p.Services {
+		modes[fl.Name][s.Name] = strings.Replace(s.Mode.String(), " (OpenAPI)", "", 1)
+	}
+	if e.secrets, err = secret.Read(fl.Secrets()); err != nil {
+		return runner.Result{}, err
+	}
+	env, err := secret.Read(envSecrets(lw, p))
+	if err != nil && !opt.SkipDeploy { // without a deploy they are only there to be hidden
+		return runner.Result{}, err
+	}
+	maps.Copy(e.secrets, env)
+	j := e.job(lw, p)
+	if !opt.SkipDeploy {
+		if _, err := j.deploy(ctx, opt.Deploy); err != nil {
+			if flow, _ := j.cl.Active(ctx); flow == p.Flow {
+				j.saveLogs(ctx)
+			}
+			return runner.Result{}, err
+		}
+	}
+	e.emit(Event{Type: "stage", Flow: fl.Name, Stage: StageRun, Status: runner.Running})
+	res, err := j.run(ctx, fl, opt.Reset)
+	failed := ended(ctx, err)
+	if failed == nil && res.Failed > 0 {
+		failed = fmt.Errorf("%d scenario(s) failed", res.Failed)
+	}
+	e.done(fl.Name, StageRun, failed)
+	return res, err
+}
+
+// notRun is the result of a flow whose scenarios could not run: all of them failed, for the same reason.
+func (e *Engine) notRun(fl *flowyard.Flow, err error) runner.Result {
+	var res runner.Result
+	add := func(file, name string, line int) {
+		msg := "the flow did not run: " + err.Error()
+		res.Failed++
+		res.Cases = append(res.Cases, runner.Case{Flow: fl.Name, File: file, Name: name, Line: line, Failures: []string{msg}})
+		e.emit(Event{Type: "progress", Flow: fl.Name, Progress: &runner.Progress{Flow: fl.Name, File: file, Scenario: name,
+			Role: "scenario", Status: runner.Failed, Msg: msg}})
+	}
+	for _, f := range fl.Files {
+		for _, s := range f.Scenarios {
+			add(f.Path, s.Name, s.Line)
+		}
+	}
+	if len(res.Cases) == 0 { // a file with errors may have none, but it did not pass
+		add("", "(no scenario)", 0)
+	}
+	return res
+}
+
+// run runs the scenarios of a flow that is deployed.
+func (j *job) run(ctx context.Context, fl *flowyard.Flow, reset bool) (runner.Result, error) {
+	fmt.Fprintf(j.out(), "\n==> running flow '%s'\n", fl.Name)
+	agent, stop, err := j.agent(ctx)
+	if err != nil {
+		return runner.Result{}, err
+	}
+	defer stop()
+	if err := agent.Reach(addresses(j.lw, j.p)); err != nil {
+		return runner.Result{}, err
+	}
+	if err := j.consumers(ctx, agent); err != nil {
+		return runner.Result{}, err
+	}
+	r, err := j.runner(agent, reset)
+	if err != nil {
+		return runner.Result{}, err
+	}
+	res := r.RunFlow(ctx, fl.WithSecrets(j.secrets))
+	for i := range res.Cases {
+		res.Cases[i].Hide(j.secrets.Hide)
+	}
+	if ctx.Err() != nil {
+		last, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		r.RemoveStubs(agent.WithContext(last))
+		return res, ErrCancelled
+	}
+	if res.Failed > 0 {
+		j.saveLogs(ctx)
+	}
+	return res, nil
+}
+
+// runner is what runs the scenarios, told what the flow has.
+func (j *job) runner(agent runner.Agent, reset bool) (*runner.Runner, error) {
+	clean, err := j.resetFor()
+	if err != nil {
+		return nil, err
+	}
+	r := &runner.Runner{LW: j.lw, Agent: agent, Out: j.out(), ResetAll: reset, Reset: clean,
+		Progress: func(pr runner.Progress) {
+			pr.Msg = j.secrets.Hide(pr.Msg)
+			j.emit(Event{Type: "progress", Flow: j.p.Flow, Progress: &pr})
+		}}
+	for _, s := range j.p.Services {
+		if j.lw.MustService(s.Name).Manifest.Worker {
+			r.Workers = append(r.Workers, s.Name)
+		} else {
+			r.Recorded = append(r.Recorded, s.Name) // every other service, real or mock, is behind a proxy
+		}
+	}
+	for _, b := range []string{model.RabbitMQ, model.SQS} {
+		if _, ok := j.p.Infra[b]; ok {
+			r.Brokers = append(r.Brokers, b)
+		}
+	}
+	return r, nil
+}
+
+// agent reaches the agent in the cluster, until stop.
+func (j *job) agent(ctx context.Context) (agent *runner.AgentClient, stop func(), err error) {
+	url, stop, err := j.cl.Forward(ctx, agentapi.AgentName, agentapi.AgentPort)
+	if err != nil {
+		return nil, nil, err
+	}
+	agent = runner.NewAgentClient(ctx, url)
+	if err := agent.WaitHealthy(15 * time.Second); err != nil {
+		stop()
+		return nil, nil, err
+	}
+	return agent, stop, nil
+}
+
+// consumersTimeout covers the session timeout of the usual Kafka clients (45s) plus the rebalances after it: that
+// is how long a partition may stay with a pod that stopped without leaving its group.
+const consumersTimeout = 2 * time.Minute
+
+func notName(r rune) bool { return r == ' ' || r == ',' || r == ':' }
+
+// consumers waits until the services read the topics they declare. It only warns: a service may read without
+// a consumer group, which Kafka does not show.
+func (j *job) consumers(ctx context.Context, agent *runner.AgentClient) error {
+	if len(j.p.Consumers) == 0 {
+		return nil
+	}
+	want := map[string][]agentapi.Consumer{}
+	for _, c := range j.p.Consumers {
+		want[c.From.Broker] = append(want[c.From.Broker], agentapi.Consumer{Service: c.Service, Topic: c.From.Name})
+	}
+	j.say("waiting for the consumers")
+	start := time.Now()
+	pending := func() ([]string, error) {
+		var out []string
+		for _, broker := range model.SortedKeys(want) {
+			some, err := agent.PendingConsumers(broker, want[broker])
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, some...)
+		}
+		return out, nil
+	}
+	left, err := runner.WaitConsumers(ctx, pending, consumersTimeout, 500*time.Millisecond)
+	if err != nil {
+		return err
+	}
+	if len(left) == 0 {
+		j.say("consumers ready after %.1fs", time.Since(start).Seconds())
+	}
+	for _, l := range left {
+		j.say("warning: after %s, %s; the scenarios may lose messages", consumersTimeout, l)
+	}
+	for _, s := range j.p.Services { // why they do not read is usually there
+		if !slices.ContainsFunc(left, func(l string) bool { return slices.Contains(strings.FieldsFunc(l, notName), s.Name) }) {
+			continue
+		}
+		if log := j.cl.ServiceLog(ctx, s.Name, 15); log != "" {
+			j.say("--- end of the log of %s ---\n%s", s.Name, log)
+		}
+	}
+	return nil
+}
+
+// addresses are the host:port of what a flow has in the cluster: the services, their proxies and the infrastructure.
+func addresses(lw *model.LoadedWorkspace, p *plan.Plan) []string {
+	var out []string
+	for _, s := range p.Services {
+		if m := lw.MustService(s.Name).Manifest; !m.Worker {
+			out = append(out, fmt.Sprintf("%s:%d", s.Name, m.Port), fmt.Sprintf("%s-real:%d", s.Name, m.Port),
+				fmt.Sprintf("%s:%d", s.Name, agentapi.AdminPort))
+		}
+	}
+	return append(out, infraAddresses(lw, p)...)
+}
+
+func infraAddresses(lw *model.LoadedWorkspace, p *plan.Plan) []string {
+	var out []string
+	for _, name := range model.SortedKeys(p.Infra) {
+		if c, err := infra.In(lw, name); err == nil {
+			o := c.Outputs("", "")
+			out = append(out, o["host"]+":"+o["port"])
+		}
+	}
+	return out
+}
+
+// saveLogs keeps the logs of the real services: the next flow deletes their pods.
+func (j *job) saveLogs(ctx context.Context) {
+	var names []string
+	for _, s := range j.p.Services {
+		if !s.Mode.IsMock() {
+			names = append(names, s.Name)
+		}
+	}
+	dir, err := j.work()
+	n := 0
+	if err == nil {
+		dir = filepath.Join(dir, "logs")
+		n, err = j.cl.SaveLogs(ctx, names, dir, j.secrets.Hide)
+	}
+	if err != nil {
+		j.say("warning: the logs of the services were not saved: %v", err)
+	} else if n > 0 {
+		fmt.Fprintf(j.out(), "\nlogs of the services: %s\n", dir)
+	}
+}
+
+// resetFor lists what a reset cleans in this plan.
+func (j *job) resetFor() (agentapi.ResetRequest, error) {
+	var req agentapi.ResetRequest
+	for _, name := range model.SortedKeys(j.p.Infra) {
+		c, err := infra.In(j.lw, name)
+		if err != nil {
+			return req, err
+		}
+		if r, ok := infra.As[infra.Resetter](c); ok {
+			if err := r.Reset(j.flowFor(name), &req); err != nil {
+				return req, err
+			}
+		}
+	}
+	return req, nil
+}

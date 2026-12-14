@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,8 +15,8 @@ import (
 
 // loadCatalog loads the workspace and every .flowyard under args (default: the workspace directory). With flows, only
 // their scenarios are checked, and only their contracts are fetched.
-func loadCatalog(args []string, flows ...string) (*model.LoadedWorkspace, *flowyard.Catalog, error) {
-	lw, err := loadWorkspace()
+func loadCatalog(ctx context.Context, args []string, flows ...string) (*model.LoadedWorkspace, *flowyard.Catalog, error) {
+	lw, err := loadWorkspace(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -42,8 +43,8 @@ func checkCmd() *cobra.Command {
 		Short: "Validate .flowyard scenarios against the catalog and the contracts (no cluster needed)",
 		Long: "Validate .flowyard scenarios against the catalog and the OpenAPI/AsyncAPI contracts.\n" +
 			"Without arguments, every *.flowyard under the workspace directory is checked.",
-		RunE: func(_ *cobra.Command, args []string) error {
-			lw, cat, err := loadCatalog(args)
+		RunE: func(cmd *cobra.Command, args []string) error {
+			lw, cat, err := loadCatalog(cmd.Context(), args)
 			if err != nil {
 				return err
 			}
@@ -76,8 +77,8 @@ func flowsCmd() *cobra.Command {
 		Use:     "flows " + flowArgs,
 		GroupID: groupInspect,
 		Short:   "List the flows found in .flowyard files and what each one needs for real",
-		RunE: func(_ *cobra.Command, args []string) error {
-			_, cat, err := loadCatalog(args)
+		RunE: func(cmd *cobra.Command, args []string) error {
+			_, cat, err := loadCatalog(cmd.Context(), args)
 			if err != nil {
 				return err
 			}

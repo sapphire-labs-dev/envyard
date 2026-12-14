@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -87,8 +88,8 @@ var (
 )
 
 // loadWorkspace loads and validates; prints warnings, fails on errors.
-func loadWorkspace() (*model.LoadedWorkspace, error) {
-	lw, err := load.WorkspaceWith(workspaceFile, loadOpts)
+func loadWorkspace(ctx context.Context) (*model.LoadedWorkspace, error) {
+	lw, err := load.WorkspaceWith(ctx, workspaceFile, loadOpts)
 	if err != nil {
 		return nil, err
 	}

@@ -1,9 +1,9 @@
 package execx
 
 import (
+	"context"
 	"fmt"
 	"net/http"
-	"os/exec"
 	"slices"
 	"strings"
 	"time"
@@ -53,29 +53,29 @@ func ImageHosts(images []string) []string {
 }
 
 // EnsureRegistry starts the local registry container if it is not running.
-func EnsureRegistry() error {
-	state, ok := Capture("docker", "inspect", "-f", "{{.State.Running}}", RegistryName)
+func (d Docker) EnsureRegistry(ctx context.Context) error {
+	state, ok := Capture(ctx, "docker", "inspect", "-f", "{{.State.Running}}", RegistryName)
 	switch {
 	case ok && strings.TrimSpace(state) == "true":
-		fmt.Fprintf(Out, "  local registry %s is running (%s)\n", RegistryName, RegistryHost)
+		say(d.Out, "  local registry %s is running (%s)", RegistryName, RegistryHost)
 		return nil
 	case ok:
-		return Run("", "docker", "start", RegistryName)
+		return run(ctx, d.Out, "", "docker", "start", RegistryName)
 	}
-	return Run("", "docker", "run", "-d", "--restart=always", "--name", RegistryName,
+	return run(ctx, d.Out, "", "docker", "run", "-d", "--restart=always", "--name", RegistryName,
 		"-p", fmt.Sprintf("127.0.0.1:%d:5000", RegistryPort), registryImage)
 }
 
 // RegistryRunning tells whether the local registry container is up.
-func RegistryRunning() bool {
-	state, ok := Capture("docker", "inspect", "-f", "{{.State.Running}}", RegistryName)
+func (Docker) RegistryRunning(ctx context.Context) bool {
+	state, ok := Capture(ctx, "docker", "inspect", "-f", "{{.State.Running}}", RegistryName)
 	return ok && strings.TrimSpace(state) == "true"
 }
 
 // RegistryHas tells whether the local registry has the image.
-func RegistryHas(image string) bool {
+func (Docker) RegistryHas(ctx context.Context, image string) bool {
 	_, path, tag := SplitImage(image)
-	req, _ := http.NewRequest(http.MethodHead, fmt.Sprintf("http://%s/v2/%s/manifests/%s", RegistryHost, path, tag), nil)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodHead, fmt.Sprintf("http://%s/v2/%s/manifests/%s", RegistryHost, path, tag), nil)
 	req.Header.Set("Accept", strings.Join([]string{
 		"application/vnd.oci.image.index.v1+json", "application/vnd.oci.image.manifest.v1+json",
 		"application/vnd.docker.distribution.manifest.list.v2+json", "application/vnd.docker.distribution.manifest.v2+json",
@@ -90,17 +90,17 @@ func RegistryHas(image string) bool {
 
 // UseRegistry connects the local registry to the cluster network and makes every node pull the given
 // hosts through it (falling back to the real host when the registry does not have an image).
-func (c Cluster) UseRegistry(hosts []string) error {
-	if out, ok := Capture("docker", "network", "connect", "kind", RegistryName); !ok && !strings.Contains(out, "already exists") {
+func (c Cluster) UseRegistry(ctx context.Context, hosts []string) error {
+	if out, ok := Capture(ctx, "docker", "network", "connect", "kind", RegistryName); !ok && !strings.Contains(out, "already exists") {
 		return model.Errorf("cannot connect %s to the kind network: %s", RegistryName, out)
 	}
-	nodes, ok := Capture("kind", "get", "nodes", "--name", c.Name)
+	nodes, ok := Capture(ctx, "kind", "get", "nodes", "--name", c.Name)
 	if !ok {
 		return model.Errorf("cannot list the nodes of %s: %s", c.Name, nodes)
 	}
 	mirror := fmt.Sprintf("http://%s:5000", RegistryName)
 	for _, node := range strings.Fields(nodes) {
-		if out, ok := Capture("docker", "exec", node, "grep", "-q", certsDir, "/etc/containerd/config.toml"); !ok {
+		if out, ok := Capture(ctx, "docker", "exec", node, "grep", "-q", certsDir, "/etc/containerd/config.toml"); !ok {
 			return model.Errorf("cluster '%s' was created without registry support (%s); "+
 				"recreate it: envyard down, then up/test again", c.Name, strings.TrimSpace(out))
 		}
@@ -111,13 +111,13 @@ func (c Cluster) UseRegistry(hosts []string) error {
 				toml = fmt.Sprintf("server = %q\n\n", "https://"+registryServer(h)) + toml
 			}
 			dir := certsDir + "/" + h
-			cmd := exec.Command("docker", "exec", "-i", node, "sh", "-c", fmt.Sprintf("mkdir -p '%s' && cat > '%s/hosts.toml'", dir, dir))
+			cmd := command(ctx, "docker", "exec", "-i", node, "sh", "-c", fmt.Sprintf("mkdir -p '%s' && cat > '%s/hosts.toml'", dir, dir))
 			cmd.Stdin = strings.NewReader(toml)
 			if out, err := cmd.CombinedOutput(); err != nil {
 				return model.Errorf("cannot configure the mirror of %s on %s: %v: %s", h, node, err, out)
 			}
 		}
-		fmt.Fprintf(Out, "  %s pulls %s through %s\n", node, strings.Join(hosts, ", "), RegistryName)
+		say(c.Out, "  %s pulls %s through %s", node, strings.Join(hosts, ", "), RegistryName)
 	}
 	return nil
 }

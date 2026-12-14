@@ -2,6 +2,7 @@ package ui
 
 import (
 	"cmp"
+	"context"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -89,8 +90,9 @@ type diagView struct {
 
 // loadAll loads the workspace and its .flowyard files. Validation problems are returned in the view (the
 // map is still useful with a broken scenario); only an unreadable workspace is an error.
-func (s *Server) loadAll(opt load.Options, flows ...string) (*model.LoadedWorkspace, *flowyard.Catalog, *workspaceView, error) {
-	lw, err := load.WorkspaceWith(s.cfg.WorkspaceFile, opt)
+func (s *Server) loadAll(ctx context.Context, opt load.Options, flows ...string) (*model.LoadedWorkspace, *flowyard.Catalog, *workspaceView, error) {
+	opt.Sources = &s.sources
+	lw, err := load.WorkspaceWith(ctx, s.cfg.WorkspaceFile, opt)
 	if err != nil {
 		return nil, nil, nil, err
 	}

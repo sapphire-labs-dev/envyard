@@ -24,11 +24,12 @@ func doctorCmd() *cobra.Command {
 			"  - optional tools (mvn, git), needed only by some features\n" +
 			"  - the workspace file and its scenarios\n" +
 			"  - the local registry and the kind cluster",
-		RunE: func(*cobra.Command, []string) error {
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			ctx := cmd.Context()
 			d := &checklist{}
 
 			d.section("Required tools")
-			problems := engine.CheckTools(nil)
+			problems := engine.CheckTools(ctx)
 			for _, t := range []string{"docker", "kind", "kubectl"} {
 				if p, ok := execx.Which(t); ok {
 					d.ok(t, p)
@@ -37,7 +38,7 @@ func doctorCmd() *cobra.Command {
 				}
 			}
 			if _, ok := execx.Which("docker"); ok {
-				if v, ok := execx.Capture("docker", "info", "--format", "{{.ServerVersion}}"); ok {
+				if v, ok := execx.Capture(ctx, "docker", "info", "--format", "{{.ServerVersion}}"); ok {
 					d.ok("docker daemon", "running, version "+v)
 				} else {
 					d.fail("docker daemon", "not running: start Docker Desktop (or the docker service)")
@@ -65,7 +66,7 @@ func doctorCmd() *cobra.Command {
 			}
 
 			d.section("Workspace")
-			lw, err := load.WorkspaceWith(workspaceFile, loadOpts)
+			lw, err := load.WorkspaceWith(ctx, workspaceFile, loadOpts)
 			if err != nil {
 				d.fail(workspaceFile, err.Error())
 			} else {
@@ -94,17 +95,17 @@ func doctorCmd() *cobra.Command {
 				if len(problems) == 0 {
 					d.section("Environment")
 					if lw.Workspace.Registry.Local {
-						if execx.RegistryRunning() {
+						if (execx.Docker{}).RegistryRunning(ctx) {
 							d.ok("registry", execx.RegistryName+" on "+execx.RegistryHost)
 						} else {
 							d.info("registry", "not running yet; it starts with 'envyard up' or 'test'")
 						}
 					}
 					cl := execx.Cluster{Name: lw.Workspace.Cluster.Name}
-					if exists, err := cl.Exists(); err != nil {
+					if exists, err := cl.Exists(ctx); err != nil {
 						d.fail("cluster", err.Error())
 					} else if exists {
-						flow := cl.ActiveFlow()
+						flow, _ := cl.Active(ctx)
 						if flow == "" {
 							flow = "no flow deployed"
 						} else {

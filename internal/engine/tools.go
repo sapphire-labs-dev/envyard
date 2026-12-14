@@ -1,8 +1,7 @@
 package engine
 
 import (
-	"fmt"
-	"io"
+	"context"
 
 	"github.com/sapphire-labs-dev/envyard/internal/execx"
 )
@@ -24,29 +23,17 @@ func InstallHint(tool string) string {
 	return ""
 }
 
-// CheckTools returns what is missing to drive a cluster (tools, a running Docker daemon). With a writer,
-// it also prints every check (`envyard doctor`).
-func CheckTools(w io.Writer) []string {
-	say := func(format string, a ...any) {
-		if w != nil {
-			fmt.Fprintf(w, format, a...)
-		}
-	}
+// CheckTools returns what is missing to drive a cluster: tools, or a running Docker daemon.
+func CheckTools(ctx context.Context) []string {
 	var problems []string
 	for _, t := range tools {
-		if p, ok := execx.Which(t[0]); ok {
-			say("  OK %s  %s\n", t[0], p)
-		} else {
+		if _, ok := execx.Which(t[0]); !ok {
 			problems = append(problems, t[0]+" not found")
-			say("  x %s not found -> %s\n", t[0], t[1])
 		}
 	}
 	if _, ok := execx.Which("docker"); ok {
-		if v, ok := execx.Capture("docker", "info", "--format", "{{.ServerVersion}}"); ok {
-			say("  OK docker daemon %s\n", v)
-		} else {
+		if _, ok := execx.Capture(ctx, "docker", "info", "--format", "{{.ServerVersion}}"); !ok {
 			problems = append(problems, "docker daemon is not running")
-			say("  x docker daemon is not running (start Docker Desktop)\n")
 		}
 	}
 	return problems

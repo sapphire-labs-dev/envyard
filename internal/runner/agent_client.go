@@ -1,7 +1,6 @@
 package runner
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -10,13 +9,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
-	"regexp"
 	"strings"
 	"time"
 
 	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
-	"github.com/sapphire-labs-dev/envyard/internal/k8s"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 )
 
@@ -24,11 +20,12 @@ import (
 type AgentClient struct {
 	Base string
 	http *http.Client
+	ctx  context.Context // of the run it is for: its calls end with it
 }
 
-// NewAgentClient points at base (e.g. http://127.0.0.1:54321).
-func NewAgentClient(base string) *AgentClient {
-	return &AgentClient{Base: strings.TrimRight(base, "/"), http: &http.Client{}}
+// NewAgentClient points at base (e.g. http://127.0.0.1:54321), for a run that ends with ctx.
+func NewAgentClient(ctx context.Context, base string) *AgentClient {
+	return &AgentClient{Base: strings.TrimRight(base, "/"), http: &http.Client{}, ctx: ctx}
 }
 
 // callTimeout is how long the agent has to answer, on top of what it was asked to wait for.
@@ -51,7 +48,7 @@ func (c *AgentClient) doFor(timeout time.Duration, method, path string, in, out 
 }
 
 func (c *AgentClient) send(timeout time.Duration, method, path string, body io.Reader, out any) error {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(c.ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, method, c.Base+path, body)
 	if err != nil {
@@ -154,7 +151,7 @@ func (c *AgentClient) PendingConsumers(broker string, consumers []agentapi.Consu
 // WaitConsumers waits until every consumer is reading its topic and returns those that are not by then.
 // Being ready for Kubernetes is not enough: a service joins its group seconds later, and one that starts at
 // the latest offset loses whatever is published before that.
-func WaitConsumers(pending func() ([]string, error), timeout, poll time.Duration) ([]string, error) {
+func WaitConsumers(ctx context.Context, pending func() ([]string, error), timeout, poll time.Duration) ([]string, error) {
 	deadline := time.Now().Add(timeout)
 	ready := 0
 	for {
@@ -173,7 +170,11 @@ func WaitConsumers(pending func() ([]string, error), timeout, poll time.Duration
 				return left, nil
 			}
 		}
-		time.Sleep(poll)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(poll):
+		}
 	}
 }
 
@@ -196,51 +197,19 @@ func (c *AgentClient) Clear(services []string) error {
 	return c.do(http.MethodPost, "/records/clear", agentapi.ClearRequest{Services: services}, nil)
 }
 
-var forwarding = regexp.MustCompile(`Forwarding from 127\.0\.0\.1:(\d+)`)
-
-// PortForward opens `kubectl port-forward` to the agent and returns its local URL and a stop function.
-func PortForward(kubeContext string) (string, func(), error) {
-	cmd := exec.Command("kubectl", "--context", kubeContext, "-n", k8s.Namespace,
-		"port-forward", "svc/"+agentapi.AgentName, fmt.Sprintf(":%d", agentapi.AgentPort))
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return "", nil, err
-	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return "", nil, model.Errorf("cannot start kubectl port-forward: %v", err)
-	}
-	stop := func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }
-
-	port := make(chan string, 1)
-	go func() {
-		sc := bufio.NewScanner(stdout)
-		for sc.Scan() {
-			if m := forwarding.FindStringSubmatch(sc.Text()); m != nil {
-				port <- m[1]
-			}
-		}
-	}()
-	select {
-	case p := <-port:
-		base := "http://127.0.0.1:" + p
-		if err := waitHealthy(base, 15*time.Second); err != nil {
-			stop()
-			return "", nil, err
-		}
-		return base, stop, nil
-	case <-time.After(20 * time.Second):
-		stop()
-		return "", nil, model.Errorf("kubectl port-forward to the agent did not start: %s", strings.TrimSpace(stderr.String()))
-	}
+// WithContext is the same agent for another context, as http.Request has it.
+func (c *AgentClient) WithContext(ctx context.Context) *AgentClient {
+	out := *c
+	out.ctx = ctx
+	return &out
 }
 
-func waitHealthy(base string, timeout time.Duration) error {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+// WaitHealthy waits until the agent answers.
+func (c *AgentClient) WaitHealthy(timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(c.ctx, timeout)
 	defer cancel()
 	for {
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, base+"/health", nil)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, c.Base+"/health", nil)
 		if resp, err := http.DefaultClient.Do(req); err == nil {
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
@@ -249,7 +218,7 @@ func waitHealthy(base string, timeout time.Duration) error {
 		}
 		select {
 		case <-ctx.Done():
-			return model.Errorf("agent at %s is not healthy", base)
+			return model.Errorf("agent at %s is not healthy", c.Base)
 		case <-time.After(300 * time.Millisecond):
 		}
 	}

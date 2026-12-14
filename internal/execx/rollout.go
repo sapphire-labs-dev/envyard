@@ -1,6 +1,7 @@
 package execx
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -122,14 +123,14 @@ func problemOf(p item) problem {
 
 // WaitRollouts waits until the deployments are ready. It gives up when the timeout passes without one more of them being
 // ready, or when one will not be by waiting more; the error has the end of its log.
-func (c Cluster) WaitRollouts(deployments []string, timeout time.Duration) error {
+func (c Cluster) WaitRollouts(ctx context.Context, deployments []string, timeout time.Duration) error {
 	start := time.Now()
 	progress := start
 	left := slices.Clone(deployments)
 	stuck := map[string]time.Time{}
 	before := map[string]int{} // restarts by the time the infrastructure was up
 	for {
-		items, err := c.rolloutItems()
+		items, err := c.rolloutItems(ctx)
 		if err != nil {
 			return err
 		}
@@ -142,7 +143,7 @@ func (c Cluster) WaitRollouts(deployments []string, timeout time.Duration) error
 			if ready(i) && slices.Contains(left, i.Metadata.Name) {
 				left = slices.DeleteFunc(left, func(d string) bool { return d == i.Metadata.Name })
 				progress = time.Now()
-				fmt.Fprintf(Out, "  %s is ready (%.0fs)\n", i.Metadata.Name, time.Since(start).Seconds())
+				say(c.Out, "  %s is ready (%.0fs)", i.Metadata.Name, time.Since(start).Seconds())
 			}
 		}
 		if len(left) == 0 {
@@ -168,7 +169,7 @@ func (c Cluster) WaitRollouts(deployments []string, timeout time.Duration) error
 			ofInfra := roles[d] == "infra"
 			crashing := p.restarts >= crashes && (ofInfra || (infraUp && p.restarts-before[d] >= crashesAfter))
 			if p.final || crashing || (p.stuck && time.Since(stuck[d]) > stuckFor) {
-				return c.notReady(d, pod, p, "")
+				return c.notReady(ctx, d, pod, p, "")
 			}
 		}
 		if late { // the infrastructure first: it may be the cause of the others
@@ -178,9 +179,13 @@ func (c Cluster) WaitRollouts(deployments []string, timeout time.Duration) error
 			if len(left) > 1 {
 				others = "; also not ready: " + strings.Join(left[1:], ", ")
 			}
-			return c.notReady(left[0], pod, problemOf(pod), fmt.Sprintf(" after %s%s", timeout, others))
+			return c.notReady(ctx, left[0], pod, problemOf(pod), fmt.Sprintf(" after %s%s", timeout, others))
 		}
-		time.Sleep(time.Second)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
 	}
 }
 
@@ -191,8 +196,8 @@ func b2i(b bool) int {
 	return 0
 }
 
-func (c Cluster) rolloutItems() ([]item, error) {
-	out, ok := c.kubectl("get", "deployments,pods", "-o", "json")
+func (c Cluster) rolloutItems(ctx context.Context) ([]item, error) {
+	out, ok := c.kubectl(ctx, "get", "deployments,pods", "-o", "json")
 	var list struct{ Items []item }
 	if err := json.Unmarshal([]byte(out), &list); !ok || err != nil {
 		return nil, model.Errorf("cannot see the state of the cluster %s: %s", c.Name, cut(out, 500))
@@ -201,8 +206,8 @@ func (c Cluster) rolloutItems() ([]item, error) {
 }
 
 // kubectl runs a command that only reads, without showing it.
-func (c Cluster) kubectl(args ...string) (string, bool) {
-	out, err := exec.Command("kubectl", append([]string{"--context", c.Context(), "-n", k8s.Namespace}, args...)...).Output()
+func (c Cluster) kubectl(ctx context.Context, args ...string) (string, bool) {
+	out, err := command(ctx, "kubectl", append([]string{"--context", c.Context(), "-n", k8s.Namespace}, args...)...).Output()
 	if exit := (*exec.ExitError)(nil); errors.As(err, &exit) {
 		return strings.TrimSpace(string(exit.Stderr)), false
 	}
@@ -210,7 +215,7 @@ func (c Cluster) kubectl(args ...string) (string, bool) {
 }
 
 // notReady says why a deployment is not ready, with the end of its log or, without one, what Kubernetes says of it.
-func (c Cluster) notReady(deployment string, pod item, p problem, when string) error {
+func (c Cluster) notReady(ctx context.Context, deployment string, pod item, p problem, when string) error {
 	name := pod.Metadata.Name
 	what := p.what
 	if what == "" {
@@ -220,26 +225,26 @@ func (c Cluster) notReady(deployment string, pod item, p problem, when string) e
 		return model.Errorf("%s is not ready%s: it has no pod", deployment, when)
 	}
 	msg := fmt.Sprintf("%s is not ready%s: %s", deployment, when, what)
-	if log := c.log(pod, logLines); log != "" {
+	if log := c.log(ctx, pod, logLines); log != "" {
 		return model.Errorf("%s\n--- end of its log ---\n%s", msg, log)
 	}
-	if events := c.events(name); events != "" {
+	if events := c.events(ctx, name); events != "" {
 		return model.Errorf("%s\n--- events ---\n%s", msg, events)
 	}
 	return model.Errorf("%s (its log is empty)", msg)
 }
 
 // log is the end of what a pod wrote; when its container has just started again, of what it wrote before that.
-func (c Cluster) log(pod item, lines int) string {
+func (c Cluster) log(ctx context.Context, pod item, lines int) string {
 	args := []string{"logs", pod.Metadata.Name, "--tail=400"}
 	for _, s := range pod.Status.ContainerStatuses {
 		if s.RestartCount > 0 && s.State.Waiting == nil && s.State.Terminated == nil {
-			if out := c.logs(append(args, "--previous")...); out != "" {
+			if out := c.logs(ctx, append(args, "--previous")...); out != "" {
 				return endOf(out, lines)
 			}
 		}
 	}
-	return endOf(c.logs(args...), lines)
+	return endOf(c.logs(ctx, args...), lines)
 }
 
 // stackFrame is a line of a Java stack trace that says where, not what.
@@ -252,8 +257,8 @@ func endOf(log string, lines int) string {
 }
 
 // logs is "" when there are none: the cluster keeps only those of the last containers.
-func (c Cluster) logs(args ...string) string {
-	out, ok := c.kubectl(args...)
+func (c Cluster) logs(ctx context.Context, args ...string) string {
+	out, ok := c.kubectl(ctx, args...)
 	if !ok || strings.HasPrefix(out, "unable to retrieve container logs") {
 		return ""
 	}
@@ -261,8 +266,8 @@ func (c Cluster) logs(args ...string) string {
 }
 
 // ServiceLog is the end of the log of a service of the flow.
-func (c Cluster) ServiceLog(service string, lines int) string {
-	items, err := c.rolloutItems()
+func (c Cluster) ServiceLog(ctx context.Context, service string, lines int) string {
+	items, err := c.rolloutItems(ctx)
 	if err != nil {
 		return ""
 	}
@@ -270,11 +275,11 @@ func (c Cluster) ServiceLog(service string, lines int) string {
 	if !ok {
 		return ""
 	}
-	return c.log(pod, lines)
+	return c.log(ctx, pod, lines)
 }
 
-func (c Cluster) events(pod string) string {
-	out, ok := c.kubectl("get", "events", "--field-selector", "type=Warning,involvedObject.name="+pod,
+func (c Cluster) events(ctx context.Context, pod string) string {
+	out, ok := c.kubectl(ctx, "get", "events", "--field-selector", "type=Warning,involvedObject.name="+pod,
 		"-o", `jsonpath={range .items[*]}{.reason}{": "}{.message}{"\n"}{end}`)
 	if !ok {
 		return ""
@@ -284,7 +289,7 @@ func (c Cluster) events(pod string) string {
 
 // SaveLogs writes the logs of the services, one file each, into dir, as hide leaves them. It returns how many it could
 // write.
-func (c Cluster) SaveLogs(services []string, dir string, hide func(string) string) (int, error) {
+func (c Cluster) SaveLogs(ctx context.Context, services []string, dir string, hide func(string) string) (int, error) {
 	if err := os.RemoveAll(dir); err != nil {
 		return 0, err
 	}
@@ -293,8 +298,8 @@ func (c Cluster) SaveLogs(services []string, dir string, hide func(string) strin
 	}
 	n := 0
 	for _, s := range services {
-		out := c.logs("logs", "deployment/"+s)
-		if before := c.logs("logs", "deployment/"+s, "--previous"); before != "" {
+		out := c.logs(ctx, "logs", "deployment/"+s)
+		if before := c.logs(ctx, "logs", "deployment/"+s, "--previous"); before != "" {
 			out = before + "\n--- it started again here ---\n" + out
 		}
 		if out == "" {

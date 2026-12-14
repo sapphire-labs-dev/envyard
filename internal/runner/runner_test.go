@@ -153,7 +153,7 @@ func runWith(t *testing.T, agent *fakeAgent, src string, setup func(*Runner)) (R
 	if setup != nil {
 		setup(r)
 	}
-	res := r.RunFlow(&flowyard.Flow{Name: f.Flow, Files: []*flowyard.File{f}})
+	res := r.RunFlow(t.Context(), &flowyard.Flow{Name: f.Flow, Files: []*flowyard.File{f}})
 	return res, out.String()
 }
 
@@ -406,11 +406,11 @@ func mustLoad(t *testing.T) *model.LoadedWorkspace {
 func TestWaitConsumers(t *testing.T) {
 	polls := 0
 	answers := [][]string{{"a"}, nil, {"a"}, nil, nil} // ready once is not enough: it may be rebalancing
-	left, err := WaitConsumers(func() ([]string, error) { polls++; return answers[polls-1], nil }, time.Minute, time.Millisecond)
+	left, err := WaitConsumers(t.Context(), func() ([]string, error) { polls++; return answers[polls-1], nil }, time.Minute, time.Millisecond)
 	if err != nil || left != nil || polls != 5 {
 		t.Errorf("left=%v err=%v polls=%d", left, err, polls)
 	}
-	left, err = WaitConsumers(func() ([]string, error) { return []string{"a"}, nil }, 5*time.Millisecond, time.Millisecond)
+	left, err = WaitConsumers(t.Context(), func() ([]string, error) { return []string{"a"}, nil }, 5*time.Millisecond, time.Millisecond)
 	if err != nil || len(left) != 1 {
 		t.Errorf("left=%v err=%v", left, err)
 	}

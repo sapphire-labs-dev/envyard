@@ -1,6 +1,7 @@
 package execx
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -45,9 +46,9 @@ func loginKey(host string) string {
 	return host
 }
 
-// DockerLogins finds the logins of this machine for some registry hosts, the way the docker command does: a helper
+// Logins finds the logins of this machine for some registry hosts, the way the docker command does: a helper
 // for the host, the credentials store or the configuration file. Hosts without a login are left out.
-func DockerLogins(hosts []string) (map[string]Login, error) {
+func (Docker) Logins(hosts []string) (map[string]Login, error) {
 	dir := os.Getenv("DOCKER_CONFIG")
 	if dir == "" {
 		home, err := os.UserHomeDir()
@@ -189,12 +190,12 @@ const (
 	ImageUnknown
 )
 
-// AskRegistry looks for an image in its own registry, with the docker logins of this machine. It does not pull it.
+// Ask looks for an image in its own registry, with the docker logins of this machine. It does not pull it.
 // The text is the answer of the registry when the status is ImageUnknown.
-func AskRegistry(image string) (ImageStatus, string) {
-	out, ok := Capture("docker", "buildx", "imagetools", "inspect", image)
+func (Docker) Ask(ctx context.Context, image string) (ImageStatus, string) {
+	out, ok := Capture(ctx, "docker", "buildx", "imagetools", "inspect", image)
 	if !ok && strings.Contains(out, "is not a docker command") { // no buildx: a command that tells less
-		out, ok = Capture("docker", "manifest", "inspect", image)
+		out, ok = Capture(ctx, "docker", "manifest", "inspect", image)
 	}
 	if ok {
 		return ImageFound, ""
