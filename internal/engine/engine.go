@@ -688,8 +688,8 @@ func (e *Engine) logins(lw *model.LoadedWorkspace, cl execx.Cluster, p *plan.Pla
 		}
 	}
 	for name := range p.Infra {
-		if own, ok := lw.Workspace.Infra[name]; ok {
-			images = append(images, own.Image)
+		if image := lw.Workspace.Infra[name].Image; image != "" {
+			images = append(images, image)
 		}
 	}
 	if len(images) == 0 {

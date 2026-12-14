@@ -5,6 +5,8 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
+	"regexp"
 	"strings"
 
 	"github.com/sapphire-labs-dev/envyard/internal/k8s"
@@ -15,7 +17,7 @@ import (
 type own struct {
 	name string
 	dir  string // of the workspace: its files are relative to it
-	spec model.OwnInfra
+	spec model.InfraSpec
 }
 
 func (o own) Name() string        { return o.name }
@@ -59,8 +61,7 @@ func (o own) Resources([]string) []k8s.Object {
 		c["volumeMounts"] = mounts
 	}
 	d := k8s.Deployment(o.name, "infra", o.name, c, volumes, nil)
-	pod := d["spec"].(k8s.Object)["template"].(k8s.Object)["spec"].(k8s.Object)
-	pod["imagePullSecrets"] = []any{k8s.Object{"name": k8s.PullSecret}}
+	k8s.Pod(d)["imagePullSecrets"] = []any{k8s.Object{"name": k8s.PullSecret}}
 	svc := k8s.Service(o.name, "infra", o.name, o.spec.Port, o.spec.Port, 0)
 	spec := svc["spec"].(k8s.Object)
 	for _, p := range o.spec.MorePorts {
@@ -76,14 +77,23 @@ func (o own) file(target string) string {
 // maxFiles is what Kubernetes takes in one ConfigMap.
 const maxFiles = 1 << 20
 
-// CheckOwn says what is wrong with the infrastructure that the workspace declares.
-func CheckOwn(lw *model.LoadedWorkspace) []string {
+var quantity = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?(Ki|Mi|Gi|k|M|G)?$`)
+
+// Check says what is wrong with the infrastructure that the workspace declares.
+func Check(lw *model.LoadedWorkspace) []string {
 	var out []string
 	for _, name := range model.SortedKeys(lw.Workspace.Infra) {
 		o := own{name, lw.Root(), lw.Workspace.Infra[name]}
 		errf := func(format string, a ...any) { out = append(out, fmt.Sprintf("infra."+name+": "+format, a...)) }
+		if m := o.spec.Memory; m != "" && !quantity.MatchString(m) {
+			errf("invalid memory '%s' (as in 512Mi or 1Gi)", m)
+		}
 		if _, ok := all[name]; ok {
-			errf("Envyard has a '%s' of its own; choose another name", name)
+			only := model.InfraSpec{Image: o.spec.Image, Memory: o.spec.Memory}
+			if !reflect.DeepEqual(only, o.spec) {
+				errf("Envyard has '%s': only its image and memory can be changed. For anything else, choose another name", name)
+			}
+			continue
 		}
 		if _, ok := lw.Services[name]; ok {
 			errf("there is a service with this name")

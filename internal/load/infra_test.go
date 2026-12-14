@@ -73,7 +73,9 @@ func TestOwnInfra(t *testing.T) {
 		{"mail: { image: x, port: 1, health: up }", "health is an HTTP path"},
 		{"mail: { image: x, port: 1, files: { etc/x: none.conf } }", "'etc/x' must be an absolute path"},
 		{"mail: { image: x, port: 1, files: { /etc/x: none.conf } }", "file not found: none.conf"},
-		{"mail: { image: x, port: 1 }, kafka: { image: x, port: 1 }", "Envyard has a 'kafka' of its own"},
+		{"mail: { image: x, port: 1 }, postgres: { image: 'postgres:14', memory: 512Mi }, redis: { memory: 64Mi }", ""},
+		{"mail: { image: x, port: 1 }, kafka: { image: x, port: 1 }", "infra.kafka: Envyard has 'kafka': only its image and memory"},
+		{"mail: { image: x, port: 1 }, redis: { memory: 1 giga }", "infra.redis: invalid memory '1 giga'"},
 		{"mail: { image: x, port: 1 }, a: { image: x, port: 1 }", "infra.a: there is a service with this name"},
 		{"mail: { image: x, port: 1 }, Bad_: { image: x, port: 1 }", "invalid name 'Bad_'"},
 	} {

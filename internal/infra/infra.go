@@ -92,10 +92,14 @@ func Find(name string) (Capability, bool) {
 
 // In returns a capability that the services of a workspace can ask for: one of Envyard or of the workspace itself.
 func In(lw *model.LoadedWorkspace, name string) (Capability, error) {
-	if c, ok := all[name]; ok {
+	spec, ok := lw.Workspace.Infra[name]
+	if c, builtin := all[name]; builtin {
+		if ok {
+			return custom{c, spec}, nil
+		}
 		return c, nil
 	}
-	if spec, ok := lw.Workspace.Infra[name]; ok {
+	if ok {
 		return own{name, lw.Root(), spec}, nil
 	}
 	return nil, model.Errorf("unknown infra capability '%s' (supported: %s; others go in 'infra' of the workspace)",
@@ -306,9 +310,8 @@ func (mongodb) Resources([]string) []k8s.Object {
 		"periodSeconds": 2, "timeoutSeconds": 15, "failureThreshold": 60,
 	}
 	d := k8s.Deployment(mongoHost, "infra", mongoHost, c, nil, nil)
-	pod := d["spec"].(k8s.Object)["template"].(k8s.Object)["spec"].(k8s.Object)
 	// the member has to reach itself by name before the Service sends traffic to it
-	pod["hostAliases"] = []any{k8s.Object{"ip": "127.0.0.1", "hostnames": []string{mongoHost}}}
+	k8s.Pod(d)["hostAliases"] = []any{k8s.Object{"ip": "127.0.0.1", "hostnames": []string{mongoHost}}}
 	return []k8s.Object{d, k8s.Service(mongoHost, "infra", mongoHost, mongoPort, mongoPort, 0)}
 }
 

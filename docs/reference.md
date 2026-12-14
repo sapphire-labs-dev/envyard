@@ -121,7 +121,25 @@ puts it in the kind cluster, as the pull secret `envyard-registries`.
 - They are never written to the generated manifests, the logs or the reports. They stay in the cluster until
   `envyard down`; after a `docker logout`, the next deploy that pulls images removes them.
 - Many registries answer "denied" both for a missing login and for an image that does not exist: check the tag too.
-- Base images of your builds use docker's own login. The images of mocks and infrastructure are public.
+- Base images of your builds use docker's own login. The images of mocks are public, and so are those of the
+  infrastructure unless you [choose others](#another-version-of-the-infrastructure).
+
+### Another version of the infrastructure
+
+Envyard chooses the images of its [infrastructure](#infrastructure). To run the version that you have in production, one
+with extensions, or the copy in your company's registry:
+
+```yaml
+# envyard-workspace.yaml
+infra:
+  postgres: { image: pgvector/pgvector:pg14, memory: 512Mi }
+  redis:    { image: registry.acme.com/mirror/redis:6.2-alpine }
+```
+
+- Only `image` and `memory` can be changed, both optional. It is the same for every flow of the workspace.
+- It must be the same product: `kafka` is Redpanda, `s3` is RustFS and `sqs` is ElasticMQ, and they are started as such.
+  `mongodb` needs version 5.0 or later.
+- Private images are pulled with your docker login, like those of the services.
 
 ### Infrastructure of your own
 

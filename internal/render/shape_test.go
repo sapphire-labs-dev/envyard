@@ -55,8 +55,7 @@ func TestNoServiceLinks(t *testing.T) {
 		if k8s.Kind(o) != "Deployment" {
 			continue
 		}
-		pod := o["spec"].(k8s.Object)["template"].(k8s.Object)["spec"].(k8s.Object)
-		if pod["enableServiceLinks"] != false {
+		if k8s.Pod(o)["enableServiceLinks"] != false {
 			t.Errorf("%s has service links", k8s.Name(o))
 		}
 	}

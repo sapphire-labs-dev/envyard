@@ -208,3 +208,8 @@ func Annotation(o Object, name string) string {
 	s, _ := notes[name].(string)
 	return s
 }
+
+// Pod returns the pod spec of a Deployment.
+func Pod(deployment Object) Object {
+	return deployment["spec"].(Object)["template"].(Object)["spec"].(Object)
+}

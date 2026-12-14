@@ -234,7 +234,7 @@ func Validate(lw *model.LoadedWorkspace) Result {
 			errf("infra: %v", strings.ReplaceAll(err.Error(), "service name", "name"))
 		}
 	}
-	r.Errors = append(r.Errors, infra.CheckOwn(lw)...)
+	r.Errors = append(r.Errors, infra.Check(lw)...)
 	keys := map[string]keyValue{}       // of Consul -> who first said its value
 	inConsul := map[string]string{}     // name in Consul -> service
 	partitions := map[string]declared{} // topic -> who first said how many partitions it has

@@ -32,13 +32,14 @@ type Workspace struct {
 	Registry   Registry              `yaml:"registry"`
 	Contracts  Contracts             `yaml:"contracts"`
 	Services   map[string]ServiceRef `yaml:"services"`
-	Infra      map[string]OwnInfra   `yaml:"infra"`
+	Infra      map[string]InfraSpec  `yaml:"infra"`
 	// LegacyFlows is the v0.1 'flows:' list; only read to tell users to migrate.
 	LegacyFlows any `yaml:"flows"`
 }
 
-// OwnInfra is a piece of infrastructure that Envyard does not have: services ask for it in requires.infra by its name.
-type OwnInfra struct {
+// InfraSpec is a piece of infrastructure that Envyard does not have, which services ask for in requires.infra by its
+// name, or another Image and Memory for one that it has.
+type InfraSpec struct {
 	Image     string            `yaml:"image"`
 	Port      int               `yaml:"port"`
 	MorePorts []int             `yaml:"morePorts"`

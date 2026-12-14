@@ -251,7 +251,7 @@ func worker(lw *model.LoadedWorkspace, s *model.LoadedService, ps plan.Service, 
 func serviceDeployment(s *model.LoadedService, ps plan.Service, c k8s.Object, opt Options) k8s.Object {
 	d := k8s.Deployment(s.Name, "service", s.Name, c, nil, buildAnnotation(ps, opt))
 	if ps.Mode == plan.Image {
-		pod := d["spec"].(k8s.Object)["template"].(k8s.Object)["spec"].(k8s.Object)
+		pod := k8s.Pod(d)
 		pod["imagePullSecrets"] = []any{k8s.Object{"name": k8s.PullSecret}}
 	}
 	return d
@@ -374,7 +374,7 @@ func agent(image string, needs map[string][]string, found []runtime.ConsulServic
 		"resources":       k8s.Resources("128Mi", ""),
 	}
 	dep := k8s.Deployment(runtime.AgentName, "agent", runtime.AgentName, c, nil, nil)
-	podSpec := dep["spec"].(k8s.Object)["template"].(k8s.Object)["spec"].(k8s.Object)
+	podSpec := k8s.Pod(dep)
 	podSpec["serviceAccountName"] = runtime.AgentName
 
 	meta := func() k8s.Object { return k8s.Object{"name": runtime.AgentName, "namespace": k8s.Namespace} }
