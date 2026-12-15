@@ -123,6 +123,7 @@ func (c *catalog) apply(ctx context.Context, message []byte) error {
 	}
 	if !first {
 		c.duplicate.Add(1)
+		log.Printf("event %s: already applied", ch.EventID)
 		return nil
 	}
 	if _, err := c.db.Exec(ctx, `INSERT INTO products VALUES ($1, $2, 1) ON CONFLICT (sku) DO UPDATE SET price = $2`, ch.SKU, ch.Price); err != nil {
@@ -134,6 +135,7 @@ func (c *catalog) apply(ctx context.Context, message []byte) error {
 		return err
 	}
 	c.applied.Add(1)
+	log.Printf("event %s: the price of %s is %v", ch.EventID, ch.SKU, ch.Price)
 	return nil
 }
 

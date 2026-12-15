@@ -45,6 +45,19 @@ type FlowView struct {
 	Name           string
 	Passed, Failed int
 	Cases          []CaseView
+	Versions       []VersionView
+}
+
+// VersionView is what a service ran in a flow.
+type VersionView struct {
+	Service string
+	runner.Version
+}
+
+// Short is the start of the digest, enough to tell one image from another.
+func (v VersionView) Short() string {
+	hex := strings.TrimPrefix(v.Digest, "sha256:")
+	return hex[:min(12, len(hex))]
 }
 
 // CaseView is one scenario: its lines, its failures and the diagram of what happened.
@@ -55,7 +68,9 @@ type CaseView struct {
 	Line     int
 	OK       bool
 	Duration string
+	MS       int64
 	Failures []string
+	Logs     []runner.Log
 	Steps    []runner.StepResult
 	Diagram  template.HTML
 	Events   []EventView
@@ -87,12 +102,13 @@ func Build(res runner.Result, meta Meta) View {
 	for i, c := range res.Cases {
 		total += c.Duration
 		if len(v.Flows) == 0 || v.Flows[len(v.Flows)-1].Name != c.Flow {
-			v.Flows = append(v.Flows, FlowView{Name: c.Flow})
+			v.Flows = append(v.Flows, FlowView{Name: c.Flow, Versions: versions(res.Versions[c.Flow])})
 		}
 		f := &v.Flows[len(v.Flows)-1]
 		cv := CaseView{
 			ID: fmt.Sprintf("s%d", i+1), Name: c.Name, File: c.File, Line: c.Line, OK: len(c.Failures) == 0,
-			Duration: c.Duration.Round(time.Millisecond).String(), Failures: c.Failures, Steps: c.Steps,
+			Duration: c.Duration.Round(time.Millisecond).String(), MS: c.Duration.Milliseconds(),
+			Failures: c.Failures, Steps: c.Steps, Logs: c.Logs,
 		}
 		if cv.OK {
 			f.Passed++
@@ -120,6 +136,15 @@ func Build(res runner.Result, meta Meta) View {
 	}
 	v.Duration = total.Round(time.Millisecond).String()
 	return v
+}
+
+func versions(of map[string]runner.Version) []VersionView {
+	out := []VersionView{}
+	for name, v := range of {
+		out = append(out, VersionView{name, v})
+	}
+	slices.SortFunc(out, func(a, b VersionView) int { return strings.Compare(a.Service, b.Service) })
+	return out
 }
 
 func writeHTML(path string, v View) error {

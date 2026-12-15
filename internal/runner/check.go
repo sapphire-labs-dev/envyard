@@ -18,6 +18,7 @@ import (
 type found struct {
 	n    int
 	vars jsonmatch.Vars // captured by the first one
+	seen string         // the first one
 	why  string
 }
 
@@ -26,6 +27,7 @@ func (f *found) add(st flowyard.Step, captured jsonmatch.Vars, value any) {
 	if f.n++; f.n > 1 {
 		return
 	}
+	f.seen = clip(jsonmatch.Text(value), maxSeen)
 	f.vars = jsonmatch.Vars{}
 	maps.Copy(f.vars, captured)
 	if st.As != "" {
@@ -284,10 +286,15 @@ func seen(recs []agentapi.Record) string {
 	return "it received: " + strings.Join(parts, ", ")
 }
 
-func short(s string) string {
+func short(s string) string { return clip(s, 300) }
+
+// maxSeen is a limit for what a line got, in bytes.
+const maxSeen = 4000
+
+func clip(s string, limit int) string {
 	s = strings.TrimSpace(s)
-	if len(s) > 300 {
-		return s[:297] + "..."
+	if len(s) > limit {
+		return strings.ToValidUTF8(s[:limit-3], "") + "..."
 	}
 	return s
 }

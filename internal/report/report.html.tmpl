@@ -74,6 +74,9 @@
   details.ev:target { background: var(--panel); }
   details.ev pre { background: var(--panel); border-radius: 6px; padding: 8px; margin: 6px 0; max-height: 320px; overflow: auto; }
   .tag { font-size: 11px; border: 1px solid currentColor; border-radius: 8px; padding: 0 6px; margin-left: 6px; }
+  .seen { grid-column: 3; font-size: 12px; color: var(--muted); }
+  .seen summary { cursor: pointer; }
+  .seen pre { white-space: pre-wrap; margin: 4px 0; max-height: 240px; overflow: auto; }
   ul.fail { margin: 4px 0 12px; padding-left: 18px; color: var(--bad); white-space: pre-wrap; }
 </style>
 </head>
@@ -90,6 +93,12 @@
 
   {{range .Flows}}
   <h2>Flow {{.Name}} <span class="muted">· {{.Passed}} passed{{if .Failed}}, <span class="bad">{{.Failed}} failed</span>{{end}}</span></h2>
+  {{if .Versions}}
+  <details class="ev"><summary>Versions</summary>
+    <pre>{{range .Versions}}{{.Service}}  {{.Image}}{{if .Digest}}  {{.Short}}{{end}}
+{{end}}</pre>
+  </details>
+  {{end}}
   {{range .Cases}}
   <details class="case" id="{{.ID}}" {{if not .OK}}open{{end}}>
     <summary>
@@ -107,6 +116,7 @@
           <span class="ln">{{.Line}}</span>
           <span class="txt">{{.Text}}</span>
           {{if and (not .OK) .Msg}}<span class="msg">{{.Msg}}</span>{{end}}
+          {{if .Seen}}<details class="seen"><summary>{{if .OK}}what it got{{else}}the last answer{{end}}</summary><pre>{{.Seen}}</pre></details>{{end}}
         </div>
         {{end}}
       </div>
@@ -126,6 +136,9 @@
         {{if .Request}}<div class="muted">{{if .Status}}request{{else}}message{{end}}</div><pre>{{.Request}}</pre>{{end}}
         {{if .Response}}<div class="muted">response</div><pre>{{.Response}}</pre>{{end}}
       </details>
+      {{end}}
+      {{range .Logs}}
+      <details class="ev"><summary>log of {{.Service}} while it ran</summary><pre>{{.Text}}</pre></details>
       {{end}}
     </div>
   </details>

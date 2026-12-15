@@ -214,6 +214,7 @@ func (j *job) run(ctx context.Context, fl *flowyard.Flow, opt TestOptions) (runn
 		return runner.Result{}, err
 	}
 	res := r.RunFlow(ctx, fl.WithSecrets(j.secrets))
+	res.Versions = map[string]map[string]runner.Version{fl.Name: j.versions(ctx)}
 	for i := range res.Cases {
 		res.Cases[i].Hide(j.secrets.Hide)
 	}
@@ -227,6 +228,21 @@ func (j *job) run(ctx context.Context, fl *flowyard.Flow, opt TestOptions) (runn
 		j.saveLogs(ctx)
 	}
 	return res, nil
+}
+
+// versions are the images that the real services run.
+func (j *job) versions(ctx context.Context) map[string]runner.Version {
+	digests, err := j.cl.Digests(ctx)
+	if err != nil && ctx.Err() == nil {
+		j.say("warning: the digests of the images are not known: %v", err)
+	}
+	out := map[string]runner.Version{}
+	for _, s := range j.p.Services {
+		if !s.Mode.IsMock() {
+			out[s.Name] = runner.Version{Image: s.Image, Digest: digests[s.Name], Source: j.lw.MustService(s.Name).Source}
+		}
+	}
+	return out
 }
 
 // runner is what runs the scenarios, told what the flow has.
@@ -247,6 +263,12 @@ func (j *job) runner(agent *runner.AgentClient, reset bool) (*runner.Runner, err
 			r.Recorded = append(r.Recorded, s.Name) // every other service, real or mock, is behind a proxy
 		}
 	}
+	r.Logs = func(ctx context.Context, service string, since time.Time) string {
+		if !j.p.Real(service) {
+			return ""
+		}
+		return j.cl.LogSince(ctx, service, since)
+	}
 	_, r.Kafka = j.p.Infra[model.Kafka]
 	restarted := func(ctx context.Context, services ...string) error {
 		if err := j.cl.WaitRollouts(ctx, services, DefaultTimeout); err != nil {
@@ -255,7 +277,7 @@ func (j *job) runner(agent *runner.AgentClient, reset bool) (*runner.Runner, err
 		return j.consumers(ctx, agent)
 	}
 	r.Restart = func(ctx context.Context, service string, env map[string]*string) error {
-		if !slices.ContainsFunc(j.p.Services, func(s plan.Service) bool { return s.Name == service && !s.Mode.IsMock() }) {
+		if !j.p.Real(service) {
 			return fmt.Errorf("[%s] does not run for real in this flow", service)
 		}
 		j.changed = j.changed || len(env) > 0

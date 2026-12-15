@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -78,7 +79,7 @@ func (p *Proxy) Handler() http.Handler {
 		}
 		resp.Body = io.NopCloser(bytes.NewReader(body))
 		rec.Status = resp.StatusCode
-		rec.ResponseBody = truncate(body)
+		rec.ResponseBody = truncate(readable(body, resp.Header))
 		p.add(*rec)
 		return nil
 	}
@@ -107,13 +108,14 @@ func (p *Proxy) Handler() http.Handler {
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		r.ContentLength = int64(len(body))
 		host, _, _ := net.SplitHostPort(r.RemoteAddr)
+		plain := readable(body, r.Header)
 		rec := &agentapi.Record{
 			Time:        time.Now(),
 			Method:      r.Method,
 			Path:        r.URL.RequestURI(),
 			RemoteIP:    host,
-			RequestBody: truncate(body),
-			RequestCut:  len(body) > maxBody,
+			RequestBody: truncate(plain),
+			RequestCut:  len(plain) > maxBody,
 
 			RequestHeaders: flatten(r.Header),
 		}
@@ -323,6 +325,23 @@ func retryDial(window time.Duration) func(ctx context.Context, network, addr str
 func retryable(err error) bool {
 	var ne net.Error
 	return isRefused(err) || (errors.As(err, &ne) && ne.Timeout())
+}
+
+// readable is a body as the service means it, for the record: the one that goes through stays compressed. It stops just
+// after maxBody, whatever it grows to.
+func readable(body []byte, h http.Header) []byte {
+	if !strings.EqualFold(h.Get("Content-Encoding"), "gzip") {
+		return body
+	}
+	r, err := gzip.NewReader(bytes.NewReader(body))
+	if err != nil {
+		return body
+	}
+	out, err := io.ReadAll(io.LimitReader(r, maxBody+1))
+	if err != nil {
+		return body
+	}
+	return out
 }
 
 func truncate(b []byte) string {

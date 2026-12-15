@@ -1,6 +1,7 @@
 <script>
   // A finished test run: per scenario, its lines and the sequence diagram of what really happened.
   import Icon from '../lib/Icon.svelte';
+  import { get } from '../lib/api.js';
   let { report, runId } = $props();
   let open = $state({});
 
@@ -13,6 +14,14 @@
     open[id] = true;
     requestAnimationFrame(() => document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'center' }));
   }
+  let copied = $state('');
+  async function copyBug(c) {
+    const { markdown } = await get(`/api/runs/${runId}/bug?scenario=${encodeURIComponent(`${c.File}::${c.Name}`)}`);
+    await navigator.clipboard.writeText(markdown);
+    copied = c.ID;
+    setTimeout(() => (copied = ''), 2000);
+  }
+  const short = (digest) => digest.replace('sha256:', '').slice(0, 12);
   const verdicts = { trigger: 'trigger', verified: 'verified', forbidden: 'forbidden', unverified: 'not verified' };
 </script>
 
@@ -27,6 +36,11 @@
 
   {#each report.Flows as f}
     <h3>Flow {f.Name} <span class="faint small">{f.Passed} passed · {f.Failed} failed</span></h3>
+    {#if f.Versions?.length}
+      <details class="ev"><summary class="muted">Versions</summary>
+        <pre>{f.Versions.map((v) => `${v.Service}  ${v.Image}  ${short(v.Digest || '')}`).join('\n')}</pre>
+      </details>
+    {/if}
     {#each f.Cases as c (c.ID)}
       <details class="case card" open={!c.OK}>
         <summary>
@@ -34,6 +48,9 @@
           <span class="name">{c.Name}</span> <span class="faint small mono">{c.File}:{c.Line} · {c.Duration}</span>
         </summary>
         <div class="body">
+          {#if !c.OK}
+            <button class="btn small copy" onclick={() => copyBug(c)}>{copied === c.ID ? 'Copied' : 'Copy as a bug report'}</button>
+          {/if}
           {#if c.Failures?.length}
             <ul class="fail">{#each c.Failures as m}<li>{m}</li>{/each}</ul>
           {/if}
@@ -44,6 +61,7 @@
                 <span class={st.OK ? 'ok' : st.Skipped ? 'faint' : 'bad'}>{st.OK ? '✓' : st.Skipped ? '–' : '✗'}</span>
                 <span class="txt">{st.Text}</span>
                 {#if st.Msg && !st.OK}<span class="msg">{st.Msg}</span>{/if}
+                {#if st.Seen}<details class="seen"><summary>{st.OK ? 'what it got' : 'the last answer'}</summary><pre>{st.Seen}</pre></details>{/if}
               </div>
             {/each}
           </div>
@@ -65,6 +83,9 @@
                 {#if ev.Request}<p class="label">Sent</p><pre>{ev.Request}</pre>{/if}
                 {#if ev.Response}<p class="label">Response</p><pre>{ev.Response}</pre>{/if}
               </details>
+            {/each}
+            {#each c.Logs || [] as l}
+              <details class="ev"><summary>Log of {l.Service} while it ran</summary><pre>{l.Text}</pre></details>
             {/each}
           </div>
         </div>
@@ -95,6 +116,9 @@
   .step .ln { color: var(--faint); text-align: right; padding-right: 10px; }
   .step .txt { color: var(--muted); }
   .step .msg { grid-column: 3; color: var(--bad); white-space: pre-wrap; }
+  .seen { grid-column: 3; color: var(--faint); } .seen summary { cursor: pointer; }
+  .seen pre { white-space: pre-wrap; margin: 4px 0; max-height: 240px; overflow: auto; color: var(--muted); }
+  .copy { float: right; margin: 0 0 10px 10px; }
   .step.when .txt { color: var(--accent); }
   .legend { display: flex; gap: 18px; font-size: 12px; margin: 18px 0 8px; flex-wrap: wrap; }
   .diagram { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; padding: 8px; }

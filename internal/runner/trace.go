@@ -20,6 +20,10 @@ type StepResult struct {
 	Msg  string
 	// Skipped: something before it failed, so it was not reached.
 	Skipped bool
+	// Seen is what the line got: the answer, or the message, rows or value that it matched.
+	Seen string
+	At   time.Time // when it started: for a Then, when its trigger did
+	Took time.Duration
 }
 
 // Verdict says how an event relates to the scenario.

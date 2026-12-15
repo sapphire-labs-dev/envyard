@@ -74,6 +74,7 @@ func Validate(lw *model.LoadedWorkspace) Result {
 		c.files()
 	}
 	v.topics()
+	v.failures()
 	v.health()
 	v.Errors = append(v.Errors, infra.CheckAgreement(lw)...)
 	if lw.Workspace.LegacyFlows != nil {
@@ -408,6 +409,15 @@ func (c *serviceCheck) files() {
 	}
 	if total > maxFiles {
 		c.errf("files: they have %d KB; the limit is %d KB", total>>10, maxFiles>>10)
+	}
+}
+
+// failures checks the rules that give causes to the failures.
+func (v *validation) failures() {
+	for _, r := range v.lw.Workspace.Failures {
+		if _, err := regexp.Compile(r.Match); err != nil || r.Match == "" || r.Cause == "" {
+			v.errf("failures: each one needs a 'match', which is a regular expression, and a 'cause' (got '%s' and '%s')", r.Match, r.Cause)
+		}
 	}
 }
 

@@ -17,43 +17,48 @@ import (
 )
 
 // perform does a line that is not a check after a When: an action, a restart or a Wait until. What it captures goes to
-// the variables.
-func (r *Runner) perform(ctx context.Context, st flowyard.Step, timeout time.Duration, vars jsonmatch.Vars) error {
+// the variables. It returns what it got.
+func (r *Runner) perform(ctx context.Context, st flowyard.Step, timeout time.Duration, vars jsonmatch.Vars) (string, error) {
 	if st.Role == flowyard.Expectation {
 		return r.waitUntil(ctx, st, timeout, vars)
 	}
 	if st.Kind == flowyard.Restart {
-		return r.restart(ctx, ready(st, vars))
+		return "", r.restart(ctx, ready(st, vars))
 	}
 	res, err := r.act(st, timeout, vars)
-	if err != nil {
-		return err
+	if err != nil || res == nil {
+		return "", err
 	}
-	if res != nil && res.Status >= 400 {
-		return fmt.Errorf("%s %s answered %d: %s", st.Method, st.Path, res.Status, short(res.Body))
+	if res.Status >= 400 {
+		err = fmt.Errorf("%s %s answered %d: %s", st.Method, st.Path, res.Status, short(res.Body))
 	}
-	return nil
+	return answer(res), err
 }
 
-func (r *Runner) waitUntil(ctx context.Context, st flowyard.Step, timeout time.Duration, vars jsonmatch.Vars) error {
+// answer is an HTTP response, for people.
+func answer(res *agentapi.HTTPResult) string {
+	return clip(fmt.Sprintf("%d %s", res.Status, res.Body), maxSeen)
+}
+
+func (r *Runner) waitUntil(ctx context.Context, st flowyard.Step, timeout time.Duration, vars jsonmatch.Vars) (string, error) {
 	deadline := time.Now().Add(timeout)
 	for {
 		got, err := r.check(st, nil, vars, 0)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if got.n >= st.Min {
 			for v, value := range got.vars {
 				vars[v] = value
 			}
-			return nil
+			return got.seen, nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("after %s, %s", timeout, got.why)
+			return "", fmt.Errorf("after %s, %s", timeout, got.why)
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return "", ctx.Err()
 		case <-time.After(r.Poll):
 		}
 	}

@@ -133,7 +133,7 @@ func (r *Runner) hooks(ctx context.Context, name string, steps []flowyard.Step, 
 		if st.IsMock() {
 			continue // installed before the hooks run
 		}
-		if err := r.perform(ctx, st, timeout, vars); err != nil {
+		if _, err := r.perform(ctx, st, timeout, vars); err != nil {
 			return fmt.Errorf("%s line %d: %v", name, st.Line, err)
 		}
 	}

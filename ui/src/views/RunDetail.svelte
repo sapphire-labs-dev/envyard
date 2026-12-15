@@ -6,7 +6,7 @@
   import { get, post, stream } from '../lib/api.js';
   import { derive } from '../lib/pipeline.js';
 
-  let { id, workspace, onend, initialTab = '' } = $props();
+  let { id = $bindable(), workspace, onend, onrerun, initialTab = '' } = $props();
 
   let run = $state(null);
   let log = $state('');
@@ -48,6 +48,15 @@
     }
   }
 
+  // the scenarios that failed here, with the same options, on what is deployed if it still is
+  async function rerun() {
+    const scenarios = run.report.Flows.flatMap((f) => f.Cases.filter((c) => !c.OK).map((c) => `${c.File}:${c.Line}`));
+    try {
+      const started = await post('/api/runs', { ...run.request, scenarios, failed: false });
+      onrerun ? onrerun(started.id) : (id = started.id);
+    } catch (e) { error = e.message; }
+  }
+
   // keep the log scrolled to the bottom while it grows
   $effect(() => {
     log;
@@ -71,6 +80,8 @@
           <span class="dot {run.status}"></span>{status[run.status]}</span>
         {#if run.status === 'running'}
           <button class="btn danger cancel" disabled={cancelling} onclick={cancel}>{cancelling ? 'Cancelling…' : 'Cancel'}</button>
+        {:else if run.request.kind === 'test' && run.failed && run.report && !run.request.local?.some((l) => l.includes('='))}
+          <button class="btn cancel" onclick={rerun}>Run the failed ones again</button>
         {/if}
       </div>
       <div class="meta">

@@ -99,12 +99,13 @@ func (r *Runner) setUp(ctx context.Context, stage *flowyard.Stage, n int, inPlac
 	}
 	for _, st := range stage.Setup {
 		role := RoleOf(st)
+		start, seen := time.Now(), ""
 		var err error
 		if !st.IsMock() {
 			r.progress(c, st.Line, role, Running, "")
-			err = r.perform(ctx, st, timeout, vars)
+			seen, err = r.perform(ctx, st, timeout, vars)
 		}
-		res := StepResult{Line: st.Line, Text: st.Text, Role: role, OK: err == nil}
+		res := StepResult{Line: st.Line, Text: st.Text, Role: role, OK: err == nil, Seen: seen, At: start, Took: time.Since(start)}
 		if err != nil {
 			res.Msg = err.Error()
 		}
@@ -159,6 +160,7 @@ type trial struct {
 	c     *Case
 
 	start   time.Time
+	took    time.Duration // of the trigger
 	resp    *agentapi.HTTPResult
 	whenErr error
 
@@ -167,7 +169,9 @@ type trial struct {
 
 	state []state // by the index of the Then
 	msg   []string
-	from  []float64 // what the metrics had before the trigger
+	seen  []string
+	ended []time.Time // when it was known
+	from  []float64   // what the metrics had before the trigger
 
 	quiet    time.Time // since when nothing happens
 	activity agentapi.Activity
@@ -176,7 +180,7 @@ type trial struct {
 func newTrial(r *Runner, s *flowyard.Scenario, stage *flowyard.Stage, c *Case, vars jsonmatch.Vars) *trial {
 	n := len(stage.Thens)
 	t := &trial{r: r, s: s, stage: stage, c: c, vars: vars, owner: map[string]int{},
-		state: make([]state, n), msg: make([]string, n), from: make([]float64, n)}
+		state: make([]state, n), msg: make([]string, n), seen: make([]string, n), ended: make([]time.Time, n), from: make([]float64, n)}
 	for i, st := range stage.Thens {
 		if st.Min == 0 {
 			t.state[i] = holding
@@ -227,7 +231,9 @@ func (t *trial) trigger() {
 	when := *t.stage.When
 	t.start = time.Now()
 	t.r.progress(t.c, when.Line, "when", Running, "")
-	if t.resp, t.whenErr = t.r.act(when, t.s.Timeout, t.vars); t.whenErr != nil {
+	t.resp, t.whenErr = t.r.act(when, t.s.Timeout, t.vars)
+	t.took = time.Since(t.start)
+	if t.whenErr != nil {
 		t.resp = nil
 		t.r.progress(t.c, when.Line, "when", Failed, t.whenErr.Error())
 	} else {
@@ -311,6 +317,7 @@ func (t *trial) look(i int) error {
 		return nil
 	}
 	t.judge(i, got)
+	t.seen[i], t.ended[i] = got.seen, time.Now()
 	return nil
 }
 
@@ -377,17 +384,20 @@ func (t *trial) missingVar(i int) (string, int) {
 // results fills the steps of the case and returns the failures.
 func (t *trial) results() []string {
 	var errs []string
-	when := StepResult{Line: t.stage.When.Line, Text: t.stage.When.Text, Role: "when", OK: true}
+	when := StepResult{Line: t.stage.When.Line, Text: t.stage.When.Text, Role: "when", OK: true, At: t.start, Took: t.took}
 	if t.whenErr != nil {
 		when.OK, when.Msg = false, t.whenErr.Error()
 		errs = append(errs, fmt.Sprintf("When (line %d): %v", when.Line, t.whenErr))
 	} else if t.resp != nil {
-		when.Msg = fmt.Sprintf("answered %d", t.resp.Status)
+		when.Msg, when.Seen = fmt.Sprintf("answered %d", t.resp.Status), answer(t.resp)
 	}
 	t.c.Steps = append(t.c.Steps, when)
 	for i, st := range t.stage.Thens {
 		ok := t.state[i] == passed || t.state[i] == holding
-		res := StepResult{Line: st.Line, Text: st.Text, Role: "then", OK: ok}
+		res := StepResult{Line: st.Line, Text: st.Text, Role: "then", OK: ok, Seen: t.seen[i], At: t.start}
+		if !t.ended[i].IsZero() {
+			res.Took = t.ended[i].Sub(t.start)
+		}
 		if !ok {
 			res.Msg = t.msg[i]
 			errs = append(errs, fmt.Sprintf("line %d: %s", st.Line, res.Msg))

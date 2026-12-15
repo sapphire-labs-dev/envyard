@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -61,6 +62,8 @@ type Runner struct {
 	// gives back to those that were restarted so what they had.
 	Restart func(ctx context.Context, service string, env map[string]*string) error
 	Restore func(ctx context.Context) error
+	// Logs is what a service wrote since a moment, "" when it does not run for real.
+	Logs func(ctx context.Context, service string, since time.Time) string
 
 	stubbed map[string]bool // services whose proxy currently has stubs
 	faulty  map[string]bool // services with a Fault
@@ -111,6 +114,17 @@ type Case struct {
 	Failures         []string
 	Steps            []StepResult // its lines, in file order
 	Events           []Event      // what happened after each trigger, in time order
+	Logs             []Log        // when it failed: of the services that took part, while it ran
+}
+
+// Log is what a service wrote, with the time of each line.
+type Log struct{ Service, Text string }
+
+// Version is what a service ran.
+type Version struct {
+	Image  string // with its tag
+	Digest string // "sha256:..."; the tag may be another image tomorrow
+	Source string // where its manifest, and its code when it was built here, came from
 }
 
 // Hide changes every text of the case that came from the services.
@@ -119,7 +133,10 @@ func (c *Case) Hide(hide func(string) string) {
 		c.Failures[i] = hide(c.Failures[i])
 	}
 	for i := range c.Steps {
-		c.Steps[i].Msg = hide(c.Steps[i].Msg)
+		c.Steps[i].Msg, c.Steps[i].Seen = hide(c.Steps[i].Msg), hide(c.Steps[i].Seen)
+	}
+	for i := range c.Logs {
+		c.Logs[i].Text = hide(c.Logs[i].Text)
 	}
 	for i := range c.Events {
 		e := &c.Events[i]
@@ -136,6 +153,7 @@ func (c *Case) Hide(hide func(string) string) {
 type Result struct {
 	Passed, Failed int
 	Cases          []Case
+	Versions       map[string]map[string]Version // flow -> service that ran for real
 }
 
 // Add merges another result.
@@ -143,6 +161,10 @@ func (r *Result) Add(o Result) {
 	r.Passed += o.Passed
 	r.Failed += o.Failed
 	r.Cases = append(r.Cases, o.Cases...)
+	if r.Versions == nil {
+		r.Versions = map[string]map[string]Version{}
+	}
+	maps.Copy(r.Versions, o.Versions)
 }
 
 // RunFlow executes every scenario of the flow; hooks of a file apply to that file's scenarios. When ctx ends, the
@@ -197,6 +219,9 @@ func (r *Runner) RunFlow(ctx context.Context, fl *flowyard.Flow) Result {
 				return res
 			}
 			c.Duration = time.Since(start)
+			if len(c.Failures) > 0 && len(c.Steps) > 0 {
+				c.Logs = r.logsOf(ctx, s, &c)
+			}
 			errs := c.Failures
 			passed[s.Name] = len(errs) == 0
 			for _, st := range c.Steps {
@@ -224,6 +249,40 @@ func (r *Runner) RunFlow(ctx context.Context, fl *flowyard.Flow) Result {
 		}
 	}
 	return res
+}
+
+// logsOf is what the services that took part in a scenario wrote while it ran: those of its lines, those that called or
+// were called, and those that read what was published.
+func (r *Runner) logsOf(ctx context.Context, s *flowyard.Scenario, c *Case) []Log {
+	if r.Logs == nil {
+		return nil
+	}
+	var names []string
+	add := func(name string) {
+		if !slices.Contains(names, name) && (slices.Contains(r.Recorded, name) || slices.Contains(r.Workers, name)) {
+			names = append(names, name)
+		}
+	}
+	for _, st := range s.Steps() {
+		add(st.Service)
+		add(st.Target)
+	}
+	for _, e := range c.Events {
+		add(e.From)
+		add(e.To)
+		for _, name := range r.LW.Names() {
+			if e.Topic != "" && r.LW.Services[name].Manifest.Reads(model.Address{Broker: e.Kind, Name: e.Topic}) {
+				add(name)
+			}
+		}
+	}
+	var out []Log
+	for _, name := range names {
+		if text := r.Logs(ctx, name, c.Started); text != "" {
+			out = append(out, Log{name, text})
+		}
+	}
+	return out
 }
 
 // RemoveStubs leaves no Mock answers or faults behind for whoever uses the environment next. RunFlow does it, unless its context

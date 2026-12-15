@@ -66,7 +66,7 @@ Getting started (in the folder of envyard-workspace.yaml):
 	)
 	root.SetHelpCommandGroupID(groupStart)
 	root.SetCompletionCommandGroupID(groupStart)
-	root.AddCommand(uiCmd(), checkCmd(), flowsCmd(), testCmd(), validateCmd(), planCmd(), renderCmd(), upCmd(), statusCmd(), downCmd(), kubectlCmd(), doctorCmd())
+	root.AddCommand(uiCmd(), checkCmd(), flowsCmd(), testCmd(), historyCmd(), bugCmd(), coverageCmd(), validateCmd(), planCmd(), renderCmd(), upCmd(), statusCmd(), downCmd(), kubectlCmd(), doctorCmd())
 
 	// Ctrl+C ends what runs in order; a second one, at once
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

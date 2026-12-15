@@ -4,7 +4,7 @@
   import Icon from '../lib/Icon.svelte';
   import { get, del } from '../lib/api.js';
 
-  let { workspace, selected = $bindable(), version, tab = '', onchange } = $props();
+  let { workspace, selected = $bindable(), version, tab = '', onchange, onrerun } = $props();
   let runs = $state([]);
 
   function refresh() {
@@ -52,7 +52,7 @@
     {/each}
   </aside>
   <section class="main">
-    {#if selected}<RunDetail id={selected} {workspace} initialTab={tab} onend={() => { refresh(); onchange?.(); }} />{/if}
+    {#if selected}<RunDetail id={selected} {workspace} initialTab={tab} {onrerun} onend={() => { refresh(); onchange?.(); }} />{/if}
   </section>
 </div>
 

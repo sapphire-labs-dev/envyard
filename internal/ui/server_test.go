@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sapphire-labs-dev/envyard/internal/history"
 	"github.com/sapphire-labs-dev/envyard/internal/load"
 )
 
@@ -18,7 +19,7 @@ func server(t *testing.T) http.Handler {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.history = openHistory(t.TempDir())
+	s.history = history.Open(t.TempDir())
 	return s.Handler()
 }
 

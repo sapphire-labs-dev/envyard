@@ -102,6 +102,12 @@ func (m *machine) Restart(_ context.Context, service string, _ map[string]*strin
 }
 func (m *machine) RestoreEnv(context.Context) ([]string, error)   { return nil, nil }
 func (m *machine) ServiceLog(context.Context, string, int) string { return "" }
+func (m *machine) LogSince(_ context.Context, service string, _ time.Time) string {
+	return "the log of " + service + " says s3cret"
+}
+func (m *machine) Digests(context.Context) (map[string]string, error) {
+	return map[string]string{"a": "sha256:aaa", "b": "sha256:bbb"}, nil
+}
 func (m *machine) SaveLogs(_ context.Context, services []string, _ string, _ func(string) string) (int, error) {
 	return len(services), m.do("logs %v", services)
 }

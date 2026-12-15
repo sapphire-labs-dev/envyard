@@ -36,8 +36,16 @@ type Workspace struct {
 	Infra      map[string]InfraSpec  `yaml:"infra"`
 	// Topics are the Kafka topics that nobody in the catalog publishes, with the contract of their messages.
 	Topics map[string]Topic `yaml:"topics"`
+	// Failures name the causes of the failures in the history. The first one that matches counts.
+	Failures []FailureRule `yaml:"failures"`
 	// LegacyFlows is the v0.1 'flows:' list; only read to tell users to migrate.
 	LegacyFlows any `yaml:"flows"`
+}
+
+// FailureRule gives a cause to the failures that match a regular expression.
+type FailureRule struct {
+	Match string `yaml:"match"`
+	Cause string `yaml:"cause"`
 }
 
 // Topic is a Kafka topic that somebody outside the workspace publishes. Its files are relative to the workspace. Without
@@ -361,6 +369,11 @@ func (s *LoadedService) ConsulName() string {
 // Mockable reports whether a mock can be generated for this service.
 func (s *Service) Mockable() bool {
 	return s.External() || s.Mock.WireMock != "" || s.OpenAPIPath() != ""
+}
+
+// Reads tells whether a service consumes what goes to an address. For a RabbitMQ exchange it is not known: the queue says.
+func (s *Service) Reads(a Address) bool {
+	return slices.ContainsFunc(s.Consumes, func(c Consumption) bool { return c.Address() == a })
 }
 
 // Publishes returns the declared events of an address. In RabbitMQ both the declaration and the address may have *: the

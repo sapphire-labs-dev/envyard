@@ -14,6 +14,7 @@
   let skipBuild = $state(false);
   let skipDeploy = $state(false);
   let together = $state(false);
+  let failed = $state(false);
   let error = $state('');
   let busy = $derived(!!cluster?.busy);
 
@@ -42,7 +43,7 @@
     error = '';
     if (kind === 'down' && !confirm(`Delete the cluster '${workspace.cluster}'? Everything in it will be lost.`)) return;
     try {
-      const req = { kind, flow, local, reset, skipBuild, skipDeploy, together: together && kind === 'test' && !flow, tags: pairs(tag, ''), refs: pairs(refs) };
+      const req = { kind, flow, local, reset, skipBuild, skipDeploy, failed: failed && kind === 'test', together: together && kind === 'test' && !flow, tags: pairs(tag, ''), refs: pairs(refs) };
       const run = await post('/api/runs', req);
       current = run.id;
       onchange?.();
@@ -99,6 +100,7 @@
           <label><input type="checkbox" bind:checked={together} /> One environment for all flows</label>
         {/if}
         {#if kind === 'test'}
+          <label><input type="checkbox" bind:checked={failed} /> Only what failed the last time</label>
           <label><input type="checkbox" bind:checked={skipDeploy} /> Run against what is already deployed</label>
           <label><input type="checkbox" bind:checked={reset} /> Reset state before every scenario</label>
         {/if}
@@ -113,7 +115,7 @@
 
   <section class="live">
     {#if current}
-      <RunDetail id={current} {workspace} onend={onchange} />
+      <RunDetail bind:id={current} {workspace} onend={onchange} />
     {:else}
       <div class="empty">
         <img class="hero" src="/icon.png" alt="" />

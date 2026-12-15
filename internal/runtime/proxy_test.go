@@ -2,6 +2,8 @@ package runtime
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"io"
 	"net"
 	"net/http"
@@ -224,5 +226,32 @@ func TestProxyCarriesWebSockets(t *testing.T) {
 	}
 	if p.records[0].Status != http.StatusSwitchingProtocols {
 		t.Errorf("record = %+v", p.records[0])
+	}
+}
+
+// A compressed answer goes through as it is, and is recorded as text.
+func TestProxyRecordsCompressedBodies(t *testing.T) {
+	var zipped bytes.Buffer
+	z := gzip.NewWriter(&zipped)
+	_, _ = z.Write([]byte(`{"a":1}`))
+	_ = z.Close()
+	p, url := front(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write(zipped.Bytes())
+	})
+	req, _ := http.NewRequest("GET", url+"/x", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if got, _ := io.ReadAll(resp.Body); !bytes.Equal(got, zipped.Bytes()) {
+		t.Error("the caller gets other bytes")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.records) != 1 || p.records[0].ResponseBody != `{"a":1}` {
+		t.Errorf("%+v", p.records)
 	}
 }

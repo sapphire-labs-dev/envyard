@@ -17,8 +17,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sapphire-labs-dev/envyard/internal/coverage"
 	"github.com/sapphire-labs-dev/envyard/internal/engine"
 	"github.com/sapphire-labs-dev/envyard/internal/execx"
+	"github.com/sapphire-labs-dev/envyard/internal/history"
 	"github.com/sapphire-labs-dev/envyard/internal/load"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 	"github.com/sapphire-labs-dev/envyard/internal/plan"
@@ -39,14 +41,15 @@ type Config struct {
 // Server is the UI backend.
 type Server struct {
 	cfg     Config
-	history *history
+	history *history.Store
 	sources load.Sources // what the map shows, and then the runs
 
 	life context.Context // of the runs
 	end  context.CancelFunc
 
 	mu     sync.Mutex
-	active *Run // one operation drives the cluster at a time
+	active *history.Run       // one operation drives the cluster at a time
+	cancel context.CancelFunc // of the active one
 	runs   sync.WaitGroup
 }
 
@@ -61,7 +64,7 @@ func New(cfg Config) (*Server, error) {
 	}
 	cfg.WorkspaceFile = abs
 	life, end := context.WithCancel(context.Background())
-	return &Server{cfg: cfg, history: openHistory(filepath.Join(filepath.Dir(abs), ".envyard", "runs")), life: life, end: end}, nil
+	return &Server{cfg: cfg, history: history.Open(filepath.Dir(abs)), life: life, end: end}, nil
 }
 
 // Close cancels the run that is going on, if any, and waits for it to stop.
@@ -86,6 +89,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/runs/{id}/cancel", s.cancelRun)
 	mux.HandleFunc("GET /api/runs/{id}/stream", s.stream)
 	mux.HandleFunc("GET /api/runs/{id}/report.html", s.reportHTML)
+	mux.HandleFunc("GET /api/runs/{id}/bug", s.bug)
+	mux.HandleFunc("GET /api/insights", s.insights)
+	mux.HandleFunc("GET /api/coverage", s.coverage)
 	mux.Handle("/", s.static())
 	return guard(mux)
 }
@@ -198,19 +204,19 @@ func (s *Server) cluster(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, out)
 }
 
-func (s *Server) listRuns(w http.ResponseWriter, _ *http.Request) { writeJSON(w, s.history.list()) }
+func (s *Server) listRuns(w http.ResponseWriter, _ *http.Request) { writeJSON(w, s.history.List()) }
 
 func (s *Server) getRun(w http.ResponseWriter, r *http.Request) {
-	run := s.history.get(r.PathValue("id"))
+	run := s.history.Get(r.PathValue("id"))
 	if run == nil {
 		http.NotFound(w, r)
 		return
 	}
-	writeJSON(w, run.snapshot())
+	writeJSON(w, run.Snapshot())
 }
 
 func (s *Server) deleteRun(w http.ResponseWriter, r *http.Request) {
-	if err := s.history.delete(r.PathValue("id")); err != nil {
+	if err := s.history.Delete(r.PathValue("id")); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
@@ -220,29 +226,65 @@ func (s *Server) deleteRun(w http.ResponseWriter, r *http.Request) {
 // cancelRun asks a run to stop. It ends a moment later, as the stream tells.
 func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
-	run := s.active
+	run, cancel := s.active, s.cancel
 	s.mu.Unlock()
 	if run == nil || run.ID != r.PathValue("id") {
 		writeError(w, http.StatusConflict, errors.New("this run is not going on"))
 		return
 	}
 	fmt.Fprintln(run, "\ncancelling...")
-	run.cancel()
-	writeJSON(w, run.summary())
+	cancel()
+	writeJSON(w, run.Now())
 }
 
 func (s *Server) reportHTML(w http.ResponseWriter, r *http.Request) {
-	run := s.history.get(r.PathValue("id")) // only known ids become file names
+	run := s.history.Get(r.PathValue("id")) // only known ids become file names
 	if run == nil {
 		http.NotFound(w, r)
 		return
 	}
-	http.ServeFile(w, r, s.history.reportFile(run.ID))
+	http.ServeFile(w, r, s.history.ReportFile(run.ID))
+}
+
+// bug is a scenario of a run as a bug report.
+func (s *Server) bug(w http.ResponseWriter, r *http.Request) {
+	run := s.history.Get(r.PathValue("id"))
+	if run == nil {
+		http.NotFound(w, r)
+		return
+	}
+	text, ok := run.Snapshot().Bug(r.URL.Query().Get("scenario"))
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	writeJSON(w, map[string]string{"markdown": text})
+}
+
+func (s *Server) insights(w http.ResponseWriter, _ *http.Request) {
+	lw, err := load.File(s.cfg.WorkspaceFile)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, s.history.Insights(lw.Workspace.Failures))
+}
+
+func (s *Server) coverage(w http.ResponseWriter, r *http.Request) {
+	lw, cat, _, err := s.loadAll(r.Context(), load.Options{})
+	if err == nil && cat == nil {
+		err = model.Errorf("the workspace has errors; see the map")
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	writeJSON(w, coverage.Of(lw, cat, s.history.Observed()))
 }
 
 // stream sends what happened so far, then live updates, as server-sent events.
 func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
-	run := s.history.get(r.PathValue("id"))
+	run := s.history.Get(r.PathValue("id"))
 	if run == nil {
 		http.NotFound(w, r)
 		return
@@ -258,7 +300,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 		b, _ := json.Marshal(data)
 		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", kind, b)
 	}
-	log, events, ch := run.subscribe()
+	log, events, ch := run.Subscribe()
 	if log != "" {
 		send("log", log)
 	}
@@ -266,11 +308,11 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 		send("event", ev)
 	}
 	if ch == nil {
-		send("end", run.summary())
+		send("end", run.Now())
 		fl.Flush()
 		return
 	}
-	defer run.unsubscribe(ch)
+	defer run.Unsubscribe(ch)
 	fl.Flush()
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
@@ -295,7 +337,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
-	var req runRequest
+	var req history.Request
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
@@ -322,21 +364,20 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, errors.New("envyard is stopping"))
 		return
 	}
-	run := newRun(req)
-	var ctx context.Context
-	ctx, run.cancel = context.WithCancel(s.life)
-	s.active = run
+	run := history.New("ui", req)
+	ctx, cancel := context.WithCancel(s.life)
+	s.active, s.cancel = run, cancel
 	s.runs.Go(func() { s.execute(ctx, run) })
 	s.mu.Unlock()
-	s.history.add(run)
-	writeJSON(w, run.summary())
+	s.history.Add(run)
+	writeJSON(w, run.Now())
 }
 
 // execute runs one operation; the cluster tools write to the run's log while it lasts.
-func (s *Server) execute(ctx context.Context, run *Run) {
+func (s *Server) execute(ctx context.Context, run *history.Run) {
 	defer func() {
-		run.cancel()
 		s.mu.Lock()
+		s.cancel()
 		s.active = nil
 		s.mu.Unlock()
 	}()
@@ -347,16 +388,13 @@ func (s *Server) execute(ctx context.Context, run *Run) {
 	} else if err != nil {
 		fmt.Fprintf(run, "\nerror: %v\n", err)
 	}
-	run.finish(err)
-	if _, err := model.WorkDir(filepath.Dir(s.cfg.WorkspaceFile)); err != nil {
-		fmt.Fprintln(os.Stderr, "cannot save run:", err)
-	}
-	if err := s.history.save(run); err != nil {
+	run.Finish(err)
+	if err := s.history.Save(run); err != nil {
 		fmt.Fprintln(os.Stderr, "cannot save run:", err)
 	}
 }
 
-func (s *Server) operate(ctx context.Context, run *Run) (err error) {
+func (s *Server) operate(ctx context.Context, run *history.Run) (err error) {
 	defer func() { // a bug must not take the UI down
 		if p := recover(); p != nil {
 			err = fmt.Errorf("internal error: %v", p)
@@ -378,12 +416,7 @@ func (s *Server) operate(ctx context.Context, run *Run) (err error) {
 		return model.Errorf("workspace: %s", strings.Join(v.Errors, "; "))
 	}
 	what := strings.TrimSpace("envyard ui: " + req.Kind + " " + req.Flow)
-	eng := &engine.Engine{Version: s.cfg.Version, Out: run, What: what, OnEvent: func(ev engine.Event) {
-		if ev.Progress != nil {
-			ev.Progress.File = relPath(lw.Root(), ev.Progress.File)
-		}
-		run.event(ev)
-	}}
+	eng := &engine.Engine{Version: s.cfg.Version, Out: run, What: what, OnEvent: func(ev engine.Event) { run.Event(lw.Root(), ev) }}
 	popt := plan.Options{Local: req.Local, With: req.With, Mock: req.Mock, Tags: map[string]string{}}
 	for svc, tag := range req.Tags {
 		if svc == "" {
@@ -419,23 +452,25 @@ func (s *Server) operate(ctx context.Context, run *Run) (err error) {
 		if err != nil {
 			return err
 		}
-		run.event(engine.Event{Type: "plan", Flow: fl.Name, Plan: engine.ViewOf(p)})
+		run.Event(lw.Root(), engine.Event{Type: "plan", Flow: fl.Name, Plan: engine.ViewOf(p)})
 		_, err = eng.Up(ctx, lw, p, deploy)
 		return err
 	}
 
-	res, modes, err := eng.Test(ctx, lw, cat, flows, engine.TestOptions{Plan: popt, Deploy: deploy, SkipDeploy: req.SkipDeploy, Reset: req.Reset,
-		Together: req.Together && req.Flow == ""})
-	for i := range res.Cases {
-		res.Cases[i].File = relPath(lw.Root(), res.Cases[i].File)
+	chosen, flows, err := s.history.Choose(cat, flows, req)
+	if err != nil {
+		return err
 	}
+	if len(flows) == 0 {
+		fmt.Fprintln(run, "no scenario failed the last time that it ran")
+		return nil
+	}
+	res, modes, err := eng.Test(ctx, lw, cat, flows, engine.TestOptions{Only: chosen, Plan: popt, Deploy: deploy, SkipDeploy: req.SkipDeploy, Reset: req.Reset,
+		Together: req.Together && req.Flow == ""})
 	meta := report.Meta{Workspace: lw.Workspace.Name, Generated: time.Now(), Modes: modes}
-	view := report.Build(res, meta)
-	run.mu.Lock()
-	run.Passed, run.Failed, run.Report = res.Passed, res.Failed, &view
-	run.mu.Unlock()
+	run.SetResult(lw, &res, meta)
 	if len(res.Cases) > 0 {
-		if werr := report.Write(s.history.reportFile(run.ID), res, meta); werr != nil {
+		if werr := report.Write(s.history.ReportFile(run.ID), res, meta); werr != nil {
 			fmt.Fprintln(run, "cannot write the HTML report:", werr)
 		}
 	}
@@ -461,13 +496,6 @@ func list(v string) []string {
 		}
 	}
 	return out
-}
-
-func relPath(root, p string) string {
-	if r, err := filepath.Rel(root, p); err == nil && !strings.HasPrefix(r, "..") {
-		return filepath.ToSlash(r)
-	}
-	return p
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

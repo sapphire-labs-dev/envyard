@@ -46,6 +46,7 @@ type item struct {
 		Conditions                                   []struct{ Type, Status, Reason, Message string }
 		ContainerStatuses                            []struct {
 			RestartCount int
+			ImageID      string
 			State        containerState
 			LastState    containerState
 		}
@@ -278,6 +279,44 @@ func (c Cluster) ServiceLog(ctx context.Context, service string, lines int) stri
 		return ""
 	}
 	return c.log(ctx, pod, lines)
+}
+
+// maxScenarioLog is how much of a log goes with a scenario, in bytes: the end of it.
+const maxScenarioLog = 60_000
+
+// LogSince is what a service wrote since a moment, each line with its time.
+func (c Cluster) LogSince(ctx context.Context, service string, since time.Time) string {
+	items, err := c.rolloutItems(ctx)
+	if err != nil {
+		return ""
+	}
+	pod, ok := podOf(service, items)
+	if !ok {
+		return ""
+	}
+	since = since.Add(-time.Second) // the clocks of the cluster and of this machine are not the same one
+	args := []string{"logs", pod.Metadata.Name, "--timestamps", "--since-time=" + since.UTC().Format(time.RFC3339)}
+	return cutStart(c.logs(ctx, args...), maxScenarioLog)
+}
+
+// Digests are the images that the pods of the services run, as "sha256:...", by service.
+func (c Cluster) Digests(ctx context.Context) (map[string]string, error) {
+	items, err := c.rolloutItems(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, i := range items {
+		name := i.Metadata.Labels[k8s.LabelApp]
+		pod, ok := podOf(name, items)
+		if i.Kind != "Pod" || !ok || len(pod.Status.ContainerStatuses) == 0 {
+			continue
+		}
+		if _, digest, ok := strings.Cut(pod.Status.ContainerStatuses[0].ImageID, "sha256:"); ok {
+			out[name] = "sha256:" + digest
+		}
+	}
+	return out, nil
 }
 
 func (c Cluster) events(ctx context.Context, pod string) string {

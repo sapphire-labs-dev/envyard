@@ -29,6 +29,10 @@ type Cluster interface {
 	Restart(ctx context.Context, deployment string, env map[string]*string) error
 	RestoreEnv(ctx context.Context) ([]string, error)
 	ServiceLog(ctx context.Context, service string, lines int) string
+	// LogSince is what a service wrote since a moment, each line with its time.
+	LogSince(ctx context.Context, service string, since time.Time) string
+	// Digests are the images that the pods of the services run, by service.
+	Digests(ctx context.Context) (map[string]string, error)
 	SaveLogs(ctx context.Context, services []string, dir string, hide func(string) string) (int, error)
 }
 

@@ -29,7 +29,8 @@ type planFlags struct {
 	mock  []string
 	tag   []string
 
-	together bool // every flow, in one environment
+	asked    []string // --local as it was written
+	together bool     // every flow, in one environment
 }
 
 const togetherHelp = "run every flow in one environment, with all that they need: one deploy instead of one per flow, but more services at once"
@@ -46,20 +47,29 @@ const tagHelp = "image tag of published services: 'pr-42' for all, 'payments=pr-
 
 // options turns the flags into plan options; --tag accepts a default tag and svc=tag overrides.
 func (f *planFlags) options() plan.Options {
-	o := plan.Options{Local: f.local, With: f.with, Mock: f.mock, Tags: map[string]string{}}
-	for _, t := range f.tag {
-		if svc, tag, ok := strings.Cut(t, "="); ok {
-			o.Tags[strings.TrimSpace(svc)] = strings.TrimSpace(tag)
-		} else {
-			o.ImageTag = strings.TrimSpace(t)
-		}
-	}
+	tags := f.tags()
+	o := plan.Options{Local: f.local, With: f.with, Mock: f.mock, Tags: tags, ImageTag: tags[""]}
+	delete(tags, "")
 	return o
+}
+
+// tags are those of --tag, by service; "" is for all of them.
+func (f *planFlags) tags() map[string]string {
+	out := map[string]string{}
+	for _, t := range f.tag {
+		svc, tag, ok := strings.Cut(t, "=")
+		if !ok {
+			svc, tag = "", t
+		}
+		out[strings.TrimSpace(svc)] = strings.TrimSpace(tag)
+	}
+	return out
 }
 
 // useWorkingCopies turns '--local svc=path' into a path override (read the service from that folder,
 // e.g. your working copy) and leaves only service names in f.local.
 func (f *planFlags) useWorkingCopies() {
+	f.asked = f.local
 	loadOpts.Paths = map[string]string{}
 	var names []string
 	for _, l := range f.local {

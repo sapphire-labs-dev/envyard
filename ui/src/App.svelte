@@ -2,6 +2,7 @@
   import MapView from './views/MapView.svelte';
   import RunView from './views/RunView.svelte';
   import HistoryView from './views/HistoryView.svelte';
+  import InsightsView from './views/InsightsView.svelte';
   import Icon from './lib/Icon.svelte';
   import { get } from './lib/api.js';
 
@@ -31,7 +32,7 @@
 
   function changed() { version++; loadCluster(); }
 
-  const views = [['map', 'Map', 'map'], ['run', 'Run', 'play'], ['history', 'History', 'clock']];
+  const views = [['map', 'Map', 'map'], ['run', 'Run', 'play'], ['history', 'History', 'clock'], ['insights', 'Insights', 'chart']];
 </script>
 
 <div class="app">
@@ -91,8 +92,11 @@
       <MapView {workspace} initialFlow={params.get('flow') || ''} />
     {:else if view === 'run'}
       <RunView {workspace} {cluster} bind:current onchange={changed} />
+    {:else if view === 'insights'}
+      <InsightsView {version} onopen={(id) => { selected = id; view = 'history'; }} />
     {:else}
-      <HistoryView {workspace} bind:selected {version} tab={params.get('tab') || ''} onchange={changed} />
+      <HistoryView {workspace} bind:selected {version} tab={params.get('tab') || ''} onchange={changed}
+        onrerun={(id) => { current = id; view = 'run'; changed(); }} />
     {/if}
   </main>
 </div>
