@@ -6,6 +6,7 @@ All of them need Docker, kind and kubectl. "Maven" means that the example also n
 | Folder | What it shows | Needs |
 |---|---|---|
 | `request-reply` | An HTTP request that waits for its reply over Kafka, with workers that have no port (Go) | – |
+| `catalog` | Scenarios with many steps: Redis, metrics, faults, restarts, a table of cases, files in the container, and a topic and an API of somebody else (Go) | – |
 | `acme` | 5 Spring Boot services with Kafka, Postgres and Redis, mocks from the contracts, SQL checks, `@reset` | Maven |
 | `reviews` | One service with MongoDB and S3 (Node.js) | – |
 | `ledger` | Avro and Protobuf messages, with and without a Schema Registry, and MySQL (Go, Spring and Python) | Maven |

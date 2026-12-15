@@ -121,6 +121,10 @@ envyard test --flow checkout --local all          # deploys and runs the scenari
 envyard test --flow checkout --skip-deploy        # runs again against what is already up
 envyard test --local all --junit out/junit.xml    # every flow, with a report for CI
 envyard test --local all --report out/report.html # HTML report with each scenario's diagram
+envyard test --scenario "approved order"          # only this one; also file.flowyard:42
+envyard test --failed                             # only what failed the last time
+envyard test --uses payments --tag payments=1.4   # a version, in every flow that runs it
+envyard test --together                           # every flow in one environment: one deploy
 ```
 
 The HTML report is a single file (open it in a browser or keep it as a CI artifact). For each
@@ -138,6 +142,21 @@ Scenario: a declined payment rejects the order
   When [HTTP] POST /orders inputs [orders] with { "sku": "SKU-1", "quantity": 2 }
   Then [orders] [SQL] query "SELECT status FROM orders" with [ { "status": "REJECTED" } ]
   Then not [orders] [KAFKA_MESSAGE] outputs to (order-created) with { "status": "CONFIRMED" }
+```
+
+A scenario may have several steps, make a service fail or restart it, and look at Redis, metrics and how many times
+something happened:
+
+```
+Scenario: the supplier fails, and comes back
+  Fault [supplier] responds 503
+  When [HTTP] GET /products/LAMP-1 inputs [catalog]
+  Then [catalog] [HTTP] responds 200 with { "stock": null }
+  Fault [supplier] ends
+  When [HTTP] GET /products/LAMP-1 inputs [catalog]
+  Then [catalog] [HTTP] GET /stock/LAMP-1 inputs [supplier] exactly 1 times
+  Then [REDIS] key "product:LAMP-1" expires in 10m
+  Then [catalog] [METRICS] catalog_cache_total{result="miss"} increases by 1
 ```
 
 It can also send and check `headers {...}`, follow an id along the flow with a variable, and stand in for the
@@ -161,6 +180,14 @@ triggers the `When`, reads Kafka from the moment of the trigger and checks each 
         - line 20: no matching message on (payment-processed); 1 message(s) seen, closest:
           message differs: $.status: expected "DECLINED", got "APPROVED" (got {...})
         - (waited 3s; set @timeout('...') to wait longer)
+```
+
+Every run stays in the history of the workspace:
+
+```bash
+envyard history                                   # last runs, flaky and slower scenarios, failures by cause
+envyard bug                                       # the last failure as a bug report, ready to paste
+envyard coverage                                  # what the contracts have and no scenario touches
 ```
 
 ## 4. Published images: build only what you are changing
@@ -209,6 +236,10 @@ envyard ui          # opens http://localhost:7070
 - **Run** test/up/down with the same options as the CLI, following a **live pipeline**. A run can be
   cancelled, as with Ctrl+C in the terminal.
 - **History** of runs with the report (sequence diagrams) and the log.
+- **Insights**: flaky and slower scenarios, failures by cause and contract coverage.
+
+To share one machine among several teams, and to run from the CI, there is `envyard server`: one cluster, with a login, a
+queue and a namespace for each team. See the [reference](docs/reference.md#a-server-for-several-teams).
 
 The app is embedded in the binary. To work on it: `cd ui && npm install && npm run dev` (serves on
 :5173 and uses the API of an `envyard ui --no-open` running on :7070); `npm run build` updates
@@ -260,8 +291,8 @@ Field and output reference (`{{jdbcUrl}}`, `{{bootstrapServers}}`...):
   it from what it writes ([how](docs/reference.md#secrets)). Anything else in `env` is written as it is.
 - **Logins**: for private registries, the `docker login` of the registries in use is copied to the local kind cluster, and
   stays there until `envyard down`.
-- Envyard only talks to the kind cluster of the workspace (the context `kind-<cluster.name>`), never to another context of
-  your kubectl. `envyard down` deletes that cluster with all it has: do not give it the name of one you use for something else.
+- Envyard only talks to the kind cluster of the workspace, with a kubeconfig of its own: it neither reads nor changes yours.
+  `envyard kubectl` is for looking inside. `envyard down` deletes that cluster with all it has: do not give it the name of one you use for something else.
 - The entrypoint, the UI and the local registry listen on `127.0.0.1`. The infrastructure has fixed passwords, and is
   reachable only inside the cluster.
 
@@ -273,6 +304,9 @@ cmd/envyard-runtime  in-cluster binary: recording proxy and agent
 internal/agentapi    what the CLI and the agent say to each other
 internal/engine      orchestration (deploy, test) shared by the CLI and the UI
 internal/ui          server of `envyard ui` (embedded app)
+internal/server      `envyard server`: teams, login, memory, and the client of `envyard submit`
+internal/history     the runs, and what they say: flaky scenarios, causes, bug reports
+internal/coverage    contracts against scenarios and runs
 ui/                  the app's source (Svelte)
 tools/release        builds the binaries to download: go run ./tools/release -version 0.2.0
 internal/flowyard    .flowyard parsing and check
@@ -291,6 +325,7 @@ examples/ledger      Avro and Protobuf, with and without a Schema Registry, and 
 examples/reviews     HTTP service with MongoDB and S3 (Node.js)
 examples/shipping    RabbitMQ and SQS (Node.js, Spring and Python)
 examples/sensors     Consul (configuration and discovery) and CrateDB beside Postgres (Spring and Python)
+examples/catalog     Redis, metrics, faults, restarts, a table of cases, a topic and an API of somebody else (Go)
 examples/fleet       Consul (keys from a file), CrateDB, MongoDB and Kafka together (Vert.x)
 ```
 

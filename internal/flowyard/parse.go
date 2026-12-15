@@ -18,7 +18,7 @@ const Extension = ".flowyard"
 
 var (
 	tagRe     = regexp.MustCompile(`@([A-Za-z_][\w-]*)(?:\(\s*'([^']*)'\s*\))?`)
-	tagLineRe = regexp.MustCompile(`^(@[A-Za-z_][\w-]*(\(\s*'[^']*'\s*\))?\s*)+$`)
+	tagLineRe = regexp.MustCompile(`^(@[A-Za-z_][\w-]*(\(\s*'[^']*'\s*\))?\s*)+(#.*)?$`)
 	flowName  = regexp.MustCompile(`^[\pL\pN][\pL\pN ._-]{0,99}$`)
 )
 
@@ -92,7 +92,7 @@ func (p *parser) lines(lines []source) {
 		case text == "":
 			p.releaseTags()
 		case tagLineRe.MatchString(text):
-			for _, m := range tagRe.FindAllStringSubmatch(text, -1) {
+			for _, m := range tagRe.FindAllStringSubmatch(strings.TrimSuffix(text, tagLineRe.FindStringSubmatch(text)[3]), -1) {
 				p.tags = append(p.tags, Tag{Name: m[1], Arg: m[2], Line: line})
 			}
 		case text == "Before Flow:":

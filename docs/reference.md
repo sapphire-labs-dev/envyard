@@ -8,6 +8,8 @@
 - [Mocks](#mocks)
 - [Infrastructure](#infrastructure)
 - [How scenarios are observed](#how-scenarios-are-observed)
+- [History, bug reports and coverage](#history-bug-reports-and-coverage)
+- [A server for several teams](#a-server-for-several-teams)
 
 ## Workspace manifest
 
@@ -19,14 +21,16 @@ kind: Workspace
 name: acme
 
 cluster:
-  name: envyard           # kind cluster name
-  hostPort: 30080         # host port of the flow's entrypoint, for manual calls
+  name: envyard           # kind cluster name (this is the default)
+  namespace: envyard      # of the flow, inside the cluster (this is the default)
+  hostPort: 30080         # host port of the flow's entrypoint, for manual calls; default: the first free one from 30080
 
 defaults:
   imageTag: latest        # tag of published images without a version (this is the default)
 
 registry:
   local: true             # run a local registry that kind uses as a mirror (see below)
+  port: 5001              # where it listens; default: the first free one from 5001
 
 services:                 # name -> where its envyard.yaml lives
   gateway:  { path: services/gateway }                       # folder, relative to this file
@@ -47,7 +51,38 @@ services:                 # name -> where its envyard.yaml lives
 - `--local service=folder` reads a service from a folder, such as your working copy with uncommitted
   changes, and builds it from there.
 
+- The files that the manifest of a git service names have to be in its repository.
+
 Flows are not listed in the workspace: they come from the `@flow('name')` of the `.flowyard` files.
+
+### Topics of other systems
+
+A Kafka topic that no service of the workspace publishes, with the contract of its messages:
+
+```yaml
+# envyard-workspace.yaml
+topics:
+  price-changed:
+    asyncapi: topics/prices.yaml      # or avro, or proto and message; channel and registry as in provides.events
+```
+
+The files are relative to the workspace. `check` validates what the scenarios publish there, and the topic is no longer
+reported as unknown.
+
+### The cluster and kubectl
+
+Envyard has a kubeconfig of its own, with its cluster only, in the folder of the user's cache (`envyard/kube`). Your
+kubeconfig and your current context are neither read nor changed. To look inside the cluster:
+
+```bash
+envyard kubectl get pods
+envyard kubectl logs -f deployment/orders
+```
+
+`envyard kubectl` works in the namespace of the flow, and refuses the options that lead to another cluster.
+
+**Podman** is meant to work in place of Docker when it answers to the `docker` command (`podman-docker`). kind chooses it by
+itself, or with `KIND_EXPERIMENTAL_PROVIDER=podman`. The logins of `podman login` are read too.
 
 ### Contracts outside the services
 
@@ -137,8 +172,11 @@ infra:
 ```
 
 - Only `image` and `memory` can be changed, both optional. It is the same for every flow of the workspace.
-- It must be the same product: `kafka` is Redpanda, `s3` is RustFS and `sqs` is ElasticMQ, and they are started as such.
-  `mongodb` needs version 5.0 or later.
+- It must be the same product: `s3` is RustFS and `sqs` is ElasticMQ, and they are started as such. `mongodb` needs
+  version 5.0 or later. There are two exceptions, which Envyard knows by the name of the image:
+  - `kafka` is Redpanda, or Kafka itself with an image of Apache (`apache/kafka:3.9.1`) or Confluent (`cp-kafka`). A
+    Schema Registry runs next to it, and `{{schemaRegistryUrl}}` is its address;
+  - `mysql` is MySQL, or MariaDB with a `mariadb` image. Then `{{jdbcUrl}}` is `jdbc:mariadb://...`.
 - Private images are pulled with your docker login, like those of the services.
 
 ### Infrastructure of your own
@@ -214,10 +252,14 @@ health: /actuator/health                # HTTP readiness probe (optional; defaul
 # healthPort: 8081                      # the port of the probe, when it is not `port` (e.g. Spring's management.server.port)
 # morePorts: [9090]                     # others that services call, e.g. gRPC (see Other ports)
 # worker: true                          # no HTTP port at all (see Workers); replaces all the ports and health
+# metrics: { path: /metrics, port: 9090 } # for [METRICS]; the default path is this one, and the default port the main one
 resources: { memory: 512Mi, cpu: 500m } # limits; requests are half of them
 
 env:                                    # static environment variables
   JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=75"
+
+files:                                  # path in the container -> text file, relative to this one; up to 900 KB in all
+  /etc/payments/config.yaml: config/envyard.yaml
 
 provides:
   http:
@@ -244,7 +286,7 @@ requires:
         LEDGER_BASE_URL: "{{url}}"
 
 mock:
-  wiremock: mocks/wiremock              # WireMock mappings; they win over the OpenAPI mock
+  wiremock: mocks/wiremock              # folder of WireMock: mappings/ and __files/, or only the mappings; it wins over the OpenAPI mock
 ```
 
 Any language works: you say which environment variable receives which value.
@@ -252,6 +294,35 @@ Any language works: you say which environment variable receives which value.
 The name of a service is also its host in the cluster: up to 50 lowercase letters, digits and `-`. It cannot be the name of
 an infrastructure (`kafka`, `redis`...) or end with `-proxy`, `-real` or `-mock`. A field that does not exist is an
 error, in this file and in the workspace, so a typo does not go unnoticed.
+
+### Configuration files
+
+`files` puts text files in the container, for services that do not read their settings from environment variables. A file
+may have `{{infra.<name>.<output>}}`, `{{services.<name>.<output>}}` and `{{secret.NAME}}`, with the
+[outputs](#template-outputs) of what the service requires:
+
+```json
+{ "database": "{{infra.postgres.url}}", "supplier": "{{services.supplier.url}}" }
+```
+
+See [examples/catalog](../examples/catalog).
+
+### Services of somebody else
+
+The API of another company, or of a team that is not in the workspace, has a manifest with `kind: External`. It never runs
+for real, so it has no image: only a `port` and where its mock comes from.
+
+```yaml
+apiVersion: envyard.io/v1alpha1
+kind: External
+name: supplier
+port: 8080
+provides:
+  http: { openapi: api/openapi.yaml }
+mock: { wiremock: wiremock }
+```
+
+Scenarios can mock it, make it fail and check the calls that it gets, but not call it.
 
 ### Other ports
 
@@ -496,10 +567,10 @@ Scenario: approved order
 
 ```
 file      := line*
-tags      := "@flow('name')" (required, one per file) | "@timeout('15s')" | "@settle('2s')" | "@reset"
-hook      := ("Before Flow:" | "Before Scenario:") followed by indented actions and Mock lines
-scenario  := [scenario tags] "Scenario:" name
-             ("Mock" stub)*
+tags      := "@flow('name')" (required, one per file) | "@timeout('15s')" | "@settle('2s')" | "@reset" | "@reset('flow')"
+hook      := ("Before Flow:" | "Before Scenario:") followed by indented actions, Wait until, Mock and Fault lines
+scenario  := [scenario tags] "Scenario:" name stage+ ["Examples:" table]
+stage     := (Mock | Fault | Restart | "Given" action | "Wait until" check)*
              "When" action
              ("Then" ["not"] check)*
 comment   := "#" to the end of the line
@@ -507,11 +578,54 @@ comment   := "#" to the end of the line
 
 - Tags before the first `Scenario:` apply to the file; tags right above a `Scenario:` apply to it only.
 - Scenario names are unique within a file.
-- Every scenario has exactly one `When`. Only `Mock` lines may come before it.
+- A scenario has one `When` or more. After the `Then` lines another stage may start, and each `Then` only looks at what
+  happened after the `When` above it. The scenario stops at the first stage that fails.
+
+| Line | Meaning |
+|---|---|
+| `Given <action>` | Envyard does it, and goes on; a request that is answered 400 or more fails the scenario |
+| `Wait until <check>` | goes on when the check is true, or fails after the `@timeout`. For what can be looked at now: a database, a Redis key, a metric or an HTTP GET |
+| `Mock ...`, `Fault ...` | in place before the `When`, until the end of the scenario |
+| `Restart [svc] [with env {...}]` | starts the service again, and waits until it is ready |
+
+```
+Scenario: an order is paid and then sent
+  Given [HTTP] PUT /stock/SKU-1 inputs [inventory] with { "available": 10 }
+  When [HTTP] POST /orders inputs [orders] with { "sku": "SKU-1" }
+  Then [orders] [HTTP] responds 201 with { "id": "$id" }
+  Wait until [orders] [SQL] query "SELECT 1 FROM orders WHERE id = '${id}' AND status = 'PAID'"
+  When [HTTP] POST /orders/$id/send inputs [orders]
+  Then [orders] [KAFKA_MESSAGE] outputs to (order-sent) exactly 1 times with { "orderId": "$id" }
+```
+
+| Tag of a scenario | Meaning |
+|---|---|
+| `@timeout('30s')` | how long each stage waits for its `Then` lines, and each `Wait until` (default 10s) |
+| `@settle('2s')` | how long `Then not`, `exactly` and `at most` watch; see [Execution and timing](#execution-and-timing) |
+| `@reset` | cleans the state before the scenario. `@reset('flow')`, only at the top of the file, does it once, before the first one |
+| `@depends('name')` | does not run if that scenario, above in the same file, did not pass. Choosing one runs the other too |
+
+### A scenario with a table
+
+`Examples:`, at the end of a scenario, runs it once for each row, with `<name>` replaced by the value of that column
+anywhere in its lines. `\|` is a `|` inside a value.
+
+```
+Scenario: an order of <quantity> is <status>
+  When [HTTP] POST /orders inputs [orders] with { "sku": "SKU-1", "quantity": <quantity> }
+  Then [orders] [HTTP] responds <code> with { "status": "<status>" }
+
+  Examples:
+    | quantity | code | status    |
+    | 1        | 201  | CONFIRMED |
+    | 999      | 409  | REJECTED  |
+```
+
+Each row is a scenario of its own in the reports. If the name has no column in it, the values are added to it.
 
 ### Instructions
 
-**Actions**, performed by Envyard (in `When` and in hooks):
+**Actions**, performed by Envyard (in `When`, `Given` and in hooks):
 
 | Instruction | Meaning |
 |---|---|
@@ -524,13 +638,19 @@ comment   := "#" to the end of the line
 | `[SQL] executes "<sql>" on [svc]` | Envyard runs the statement on the database of `svc` |
 | `[CRATE] executes "<sql>" on [svc]` | the same, on the CrateDB of `svc` |
 | `[MONGO] executes <json> on [svc]` | Envyard runs the [command](https://www.mongodb.com/docs/manual/reference/command/) on the MongoDB database of `svc` |
+| `[REDIS] executes "<command>" [with <json or "text">]` | Envyard runs the command, written as in `redis-cli`; what comes after `with` is its last argument |
 
-**Stubs** (before the `When`, or in hooks):
+**Stubs and faults** (before the `When`, or in hooks):
 
 | Instruction | Meaning |
 |---|---|
 | `Mock [svc] [HTTP] <METHOD> <path> responds <status> [with <json>]` | during the scenario, `svc` answers this to that request |
 | `Mock on (<topic>) [with <json>] outputs to (<topic>) with <json>` | during the scenario, Envyard answers each matching message of the first topic on the second |
+| `Fault [svc] responds <status> [with <json>]` | every call to `svc` gets this answer |
+| `Fault [svc] delays <duration>` | every call to `svc` is answered later (`3s`) |
+| `Fault [svc] is unreachable` | the connections to `svc` are closed without an answer |
+| `Fault [svc] ends` | in a later stage: `svc` works again |
+| `Restart [svc] [with env {...}]` | only in scenarios: starts the pod of `svc` again, with these variables changed (`null` takes one away). The next scenario has the original ones |
 
 **Checks** (in `Then`):
 
@@ -545,10 +665,19 @@ comment   := "#" to the end of the line
 | `[svc] [SQL] query "<select>" [with <json>]` | the result of the query on the database of `svc` |
 | `[svc] [CRATE] query "<select>" [with <json>]` | the same, on the CrateDB of `svc` |
 | `[svc] [MONGO] query (<collection>) [<filter>] [with <json>]` | the documents of the collection that match the filter |
+| `[svc] [HTTP] GET <path> responds <status> [matching "<regular expression>"] [with <json>]` | Envyard asks `svc` until it answers this |
+| `[REDIS] key "<key>" [expires in <duration> [within <duration>]] [with <json or "text">]` | the key is there. `*`, `?` and `[` make it a pattern; `never expires` is for one without an end |
+| `[REDIS] no key "<key>"` | the key is not there |
+| `[svc] [METRICS] <name>{<label>="<value>"} increases by <n>` | the sum of the series with these labels, since the `When`. Also `does not change`, `is <n>`, `is at least <n>` and `is at most <n>` |
 | `not [from] [HTTP] <METHOD> <path> inputs [to] [with <json>]` | `to` did **not** receive this from `from` |
 | `not [svc] [KAFKA_MESSAGE] outputs to (<topic>) [with <json>]` | `svc` did **not** publish this |
 | `not [svc] [S3] outputs to (<bucket>/<key>) [with <json or "text">]` | this object was **not** written after the trigger |
 
+- Calls, messages and objects may say **how many times**, before `headers` and `with`: `exactly 2 times`, `at least 2 times`
+  or `at most 1 time`. Without it, once is enough.
+- `expires in 10m` accepts a tenth more or less; `within` says another margin. Durations go up to days: `30d`.
+- `[METRICS]` reads the format of Prometheus, from `metrics` in the manifest. `[svc]` before `[REDIS]` is optional and only
+  for who reads.
 - `query` without `with` expects at least one row; `with [ {...}, ... ]` compares the rows in order
   (same count); `with { ... }` expects one of the rows to match. The same goes for documents.
 - S3 objects: `*` in a checked key is any text (`exports/*.csv`). A string is compared with the content as text
@@ -582,8 +711,8 @@ headers.
 
 ### Variables
 
-A string that is just `$name`, in the JSON or the headers of a `Then`, **captures** a value in the first line
-that uses it; the next lines must have the same value. This follows an id along a flow:
+A string that is just `$name`, in the JSON or the headers of a `Then` or `Wait until`, **captures** a value in the first
+line that uses it; the next lines must have the same value. This follows an id along a flow:
 
 ```
 Then [orders] [KAFKA_MESSAGE] outputs to (order-requested) with { "correlationId": "$id" }
@@ -591,10 +720,20 @@ Then [billing] [KAFKA_MESSAGE] outputs to (order-result) with { "correlationId":
 ```
 
 - The first message (or request) that matches the rest of the line is the one captured; lines that use the
-  variable wait for it. Variables last for one scenario.
+  variable wait for it. Variables last for one scenario; those of `Before Flow:`, for all of the file.
+- Once captured, it can be used in the next actions, mocks and checks. Inside another text it is `${id}`; in paths and Redis
+  keys, `$id` is enough: `GET /orders/$id`, `"SELECT 1 FROM orders WHERE id = '${id}'"`. In a path and in SQL it is escaped.
+- `as $name`, at the end of a check, keeps all of what it found: the message, the body or the rows.
+- An action can send a variable again, with changes: `with $order and { "quantity": 3 } without ("debug", "customer.email")`.
+  `and` changes fields, also inside other objects, and `without` takes them away.
 - `Then not` only compares: a `Then` above it must capture the variable.
-- Actions (`When`, hooks) and HTTP mocks cannot use variables.
 - The value is compared as text, so a number in a body equals the same number in a header.
+
+```
+Then [orders] [KAFKA_MESSAGE] outputs to (order-created) with { "sku": "SKU-1" } as $event
+When [KAFKA_MESSAGE] inputs to (order-created) with $event        # the same event again
+Then not [billing] [HTTP] POST /invoices inputs [invoices]
+```
 
 ### Kafka mocks
 
@@ -621,7 +760,7 @@ Mock on (order-requested) with { "correlationId": "$id" } outputs to (order-resu
 
 ### Execution and timing
 
-- The `When` is the **trigger**: it runs once. An HTTP trigger waits 30s for the response, or `@timeout` when
+- The `When` is the **trigger** of its stage: it runs once. An HTTP trigger waits 30s for the response, or `@timeout` when
   that is longer.
 - If the trigger fails (e.g. no response in time), every `Then` is checked once and the report still shows
   what happened, so you can see where the flow stopped.
@@ -629,8 +768,11 @@ Mock on (order-requested) with { "correlationId": "$id" } outputs to (order-resu
   scenario). The order of `Then` lines is only for reading: parallel calls pass.
 - At the trigger, Envyard notes the position of every Kafka topic and clears the proxies'
   recordings, so checks only see what happened after it.
-- **Negative** checks (`Then not`) fail as soon as the forbidden thing appears. They watch until the
-  positive checks are done and at least `@settle` (default 2s) has passed since the trigger.
+- Checks with a **limit** (`Then not`, `exactly`, `at most`, `does not change`, `increases by`) fail as soon as there is too
+  much. They watch until the others are done and the services have nothing more to do: no request going on, no message
+  to read, for 0.6s; or until 2s after the trigger. With RabbitMQ or SQS in the flow they always watch for the 2s.
+- **Use `@settle('5s')` when something happens later by itself**: an outbox that is read every few seconds, a timer, a retry.
+  From outside the service looks idle until then. With `@settle`, the checks watch for all of that time.
 - `Mock` lines (of the scenario and of its hooks) are installed before the hooks run and removed
   afterwards: each scenario starts without the previous one's stubs.
 
@@ -638,7 +780,20 @@ Mock on (order-requested) with { "correlationId": "$id" } outputs to (order-resu
 
 - `Before Flow:` runs once, before the first scenario of the file.
 - `Before Scenario:` runs before each scenario.
-- Both accept the same actions as `When` (HTTP, Kafka, RabbitMQ, SQS, SQL, CrateDB, MongoDB, S3) and `Mock` lines.
+- Both accept the same actions as `When`, without the keyword, and `Wait until`, `Mock` and `Fault` lines.
+
+### Choosing what to run
+
+| Option of `envyard test` | Runs |
+|---|---|
+| `--flow orders` | the scenarios of one flow |
+| `--scenario "payment is refused"` | one scenario: its name, a part of it, a pattern with `*`, or `file.flowyard:42`. Repeatable |
+| `--failed` | the scenarios that failed the last time that each one ran |
+| `--uses payments` | the flows in which `payments` runs for real, e.g. to test a new version of it |
+| `--together` | every flow in one environment, with all that they need: one deploy instead of one per flow |
+
+With `--together`, a service that one flow mocks and another runs for real is real for both: `plan --together` warns about
+it, and a scenario that counts on the mock may fail. It also needs the memory for all the services at once.
 
 ### When something does not start
 
@@ -649,8 +804,9 @@ Mock on (order-requested) with { "correlationId": "$id" } outputs to (order-resu
 
 ### One run at a time
 
-A cluster runs one flow at a time. A second `test`, `up`, `down` or run of the UI on the same cluster stops at once and
-says what is using it. Workspaces with another `cluster.name` (and `cluster.hostPort`) do not get in each other's way.
+A cluster runs one flow at a time. A second `test`, `up`, `down` or run of the UI on the same cluster says what is using it
+and waits for it to finish; `test` and `up` fail instead with `--no-wait`. Workspaces with another `cluster.name` do not get
+in each other's way. Several teams can share a cluster with [a server](#a-server-for-several-teams).
 
 ### Cancelling
 
@@ -697,11 +853,12 @@ folder). A flow with `check` errors is not used.
 
 ```
 participants = targets and callers of HTTP instructions (hooks included)
-               + publishers checked on Kafka, across every scenario of the flow
+               + publishers checked on Kafka, and services with a database, a metric or an endpoint to
+                 look at, across every scenario of the flow
 real         = participants ∪ --with − --mock
 mocked       = dependencies of real services that are not real
 skipped      = catalog − real − mocked
-infra        = requires.infra of real services (+ kafka, rabbitmq, sqs and s3 when a scenario uses them)
+infra        = requires.infra of real services (+ kafka, rabbitmq, sqs, s3 and redis when a scenario uses them)
 local        = --local (real services only; "all" means every real one)
 entrypoint   = target of the first HTTP When; exposed on the host (hostPort) for manual use
 ```
@@ -725,7 +882,7 @@ entrypoint   = target of the first HTTP When; exposed on the host (hostPort) for
 
 | Rule | Level |
 |---|---|
-| syntax, one `@flow`, `When` first in the scenario, unique names | error |
+| syntax, one `@flow`, a `When` in each scenario, unique names, `@depends` on a scenario above | error |
 | every `[svc]` exists in the catalog | error |
 | HTTP: the target has `provides.http.openapi` | warning (cannot validate) |
 | HTTP: `METHOD path` exists in the target's OpenAPI (`/inventory/{sku}` accepts `/inventory/SKU-1`) | error |
@@ -742,8 +899,10 @@ entrypoint   = target of the first HTTP When; exposed on the host (hostPort) for
 | a variable is captured before it is used | error |
 | `[SQL]`: the service declares `postgres` or `mysql` in `requires.infra` | error |
 | `[MONGO]`: the service declares `mongodb`, and the command or filter is valid | error |
+| `[REDIS]`: some service declares `redis` in `requires.infra` | error |
+| an `External` service is only mocked, made to fail or checked for the calls that it gets | error |
 | `[S3]`: the service (any service, for `inputs`) declares the bucket in `requires.infra.s3.buckets` | error |
-| `Then not` only with HTTP calls, messages and S3 objects; `Mock` only before the `When` | error |
+| `Then not` only with HTTP calls, messages, S3 objects and Redis keys; `Mock`, `Fault` and `Restart` only before a `When` | error |
 
 The contract is the source of truth: when the `payments` OpenAPI changes, scenarios that fell out of
 date fail before anything runs.
@@ -752,7 +911,7 @@ date fail before anything runs.
 
 | Priority | Source | Engine |
 |---|---|---|
-| 1 | `mock.wiremock` (JSON mappings) | WireMock |
+| 1 | `mock.wiremock` (the standard folder, with `bodyFileName` from `__files/`) | WireMock |
 | 2 | `provides.http.openapi` | Prism (answers with the `examples`) |
 | — | `Mock [...]` in a scenario | the recording proxy answers before forwarding (works for mocks **and** real services) |
 
@@ -761,14 +920,14 @@ date fail before anything runs.
 | Capability | Image | Notes |
 |---|---|---|
 | `postgres` | `postgres:16-alpine` | user and password `envyard`; one database per service |
-| `mysql` | `mysql:8.4` | user and password `envyard`; one database per service. `BOOLEAN` columns are `0`/`1` |
+| `mysql` | `mysql:8.4` | user and password `envyard`; one database per service. `BOOLEAN` columns are `0`/`1`. [Or MariaDB](#another-version-of-the-infrastructure) |
 | `mongodb` | `mongo:8.0` | a replica set of one member, so transactions and change streams work; no authentication |
 | `cratedb` | `crate:6.5.2` | one node with a 384 MB heap (about 600 MB of memory); user `crate`, no password |
 | `consul` | `hashicorp/consul:2.1.1` | behind the agent, which registers the services at their proxies |
 | `s3` | [RustFS](https://github.com/rustfs/rustfs) | S3 API; MinIO no longer publishes images |
 | `rabbitmq` | RabbitMQ 4 | its tracer copies every published message to the agent |
 | `sqs` | ElasticMQ | behind a recording proxy that tells which messages were sent |
-| `kafka` | Redpanda (dev-container mode) | Kafka API and Schema Registry, light; topics are created on first use |
+| `kafka` | Redpanda (dev-container mode) | Kafka API and Schema Registry, light; topics are created on first use. [Or Apache Kafka](#another-version-of-the-infrastructure) |
 | `redis` | `redis:7-alpine` | |
 
 ## How scenarios are observed
@@ -786,3 +945,101 @@ date fail before anything runs.
 - The response of a `When` is checked as the service sent it: a redirect is not followed. It may have up to 16 MB.
 - Kafka is read like a consumer with `read_committed`: a message counts when its transaction is committed.
 - Proxy and agent are the same small Go binary, `envyard-runtime`.
+
+## History, bug reports and coverage
+
+Every run of `envyard test` and of the UI stays in `.envyard/runs`, up to the last 300: the result of each line with what
+it got, the requests and messages, the versions of the images (with their digests) and, for the scenarios that failed, the
+logs of the services while they ran.
+
+| Command | Shows |
+|---|---|
+| `envyard history` | the last runs; scenarios that are flaky (they changed between passing and failing more than once) or slower (over 1.5 times their usual time); failures by cause |
+| `envyard bug ["scenario"]` | a failed scenario as a bug report in Markdown: how to repeat it, the lines, the error, the last exchanges, the versions |
+| `envyard coverage [--service orders]` | for each answer in the OpenAPI and each message of a service, whether a scenario has a line for it (declared) and whether it happened in the last runs (observed) |
+
+The UI has the same in *Insights* and in each run. A run in which the environment itself failed does not count as a failure
+of its scenarios.
+
+Failures have one of these causes: `infra`, `test`, `assertion` or `unknown`. The workspace can name its own, with regular
+expressions; the first one that matches counts:
+
+```yaml
+# envyard-workspace.yaml
+failures:
+  - { match: "HikariPool.*timed out", cause: database pool }
+```
+
+## A server for several teams
+
+`envyard server` runs on a shared machine with Docker, kind, kubectl and git. The teams use its UI from their browsers, and
+the CI sends runs to it. There is **one cluster**; each team has a workspace, a queue, a history and a namespace.
+
+```yaml
+# envyard-server.yaml; the paths are relative to this file
+cluster: envyard-server          # only the server uses it (this is the default)
+listen: 0.0.0.0:7070             # default 127.0.0.1:7070
+url: https://envyard.acme.com    # how people reach it, if something in front of it has another address
+tls: { cert: cert.pem, key: key.pem }
+# plaintext: true                # instead of tls, when something in front of the server has it
+memory: 24Gi                     # for all the teams; default: what the cluster has, less 1 GiB
+timeout: 1h                      # of a run (this is the default)
+keep: 2h                         # how long an environment from "up" stays when others need its room (this is the default)
+
+teams:
+  checkout:
+    workspace: checkout/envyard-workspace.yaml   # a folder for each team
+    pull: true                   # "git pull --ff-only" in that folder before each run
+    memory: 8Gi                  # the most that its environment can have; default: no limit
+    secrets: checkout.env        # its {{secret.NAME}}, as NAME=value lines
+    entryPort: 7101              # where the entrypoint of its flow answers
+    builds: false                # true: it may build services here, from their git refs
+
+users:
+  ana: { token: "sha256:...", teams: [checkout] }
+  ci:  { token: "sha256:...", teams: ["*"] }
+```
+
+```bash
+envyard server token ana                  # prints the token, only once, and the line for the configuration
+envyard server -c envyard-server.yaml
+```
+
+### How the teams share it
+
+- The runs of a team go one after the other, in order. Those of different teams go at the same time.
+- Before a deploy, the server adds up the memory limits of its pods. Without room for it, the environment that has been idle
+  for longer is deleted, whatever its team; if all of them are in use, the run waits and its log says for whom.
+- `down` deletes only the namespace of the team. The `cluster` of the workspace is ignored: the server chooses it.
+- The server runs published images (`--tag`) and, with `builds: true`, git refs. It cannot see the code in your machine.
+
+### From the CI
+
+```bash
+export ENVYARD_TOKEN=...                  # from the secrets of the CI
+envyard submit --server https://envyard.acme.com --team checkout --tag orders=pr-42 --junit out/junit.xml
+```
+
+It shows the log of the run, waits for it and fails if a scenario does. If it is interrupted, the run is cancelled. The same
+over HTTP, with the header `Authorization: Bearer <token>`:
+
+| Request | Does |
+|---|---|
+| `POST /t/<team>/api/runs` with `{"kind": "test", "flow": "orders", "tags": {"orders": "pr-42"}}` | starts a run (`test`, `up` or `down`) and answers with its `id` |
+| `GET /t/<team>/api/runs/<id>` | the run, with its `status` |
+| `GET /t/<team>/api/runs/<id>/stream` | its log and progress, as server-sent events |
+| `GET /t/<team>/api/runs/<id>/junit.xml` | its JUnit report |
+| `POST /t/<team>/api/runs/<id>/cancel` | cancels it |
+
+### What to know before installing it
+
+- **The teams do not get in each other's way, but they are not protected from each other.** Their pods are in one cluster,
+  without network policies. Do not use it for teams that must not trust each other.
+- Whoever can change the workspace of a team runs commands on the server (`contracts.fetch`); with `builds: true`, so does
+  whoever can push to the repositories of its services. Run it with a user that has nothing else on that machine.
+- A service of a git repository reads only files of that repository, and the secrets of a team come only from its `secrets`
+  file, never from the environment of the server. Any branch of its services can use them.
+- The server pulls images with the `docker login` of its user: give that user access only to what the teams may run.
+- `entryPort` has no login. Leave it out if the port can be reached by people who should not call it.
+- The tokens do not expire: to take one away, delete its line and start the server again. Browsers stay logged in for 12 hours.
+- The history and the reports have the requests, messages and logs as they were. Use test data.
