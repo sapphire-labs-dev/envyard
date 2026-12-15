@@ -13,7 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/hamba/avro/v2"
+	"github.com/twmb/avro"
 
 	"github.com/sapphire-labs-dev/envyard/internal/jsonmatch"
 )
@@ -21,127 +21,152 @@ import (
 // BinaryPrefix marks bytes that are not text.
 const BinaryPrefix = "base64:"
 
+// Logical types with their own JSON. The others are shown as the type they are written with.
+const (
+	Decimal         = "decimal"
+	Date            = "date"
+	TimestampMillis = "timestamp-millis"
+	TimestampMicros = "timestamp-micros"
+)
+
+// Schema is a parsed schema, or a type inside it. Names are resolved, so a recursive type points to itself.
+type Schema struct {
+	Type     string // record, enum, array, map, union, fixed or a primitive
+	Logical  string // logical type, if any
+	Name     string // full name of a record, enum or fixed
+	Fields   []Field
+	Of       *Schema // items of an array, values of a map
+	Branches []*Schema
+	Symbols  []string
+	Size     int // of a fixed
+	Scale    int // of a decimal
+
+	codec *avro.Schema // only in what Parse returns
+}
+
+// Field is a field of a record.
+type Field struct {
+	Name       string
+	Type       *Schema
+	HasDefault bool
+}
+
 // Parse reads a schema. References are the schemas it uses by name, in order of dependency.
-func Parse(schema string, references ...string) (avro.Schema, error) {
-	cache := &avro.SchemaCache{} // not the library's global one: versions of a schema share its name
-	for _, r := range references {
-		if _, err := avro.ParseWithCache(r, "", cache); err != nil {
+func Parse(schema string, references ...string) (*Schema, error) {
+	var cache avro.SchemaCache
+	b := builder{}
+	for i, r := range references {
+		if slices.Contains(references[:i], r) {
+			continue
+		}
+		s, err := cache.Parse(r, options...)
+		if err != nil {
 			return nil, err
 		}
+		b.build(s.Root(), "")
 	}
-	return avro.ParseWithCache(schema, "", cache)
+	s, err := cache.Parse(schema, options...)
+	if err != nil {
+		return nil, err
+	}
+	out := *b.build(s.Root(), "")
+	out.codec = s
+	return &out, nil
+}
+
+// options make the library return numbers and bytes as the JSON of this package.
+var options = []avro.SchemaOpt{
+	avro.WithLaxNames(avro.JavaNaming),
+	avro.CustomType{AvroType: "int", Decode: func(v any, n *avro.SchemaNode) (any, error) {
+		return intOut(logicalOf(n), int64(v.(int32))), nil
+	}},
+	avro.CustomType{AvroType: "long", Decode: func(v any, n *avro.SchemaNode) (any, error) {
+		return intOut(logicalOf(n), v.(int64)), nil
+	}},
+	avro.CustomType{AvroType: "float", Decode: func(v any, _ *avro.SchemaNode) (any, error) {
+		return floatOut(float64(v.(float32)), 32), nil
+	}},
+	avro.CustomType{AvroType: "double", Decode: func(v any, _ *avro.SchemaNode) (any, error) {
+		return floatOut(v.(float64), 64), nil
+	}},
+	avro.CustomType{AvroType: "bytes", Decode: decodeBytes},
+	avro.CustomType{AvroType: "fixed", Decode: decodeBytes},
+}
+
+func decodeBytes(v any, n *avro.SchemaNode) (any, error) {
+	return bytesOut(logicalOf(n), n.Scale, v.([]byte)), nil
+}
+
+// logicalOf ignores a logicalType written on a field instead of on its type, as the Java serializers do.
+func logicalOf(n *avro.SchemaNode) string {
+	if n.Props["logicalType"] == nil || !n.OkLogicalType() {
+		return ""
+	}
+	return n.LogicalType
+}
+
+// builder has the named types seen so far.
+type builder map[string]*Schema
+
+func (b builder) build(n *avro.SchemaNode, space string) *Schema {
+	s := &Schema{Type: n.Type, Logical: logicalOf(n), Symbols: n.Symbols, Size: n.Size, Scale: n.Scale}
+	switch n.Type {
+	case "null", "boolean", "int", "long", "float", "double", "string", "bytes":
+	case "array":
+		s.Of = b.build(n.Items, space)
+	case "map":
+		s.Of = b.build(n.Values, space)
+	case "union":
+		for i := range n.Branches {
+			s.Branches = append(s.Branches, b.build(&n.Branches[i], space))
+		}
+	case "record", "error", "enum", "fixed":
+		s.Name, space = n.Name, n.Namespace
+		if i := strings.LastIndex(n.Name, "."); i >= 0 {
+			space = n.Name[:i]
+		} else if space != "" {
+			s.Name = space + "." + n.Name
+		}
+		b[s.Name] = s // before its fields, which may use it
+		if n.Type == "error" {
+			s.Type = "record"
+		}
+		for i := range n.Fields {
+			f := &n.Fields[i]
+			s.Fields = append(s.Fields, Field{f.Name, b.build(&f.Type, space), f.HasDefault})
+		}
+	default: // a name; the library checked that it exists
+		if known := b[space+"."+n.Type]; known != nil && !strings.Contains(n.Type, ".") {
+			return known
+		}
+		return b[n.Type]
+	}
+	return s
 }
 
 // Decode turns an Avro value into JSON (numbers as json.Number).
-func Decode(s avro.Schema, data []byte) (any, error) {
-	r := avro.NewReader(nil, 0)
-	r.Reset(data)
-	v := read(r, s)
-	if r.Error != nil {
-		return nil, r.Error
-	}
-	return v, nil
+func Decode(s *Schema, data []byte) (any, error) {
+	var v any
+	_, err := s.codec.Decode(data, &v)
+	return v, err
 }
 
 // Encode turns JSON (numbers as json.Number) into an Avro value. Missing fields take their default.
-func Encode(s avro.Schema, v any) ([]byte, error) {
-	var buf strings.Builder
-	w := avro.NewWriter(&buf, 512)
-	if err := write(w, s, v, "$"); err != nil {
+func Encode(s *Schema, v any) ([]byte, error) {
+	native, err := toAvro(s, v, "$")
+	if err != nil {
 		return nil, err
 	}
-	if err := w.Flush(); err != nil {
-		return nil, err
-	}
-	return []byte(buf.String()), nil
+	return s.codec.Encode(native)
 }
 
-// Logical returns the logical type of a schema, if any.
-func Logical(s avro.Schema) avro.LogicalType {
-	if l, ok := s.(avro.LogicalTypeSchema); ok && l.Logical() != nil {
-		return l.Logical().Type()
-	}
-	return ""
-}
-
-func scaleOf(s avro.Schema) int {
-	return s.(avro.LogicalTypeSchema).Logical().(*avro.DecimalLogicalSchema).Scale()
-}
-
-func read(r *avro.Reader, s avro.Schema) any {
-	if r.Error != nil {
-		return nil
-	}
-	switch t := s.(type) {
-	case *avro.RefSchema:
-		return read(r, t.Schema())
-	case *avro.RecordSchema:
-		out := map[string]any{}
-		for _, f := range t.Fields() {
-			out[f.Name()] = read(r, f.Type())
-		}
-		return out
-	case *avro.EnumSchema:
-		sym, ok := t.Symbol(int(r.ReadInt()))
-		if !ok {
-			r.ReportError("enum", "unknown symbol")
-		}
-		return sym
-	case *avro.ArraySchema:
-		out := []any{}
-		r.ReadArrayCB(func(r *avro.Reader) bool {
-			out = append(out, read(r, t.Items()))
-			return r.Error == nil
-		})
-		return out
-	case *avro.MapSchema:
-		out := map[string]any{}
-		r.ReadMapCB(func(r *avro.Reader, key string) bool {
-			out[key] = read(r, t.Values())
-			return r.Error == nil
-		})
-		return out
-	case *avro.UnionSchema:
-		i := r.ReadLong()
-		if i < 0 || int(i) >= len(t.Types()) {
-			r.ReportError("union", "unknown branch")
-			return nil
-		}
-		return read(r, t.Types()[i])
-	case *avro.FixedSchema:
-		b := make([]byte, t.Size())
-		r.Read(b)
-		return bytesOut(s, b)
-	}
-	switch s.Type() {
-	case avro.Null:
-		return nil
-	case avro.Boolean:
-		return r.ReadBool()
-	case avro.Int:
-		return intOut(s, int64(r.ReadInt()))
-	case avro.Long:
-		return intOut(s, r.ReadLong())
-	case avro.Float:
-		return floatOut(float64(r.ReadFloat()), 32)
-	case avro.Double:
-		return floatOut(r.ReadDouble(), 64)
-	case avro.String:
-		return r.ReadString()
-	case avro.Bytes:
-		return bytesOut(s, r.ReadBytes())
-	}
-	r.ReportError("read", "unsupported type "+string(s.Type()))
-	return nil
-}
-
-func intOut(s avro.Schema, n int64) any {
-	switch Logical(s) {
-	case avro.Date:
+func intOut(logical string, n int64) any {
+	switch logical {
+	case Date:
 		return time.Unix(n*86400, 0).UTC().Format(time.DateOnly)
-	case avro.TimestampMillis:
+	case TimestampMillis:
 		return time.UnixMilli(n).UTC().Format(time.RFC3339Nano)
-	case avro.TimestampMicros:
+	case TimestampMicros:
 		return time.UnixMicro(n).UTC().Format(time.RFC3339Nano)
 	}
 	return json.Number(fmt.Sprint(n))
@@ -157,13 +182,12 @@ func floatOut(f float64, bits int) any {
 	return json.Number(fmt.Sprint(f))
 }
 
-func bytesOut(s avro.Schema, b []byte) any {
-	if Logical(s) == avro.Decimal {
+func bytesOut(logical string, scale int, b []byte) any {
+	if logical == Decimal {
 		n := new(big.Int).SetBytes(b)
 		if len(b) > 0 && b[0]&0x80 != 0 { // two's complement
 			n.Sub(n, new(big.Int).Lsh(big.NewInt(1), uint(len(b)*8)))
 		}
-		scale := scaleOf(s)
 		den := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scale)), nil)
 		return json.Number(new(big.Rat).SetFrac(n, den).FloatString(scale))
 	}
@@ -173,159 +197,139 @@ func bytesOut(s avro.Schema, b []byte) any {
 	return BinaryPrefix + base64.StdEncoding.EncodeToString(b)
 }
 
-func write(w *avro.Writer, s avro.Schema, v any, path string) error {
-	bad := func(want string) error { return fmt.Errorf("%s: expected %s, got %s", path, want, jsonmatch.Text(v)) }
-	switch t := s.(type) {
-	case *avro.RefSchema:
-		return write(w, t.Schema(), v, path)
-	case *avro.RecordSchema:
+// toAvro checks a value and returns what the library takes for it.
+func toAvro(s *Schema, v any, path string) (any, error) {
+	bad := func(want string) (any, error) {
+		return nil, fmt.Errorf("%s: expected %s, got %s", path, want, jsonmatch.Text(v))
+	}
+	switch s.Type {
+	case "record":
 		m, ok := v.(map[string]any)
 		if !ok {
 			return bad("an object")
 		}
-		known := map[string]bool{}
-		for _, f := range t.Fields() {
-			known[f.Name()] = true
-			fv, ok := m[f.Name()]
+		out := map[string]any{}
+		for _, f := range s.Fields {
+			fv, ok := m[f.Name]
 			if !ok {
-				if !f.HasDefault() {
-					return fmt.Errorf("%s: missing field '%s'", path, f.Name())
+				if !f.HasDefault {
+					return nil, fmt.Errorf("%s: missing field '%s'", path, f.Name)
 				}
-				b, err := json.Marshal(f.Default())
-				if err != nil {
-					return err
-				}
-				if fv, err = jsonmatch.Decode(string(b)); err != nil {
-					return err
-				}
+				continue // the library writes the default
 			}
-			if err := write(w, f.Type(), fv, path+"."+f.Name()); err != nil {
-				return err
+			var err error
+			if out[f.Name], err = toAvro(f.Type, fv, path+"."+f.Name); err != nil {
+				return nil, err
 			}
 		}
 		for k := range m {
-			if !known[k] {
-				return fmt.Errorf("%s: unknown field '%s'", path, k)
+			if !slices.ContainsFunc(s.Fields, func(f Field) bool { return f.Name == k }) {
+				return nil, fmt.Errorf("%s: unknown field '%s'", path, k)
 			}
 		}
-		return nil
-	case *avro.EnumSchema:
-		sym, _ := v.(string)
-		i := slices.Index(t.Symbols(), sym)
-		if i < 0 {
-			return bad("one of " + strings.Join(t.Symbols(), ", "))
+		return out, nil
+	case "enum":
+		if sym, ok := v.(string); ok && slices.Contains(s.Symbols, sym) {
+			return sym, nil
 		}
-		w.WriteInt(int32(i))
-		return nil
-	case *avro.ArraySchema:
+		return bad("one of " + strings.Join(s.Symbols, ", "))
+	case "array":
 		list, ok := v.([]any)
 		if !ok {
 			return bad("an array")
 		}
-		if len(list) > 0 {
-			w.WriteLong(int64(len(list)))
-			for i, e := range list {
-				if err := write(w, t.Items(), e, fmt.Sprintf("%s[%d]", path, i)); err != nil {
-					return err
-				}
+		out := make([]any, len(list))
+		for i, e := range list {
+			var err error
+			if out[i], err = toAvro(s.Of, e, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+				return nil, err
 			}
 		}
-		w.WriteLong(0)
-		return nil
-	case *avro.MapSchema:
+		return out, nil
+	case "map":
 		m, ok := v.(map[string]any)
 		if !ok {
 			return bad("an object")
 		}
-		if len(m) > 0 {
-			w.WriteLong(int64(len(m)))
-			for k, e := range m {
-				w.WriteString(k)
-				if err := write(w, t.Values(), e, path+"."+k); err != nil {
-					return err
-				}
+		out := make(map[string]any, len(m))
+		for k, e := range m {
+			var err error
+			if out[k], err = toAvro(s.Of, e, path+"."+k); err != nil {
+				return nil, err
 			}
 		}
-		w.WriteLong(0)
-		return nil
-	case *avro.UnionSchema:
+		return out, nil
+	case "union":
 		var last error
-		for i, b := range t.Types() { // the first branch that takes the value
-			if _, err := Encode(b, v); err != nil {
-				if b.Type() != avro.Null {
-					last = err
-				}
-				continue
+		for _, b := range s.Branches { // the first branch that takes the value
+			out, err := toAvro(b, v, path)
+			switch {
+			case err == nil && b.Type == "null":
+				return nil, nil
+			case err == nil && b.Name != "":
+				return map[string]any{b.Name: out}, nil
+			case err == nil:
+				return map[string]any{b.Type: out}, nil
+			case b.Type != "null":
+				last = err
 			}
-			w.WriteLong(int64(i))
-			return write(w, b, v, path)
 		}
-		return fmt.Errorf("%s: no type of the union takes %s (%v)", path, jsonmatch.Text(v), last)
-	case *avro.FixedSchema:
-		b, err := bytesIn(s, v, t.Size())
-		if err != nil || len(b) != t.Size() {
-			return bad(fmt.Sprintf("%d bytes", t.Size()))
+		return nil, fmt.Errorf("%s: no type of the union takes %s (%v)", path, jsonmatch.Text(v), last)
+	case "fixed":
+		b, err := bytesIn(s, v)
+		if err != nil || len(b) != s.Size {
+			return bad(fmt.Sprintf("%d bytes", s.Size))
 		}
-		_, _ = w.Write(b)
-		return nil
-	}
-	switch s.Type() {
-	case avro.Null:
+		return b, nil
+	case "null":
 		if v != nil {
 			return bad("null")
 		}
-	case avro.Boolean:
-		b, ok := v.(bool)
-		if !ok {
+		return nil, nil
+	case "boolean":
+		if _, ok := v.(bool); !ok {
 			return bad("true or false")
 		}
-		w.WriteBool(b)
-	case avro.Int, avro.Long:
+		return v, nil
+	case "int", "long":
 		n, ok := intIn(s, v)
-		if !ok || (s.Type() == avro.Int && int64(int32(n)) != n) {
+		if !ok || (s.Type == "int" && int64(int32(n)) != n) {
 			return bad(describe(s))
 		}
-		w.WriteLong(n) // the same encoding as int
-	case avro.Float, avro.Double:
+		return n, nil
+	case "float", "double":
 		n, ok := v.(json.Number)
 		f, err := n.Float64()
 		if !ok || err != nil {
 			return bad("a number")
 		}
-		if s.Type() == avro.Float {
-			w.WriteFloat(float32(f))
-		} else {
-			w.WriteDouble(f)
-		}
-	case avro.String:
-		str, ok := v.(string)
-		if !ok {
+		return f, nil
+	case "string":
+		if _, ok := v.(string); !ok {
 			return bad("a string")
 		}
-		w.WriteString(str)
-	case avro.Bytes:
-		b, err := bytesIn(s, v, 0)
+		return v, nil
+	case "bytes":
+		b, err := bytesIn(s, v)
 		if err != nil {
-			return fmt.Errorf("%s: %w", path, err)
+			return nil, fmt.Errorf("%s: %w", path, err)
 		}
-		w.WriteBytes(b)
-	default:
-		return bad("a supported type, not " + string(s.Type()))
+		return b, nil
 	}
-	return nil
+	return bad("a supported type, not " + s.Type)
 }
 
-func describe(s avro.Schema) string {
-	switch Logical(s) {
-	case avro.Date:
+func describe(s *Schema) string {
+	switch s.Logical {
+	case Date:
 		return "a date (YYYY-MM-DD)"
-	case avro.TimestampMillis, avro.TimestampMicros:
+	case TimestampMillis, TimestampMicros:
 		return "a timestamp (RFC 3339)"
 	}
-	return "an integer (" + string(s.Type()) + ")"
+	return "an integer (" + s.Type + ")"
 }
 
-func intIn(s avro.Schema, v any) (int64, bool) {
+func intIn(s *Schema, v any) (int64, bool) {
 	if n, ok := v.(json.Number); ok {
 		i, err := n.Int64()
 		return i, err == nil
@@ -334,23 +338,22 @@ func intIn(s avro.Schema, v any) (int64, bool) {
 	if !ok {
 		return 0, false
 	}
-	switch Logical(s) {
-	case avro.Date:
+	switch s.Logical {
+	case Date:
 		t, err := time.Parse(time.DateOnly, str)
 		return t.Unix() / 86400, err == nil
-	case avro.TimestampMillis:
+	case TimestampMillis:
 		t, err := time.Parse(time.RFC3339Nano, str)
 		return t.UnixMilli(), err == nil
-	case avro.TimestampMicros:
+	case TimestampMicros:
 		t, err := time.Parse(time.RFC3339Nano, str)
 		return t.UnixMicro(), err == nil
 	}
 	return 0, false
 }
 
-// bytesIn encodes bytes; size is that of a fixed, or 0.
-func bytesIn(s avro.Schema, v any, size int) ([]byte, error) {
-	if Logical(s) != avro.Decimal {
+func bytesIn(s *Schema, v any) ([]byte, error) {
+	if s.Logical != Decimal {
 		str, ok := v.(string)
 		if !ok {
 			return nil, fmt.Errorf("expected a string, got %s", jsonmatch.Text(v))
@@ -365,16 +368,12 @@ func bytesIn(s avro.Schema, v any, size int) ([]byte, error) {
 	if !ok || !valid {
 		return nil, fmt.Errorf("expected a number, got %s", jsonmatch.Text(v))
 	}
-	scale := scaleOf(s)
-	r.Mul(r, new(big.Rat).SetInt(new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scale)), nil)))
+	r.Mul(r, new(big.Rat).SetInt(new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(s.Scale)), nil)))
 	if !r.IsInt() {
-		return nil, fmt.Errorf("%s has more than %d decimal places", num, scale)
+		return nil, fmt.Errorf("%s has more than %d decimal places", num, s.Scale)
 	}
 	n := r.Num()
-	length := n.BitLen()/8 + 1 // with room for the sign
-	if size > length {
-		length = size
-	}
+	length := max(s.Size, n.BitLen()/8+1) // with room for the sign
 	if n.Sign() < 0 {
 		n = new(big.Int).Add(n, new(big.Int).Lsh(big.NewInt(1), uint(length*8)))
 	}

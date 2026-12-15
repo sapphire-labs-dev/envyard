@@ -27,7 +27,6 @@ jobs:
 
   vulnerabilities:
     runs-on: ubuntu-latest
-    continue-on-error: true # github.com/hamba/avro has known ones without a fix
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

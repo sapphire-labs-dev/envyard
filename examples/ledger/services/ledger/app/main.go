@@ -16,7 +16,7 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
-	"github.com/hamba/avro/v2"
+	"github.com/twmb/avro"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/sr"
 )
@@ -86,7 +86,8 @@ func main() {
 		if err != nil {
 			return err
 		}
-		return avro.Unmarshal(must(avro.Parse(s.Schema)), body, out)
+		_, err = must(avro.Parse(s.Schema)).Decode(body, out, avro.SkipUnknown())
+		return err
 	}
 
 	record := func(value []byte) error {
@@ -104,7 +105,7 @@ func main() {
 			e.EntryID, e.PaymentID, e.Amount.FloatString(2), p.ApprovedAt.UTC()); err != nil {
 			return err
 		}
-		body, err := avro.Marshal(entry, e)
+		body, err := entry.Encode(e)
 		if err != nil {
 			return err
 		}

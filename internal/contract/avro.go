@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
-	"github.com/hamba/avro/v2"
 
 	"github.com/sapphire-labs-dev/envyard/internal/avrojson"
 )
@@ -167,70 +166,66 @@ func typed(types ...string) *openapi3.Schema {
 }
 
 // fromAvro converts a schema; named has the records seen so far, which may be recursive.
-func fromAvro(s avro.Schema, named map[string]*openapi3.Schema) *openapi3.Schema {
-	ref := func(s avro.Schema) *openapi3.SchemaRef { return openapi3.NewSchemaRef("", fromAvro(s, named)) }
+func fromAvro(s *avrojson.Schema, named map[string]*openapi3.Schema) *openapi3.Schema {
+	ref := func(s *avrojson.Schema) *openapi3.SchemaRef { return openapi3.NewSchemaRef("", fromAvro(s, named)) }
 
-	switch t := s.(type) {
-	case *avro.RefSchema:
-		return fromAvro(t.Schema(), named)
-	case *avro.RecordSchema:
-		if done, ok := named[t.FullName()]; ok {
+	switch s.Type {
+	case "record":
+		if done, ok := named[s.Name]; ok {
 			return done
 		}
 		out := typed("object")
 		out.Properties = openapi3.Schemas{}
-		named[t.FullName()] = out
-		for _, f := range t.Fields() {
-			if !f.HasDefault() {
-				out.Required = append(out.Required, f.Name())
+		named[s.Name] = out
+		for _, f := range s.Fields {
+			if !f.HasDefault {
+				out.Required = append(out.Required, f.Name)
 			}
-		}
-		for _, f := range t.Fields() {
-			out.Properties[f.Name()] = ref(f.Type())
+			out.Properties[f.Name] = ref(f.Type)
 		}
 		return out
-	case *avro.EnumSchema:
+	case "enum":
 		out := typed("string")
-		for _, sym := range t.Symbols() {
+		for _, sym := range s.Symbols {
 			out.Enum = append(out.Enum, sym)
 		}
 		return out
-	case *avro.ArraySchema:
+	case "array":
 		out := typed("array")
-		out.Items = ref(t.Items())
+		out.Items = ref(s.Of)
 		return out
-	case *avro.MapSchema:
+	case "map":
 		out := typed("object")
-		out.AdditionalProperties.Schema = ref(t.Values())
+		out.AdditionalProperties.Schema = ref(s.Of)
 		return out
-	case *avro.UnionSchema:
-		if types := t.Types(); t.Nullable() && len(types) == 2 {
-			_, i := t.Indices()
-			out := *fromAvro(types[i], named) // a copy: the type itself is not nullable
+	case "union":
+		isNull := func(b *avrojson.Schema) bool { return b.Type == "null" }
+		if i := slices.IndexFunc(s.Branches, isNull); i >= 0 && len(s.Branches) == 2 {
+			out := *fromAvro(s.Branches[1-i], named) // a copy: the type itself is not nullable
 			out.Nullable = true
 			return &out
 		}
 		out := &openapi3.Schema{}
-		for _, b := range t.Types() {
+		for _, b := range s.Branches {
 			out.OneOf = append(out.OneOf, ref(b))
 		}
 		return out
 	}
 
-	switch logical := avrojson.Logical(s); {
-	case logical == avro.Decimal:
+	switch s.Logical {
+	case avrojson.Decimal:
 		return typed("number")
-	case logical == avro.Date, logical == avro.TimestampMillis, logical == avro.TimestampMicros:
+	case avrojson.Date, avrojson.TimestampMillis, avrojson.TimestampMicros:
 		return typed("string", "integer")
 	}
-	switch s.Type() {
-	case avro.Null:
+	switch s.Type {
+	case "null":
 		return typed("null")
-	case avro.Boolean:
+	case "boolean":
 		return typed("boolean")
-	case avro.Int, avro.Long:
+	case "int", "long":
 		return typed("integer")
-	case avro.Float, avro.Double:
+	case "float", "double":
 		return typed("number")
 	}
 	return typed("string")

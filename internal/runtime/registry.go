@@ -15,7 +15,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hamba/avro/v2"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
@@ -36,7 +35,7 @@ type codec interface {
 	encodeRaw(v any) ([]byte, error)
 }
 
-type avroCodec struct{ schema avro.Schema }
+type avroCodec struct{ schema *avrojson.Schema }
 
 func (c avroCodec) decode(data []byte) (any, error) { return avrojson.Decode(c.schema, data) }
 func (c avroCodec) encode(v any) ([]byte, error)    { return avrojson.Encode(c.schema, v) }

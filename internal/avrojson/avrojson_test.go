@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hamba/avro/v2"
+	"github.com/twmb/avro"
 
 	"github.com/sapphire-labs-dev/envyard/internal/jsonmatch"
 )
@@ -57,14 +57,15 @@ func TestRoundTrip(t *testing.T) {
 
 	// the library, which services use, reads the same thing
 	var native map[string]any
-	if err := avro.Unmarshal(s, b, &native); err != nil {
+	library := avro.MustParse(payment)
+	if _, err := library.Decode(b, &native); err != nil {
 		t.Fatal(err)
 	}
 	if native["amount"].(*big.Rat).Cmp(big.NewRat(398, 10)) != 0 || native["fee"].(*big.Rat).Cmp(big.NewRat(-125, 100)) != 0 ||
-		!native["at"].(time.Time).Equal(time.Date(2026, 12, 12, 10, 0, 0, 5e8, time.UTC)) || native["note"] != "hi" || native["retries"] != 1 {
+		!native["at"].(time.Time).Equal(time.Date(2026, 12, 12, 10, 0, 0, 5e8, time.UTC)) || native["note"] != "hi" || native["retries"] != int32(1) {
 		t.Errorf("native = %v", native)
 	}
-	again, err := avro.Marshal(s, native)
+	again, err := library.Encode(native)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,5 +119,68 @@ func TestReferencesAndVersionsDoNotMix(t *testing.T) {
 	}
 	if _, err := Parse(strings.Replace(money, `"int"`, `"string"`, 1)); err != nil {
 		t.Errorf("another version of the same name: %v", err)
+	}
+}
+
+func TestHostileMessages(t *testing.T) {
+	huge := []byte{0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01} // math.MaxInt64
+	least := []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01}
+	for _, schema := range []string{
+		`{"type":"array","items":"int"}`, `{"type":"array","items":"null"}`, `{"type":"map","values":"int"}`,
+		`{"type":"map","values":"null"}`, `"bytes"`, `"string"`, `["null","int"]`,
+	} {
+		s, err := Parse(schema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, data := range [][]byte{huge, least, append(least[:10:10], huge...)} {
+			done := make(chan error, 1)
+			go func() { _, err := Decode(s, data); done <- err }()
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Errorf("%s: %v was decoded", schema, data)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s: still decoding %v", schema, data)
+			}
+		}
+	}
+}
+
+func TestNamesUnionsAndDefaults(t *testing.T) {
+	for _, c := range []struct{ schema, in, want string }{
+		{`{"type":"record","name":"Node","namespace":"a","fields":[{"name":"n","type":"int"},{"name":"next","type":["null","Node"],"default":null}]}`,
+			`{"n":1,"next":{"n":2}}`, `{"n":1,"next":{"n":2,"next":null}}`},
+		{`{"type":"record","name":"a.b.R","fields":[{"name":"x","type":{"type":"fixed","name":"F","size":2}},{"name":"y","type":["F","null"]},{"name":"z","type":"a.b.F"}]}`,
+			`{"x":"ab","y":"cd","z":"ef"}`, `{"x":"ab","y":"cd","z":"ef"}`},
+		// a value that looks like the tag of a union
+		{`["null","int",{"type":"map","values":"int"}]`, `{"int":1}`, `{"int":1}`},
+		{`["null",{"type":"long","logicalType":"timestamp-micros"},"string"]`, `"2026-12-12T10:00:00.000001Z"`, `"2026-12-12T10:00:00.000001Z"`},
+		{`["null",{"type":"bytes","logicalType":"decimal","precision":6,"scale":2}]`, `-1.5`, `-1.50`},
+		{`["string","null"]`, `null`, `null`},
+		// not a date: the logical type is not on the type
+		{`{"type":"record","name":"R","fields":[{"name":"d","type":"int","logicalType":"date"}]}`, `{"d":3}`, `{"d":3}`},
+		{`{"type":"string","logicalType":"uuid"}`, `"not-a-uuid"`, `"not-a-uuid"`},
+		{`{"type":"fixed","name":"U","size":16,"logicalType":"uuid"}`, `"0123456789abcdef"`, `"0123456789abcdef"`},
+		{`{"type":"int","logicalType":"time-millis"}`, `1000`, `1000`},
+		{`{"type":"long","logicalType":"timestamp-nanos"}`, `1000`, `1000`},
+		{`"float"`, `0.1`, `0.1`},
+		{`{"type":"record","name":"D","fields":[{"name":"b","type":"bytes","default":"\u00ff"},{"name":"l","type":{"type":"array","items":"int"},"default":[1]},
+			{"name":"d","type":{"type":"int","logicalType":"date"},"default":1}]}`, `{}`, `{"b":"base64:/w==","l":[1],"d":"1970-01-02"}`},
+	} {
+		s, err := Parse(c.schema)
+		if err != nil {
+			t.Errorf("%s: %v", c.schema, err)
+			continue
+		}
+		b, err := Encode(s, decodeJSON(t, c.in))
+		if err != nil {
+			t.Errorf("%s: %v", c.schema, err)
+			continue
+		}
+		if got, err := Decode(s, b); err != nil || !reflect.DeepEqual(got, decodeJSON(t, c.want)) {
+			t.Errorf("%s: got %v (%v), want %s", c.schema, got, err, c.want)
+		}
 	}
 }
