@@ -103,7 +103,7 @@
       <div class="steps">
         {{range .Steps}}
         <div class="step {{.Role}}">
-          <span class="{{if .OK}}ok{{else}}bad{{end}}">{{if eq .Role "mock"}}·{{else if .OK}}✓{{else}}✗{{end}}</span>
+          <span class="{{if .OK}}ok{{else if .Skipped}}muted{{else}}bad{{end}}">{{if .Skipped}}–{{else if or (eq .Role "mock") (eq .Role "fault")}}·{{else if .OK}}✓{{else}}✗{{end}}</span>
           <span class="ln">{{.Line}}</span>
           <span class="txt">{{.Text}}</span>
           {{if and (not .OK) .Msg}}<span class="msg">{{.Msg}}</span>{{end}}

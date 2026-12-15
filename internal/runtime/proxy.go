@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
@@ -38,6 +39,9 @@ type Proxy struct {
 	seq     int64
 	records []agentapi.Record
 	stubs   []agentapi.Stub
+	fault   agentapi.Fault
+
+	open atomic.Int64 // requests without a response yet
 }
 
 // NewProxy builds a proxy for target (e.g. http://orders-real:8080).
@@ -88,6 +92,8 @@ func (p *Proxy) Handler() http.Handler {
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p.open.Add(1)
+		defer p.open.Add(-1)
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequest))
 		if err != nil { // a part of it would reach the service as if it were all
 			code := http.StatusBadRequest
@@ -116,21 +122,62 @@ func (p *Proxy) Handler() http.Handler {
 			rp.ServeHTTP(w, r)
 			return
 		}
+		if p.fails(w, r, rec) {
+			return
+		}
 		if st, ok := p.stubFor(r); ok {
-			rec.Status, rec.ResponseBody, rec.Stubbed = st.Status, string(st.Body), true
-			p.add(*rec)
-			if len(st.Body) > 0 {
-				w.Header().Set("Content-Type", "application/json")
-			}
-			for k, v := range st.Headers {
-				w.Header().Set(k, v)
-			}
-			w.WriteHeader(st.Status)
-			_, _ = w.Write(st.Body)
+			p.answer(w, rec, st.Status, st.Headers, st.Body)
 			return
 		}
 		rp.ServeHTTP(w, r.WithContext(contextWith(r, rec)))
 	})
+}
+
+// answer is for what does not get to the service.
+func (p *Proxy) answer(w http.ResponseWriter, rec *agentapi.Record, status int, headers map[string]string, body []byte) {
+	rec.Status, rec.ResponseBody, rec.Stubbed = status, string(body), true
+	p.add(*rec)
+	if len(body) > 0 {
+		w.Header().Set("Content-Type", "application/json")
+	}
+	for k, v := range headers {
+		w.Header().Set(k, v)
+	}
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+// fails does what the fault says, and returns whether the request ends there.
+func (p *Proxy) fails(w http.ResponseWriter, r *http.Request, rec *agentapi.Record) bool {
+	p.mu.Lock()
+	f := p.fault
+	p.mu.Unlock()
+	if f.DelayMS > 0 {
+		select {
+		case <-r.Context().Done(): // the caller gave up
+			rec.Stubbed, rec.Error = true, "the caller did not wait for the response (Fault)"
+			p.add(*rec)
+			return true
+		case <-time.After(time.Duration(f.DelayMS) * time.Millisecond):
+		}
+	}
+	if f.Unreachable {
+		rec.Stubbed, rec.Error = true, "unreachable (Fault)"
+		p.add(*rec)
+		if conn, _, err := http.NewResponseController(w).Hijack(); err == nil {
+			if tcp, ok := conn.(*net.TCPConn); ok {
+				_ = tcp.SetLinger(0) // the caller gets a reset
+			}
+			_ = conn.Close()
+			return true
+		}
+		panic(http.ErrAbortHandler)
+	}
+	if f.Status > 0 {
+		p.answer(w, rec, f.Status, f.Headers, f.Body)
+		return true
+	}
+	return false
 }
 
 // endless tells the responses that do not end by themselves: WebSockets and server-sent events.
@@ -139,7 +186,7 @@ func endless(resp *http.Response) bool {
 	return resp.StatusCode == http.StatusSwitchingProtocols || kind == "text/event-stream"
 }
 
-// AdminHandler serves GET/DELETE /records and GET /health.
+// AdminHandler serves GET/DELETE /records, GET /activity, PUT /stubs, PUT /fault and GET /health.
 func (p *Proxy) AdminHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -165,6 +212,23 @@ func (p *Proxy) AdminHandler() http.Handler {
 		p.stubs = stubs
 		p.mu.Unlock()
 		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("PUT /fault", func(w http.ResponseWriter, r *http.Request) {
+		var f agentapi.Fault
+		if err := json.NewDecoder(r.Body).Decode(&f); err != nil {
+			writeJSON(w, http.StatusBadRequest, agentapi.ErrorBody{Error: err.Error()})
+			return
+		}
+		p.mu.Lock()
+		p.fault = f
+		p.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("GET /activity", func(w http.ResponseWriter, _ *http.Request) {
+		p.mu.Lock()
+		seen := p.seq
+		p.mu.Unlock()
+		writeJSON(w, http.StatusOK, agentapi.ProxyActivity{Open: p.open.Load(), Seen: seen})
 	})
 	mux.HandleFunc("DELETE /records", func(w http.ResponseWriter, _ *http.Request) {
 		p.mu.Lock()

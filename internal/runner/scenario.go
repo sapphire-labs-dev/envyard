@@ -5,52 +5,125 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 	"github.com/sapphire-labs-dev/envyard/internal/flowyard"
 	"github.com/sapphire-labs-dev/envyard/internal/jsonmatch"
+	"github.com/sapphire-labs-dev/envyard/internal/model"
 )
 
-// scenario runs reset, stubs, hooks, the trigger and the checks; it returns the failures.
-func (r *Runner) scenario(ctx context.Context, f *flowyard.File, s *flowyard.Scenario, topics, buckets []string, c *Case) []string {
-	if err := r.arrange(f, s, topics, buckets, c); err != nil {
-		return []string{err.Error()}
+// scenario runs the reset, the hooks and the stages one after the other, until one fails. The failures go to the case.
+func (r *Runner) scenario(ctx context.Context, f *flowyard.File, s *flowyard.Scenario, flowVars jsonmatch.Vars, seen watched, c *Case) {
+	vars := maps.Clone(flowVars)
+	if vars == nil {
+		vars = jsonmatch.Vars{}
 	}
-	t := newTrial(r, s, c)
-	t.trigger()
-	if err := t.watch(ctx); err != nil {
-		return []string{err.Error()}
+	defer func() {
+		for _, st := range s.Steps()[len(c.Steps):] {
+			c.Steps = append(c.Steps, StepResult{Line: st.Line, Text: st.Text, Role: RoleOf(*st), Skipped: true})
+		}
+	}()
+	if err := r.arrange(ctx, f, s, vars); err != nil {
+		c.Failures = []string{err.Error()}
+		return
 	}
-	errs := t.results()
-	c.Events = r.trace(s, topics, buckets, t.start, t.vars)
-	if t.whenErr == nil && t.waiting() > 0 {
-		errs = append(errs, fmt.Sprintf("(waited %s; set @timeout('...') to wait longer)", s.Timeout))
+	inPlace := slices.Concat(f.BeforeFlow, f.BeforeScenario)
+	for i := range s.Stages {
+		stage := &s.Stages[i]
+		inPlace = append(inPlace, stage.Setup...)
+		if err := r.setUp(ctx, stage, i, inPlace, s.Timeout, vars, c); err != nil {
+			c.Failures = append(c.Failures, err.Error())
+			return
+		}
+		if err := r.mark(seen); err != nil {
+			c.Failures = append(c.Failures, err.Error())
+			return
+		}
+		t := newTrial(r, s, stage, c, vars)
+		if err := t.measure(); err != nil {
+			c.Failures = append(c.Failures, err.Error())
+			return
+		}
+		t.trigger()
+		if err := t.watch(ctx); err != nil {
+			c.Failures = append(c.Failures, err.Error())
+			return
+		}
+		errs := t.results()
+		c.Events = append(c.Events, r.trace(stage, seen, t.vars)...)
+		if t.whenErr == nil && t.count(waiting) > 0 {
+			errs = append(errs, fmt.Sprintf("(waited %s; set @timeout('...') to wait longer)", s.Timeout))
+		}
+		if c.Failures = append(c.Failures, errs...); len(errs) > 0 {
+			return
+		}
 	}
-	return errs
 }
 
-// arrange leaves everything ready for the trigger. Only what happens after it counts.
-func (r *Runner) arrange(f *flowyard.File, s *flowyard.Scenario, topics, buckets []string, c *Case) error {
+// watched are the topics and buckets that the scenarios of a flow look at.
+type watched struct{ topics, buckets []string }
+
+// arrange leaves the environment as every scenario of the file expects it.
+func (r *Runner) arrange(ctx context.Context, f *flowyard.File, s *flowyard.Scenario, vars jsonmatch.Vars) error {
+	if r.Restore != nil {
+		if err := r.Restore(ctx); err != nil {
+			return fmt.Errorf("restoring what another scenario restarted: %w", err)
+		}
+	}
 	if s.Reset || r.ResetAll {
 		if err := r.Agent.Reset(r.Reset); err != nil {
 			return fmt.Errorf("reset: %w", err)
 		}
 	}
-	if err := r.installStubs(slices.Concat(f.BeforeFlow, f.BeforeScenario, s.Mocks)); err != nil {
+	before := slices.Concat(f.BeforeFlow, f.BeforeScenario)
+	if len(s.Stages) > 0 { // those of the first stage already answer what the hooks cause
+		before = append(before, s.Stages[0].Setup...)
+	}
+	if err := r.installStubs(before, vars); err != nil {
 		return err
 	}
-	for _, m := range s.Mocks {
-		r.progress(c, m.Line, "mock", Passed, "")
-	}
-	if err := r.hooks("Before Scenario", f.BeforeScenario, s.Timeout); err != nil {
+	if err := r.hooks(ctx, "Before Scenario", f.BeforeScenario, s.Timeout, vars); err != nil {
 		return fmt.Errorf("Before Scenario failed: %w", err)
 	}
+	return nil
+}
+
+// setUp does what comes before the When of a stage. The mocks and faults of inPlace, its own included, go first.
+func (r *Runner) setUp(ctx context.Context, stage *flowyard.Stage, n int, inPlace []flowyard.Step, timeout time.Duration, vars jsonmatch.Vars, c *Case) error {
+	if n > 0 && slices.ContainsFunc(stage.Setup, flowyard.Step.IsMock) {
+		if err := r.installStubs(inPlace, vars); err != nil {
+			return err
+		}
+	}
+	for _, st := range stage.Setup {
+		role := RoleOf(st)
+		var err error
+		if !st.IsMock() {
+			r.progress(c, st.Line, role, Running, "")
+			err = r.perform(ctx, st, timeout, vars)
+		}
+		res := StepResult{Line: st.Line, Text: st.Text, Role: role, OK: err == nil}
+		if err != nil {
+			res.Msg = err.Error()
+		}
+		c.Steps = append(c.Steps, res)
+		r.progress(c, st.Line, role, statusOf(res.OK), res.Msg)
+		if err != nil {
+			return fmt.Errorf("line %d: %w", st.Line, err)
+		}
+	}
+	return nil
+}
+
+// mark makes what happened until now not count.
+func (r *Runner) mark(seen watched) error {
 	if err := r.Agent.Clear(r.Recorded); err != nil {
 		return err
 	}
-	if len(topics) > 0 {
-		if err := r.Agent.Mark(topics); err != nil {
+	if len(seen.topics) > 0 {
+		if err := r.Agent.Mark(seen.topics); err != nil {
 			return err
 		}
 	}
@@ -59,46 +132,63 @@ func (r *Runner) arrange(f *flowyard.File, s *flowyard.Scenario, topics, buckets
 			return err
 		}
 	}
-	if len(buckets) > 0 {
-		return r.Agent.MarkBuckets(buckets)
+	if len(seen.buckets) > 0 {
+		return r.Agent.MarkBuckets(seen.buckets)
 	}
 	return nil
 }
 
-// trial is a scenario from its trigger on.
+// state is how a Then is doing.
+type state int
+
+const (
+	waiting state = iota // it did not happen yet
+	holding              // fine so far, but it may still stop being so: Then not, exactly, at most
+	passed
+	broken // it cannot pass any more
+)
+
+// trial is a stage from its trigger on.
 //
-// Positive checks pass as soon as they are seen (up to the timeout). Negative checks fail as soon as the forbidden thing
-// is seen; they watch until the positives are done and at least @settle passed.
+// A check passes as soon as what it describes is seen (up to the timeout). One that limits how many times it happens
+// fails as soon as there are too many, and is watched until the others are done and the flow is over (see settled).
 type trial struct {
-	r *Runner
-	s *flowyard.Scenario
-	c *Case
+	r     *Runner
+	s     *flowyard.Scenario
+	stage *flowyard.Stage
+	c     *Case
 
 	start   time.Time
 	resp    *agentapi.HTTPResult
 	whenErr error
 
-	vars  jsonmatch.Vars
-	owner map[string]int // variable -> the Then that captures it: the first one that uses it
+	vars  jsonmatch.Vars // of the scenario: the next stage uses them too
+	owner map[string]int // variable -> the Then that captures it: the first one that has it
 
-	// by the index of the Then
-	pending  map[int]string // positive -> last failure
-	final    map[int]bool   // those of pending that cannot change: the trigger's response is already known
-	watching map[int]bool   // negative
-	violated map[int]string // negative -> what happened
+	state []state // by the index of the Then
+	msg   []string
+	from  []float64 // what the metrics had before the trigger
+
+	quiet    time.Time // since when nothing happens
+	activity agentapi.Activity
 }
 
-func newTrial(r *Runner, s *flowyard.Scenario, c *Case) *trial {
-	t := &trial{r: r, s: s, c: c, vars: jsonmatch.Vars{}, owner: map[string]int{},
-		pending: map[int]string{}, final: map[int]bool{}, watching: map[int]bool{}, violated: map[int]string{}}
-	for i, st := range s.Thens {
+func newTrial(r *Runner, s *flowyard.Scenario, stage *flowyard.Stage, c *Case, vars jsonmatch.Vars) *trial {
+	n := len(stage.Thens)
+	t := &trial{r: r, s: s, stage: stage, c: c, vars: vars, owner: map[string]int{},
+		state: make([]state, n), msg: make([]string, n), from: make([]float64, n)}
+	for i, st := range stage.Thens {
+		if st.Min == 0 {
+			t.state[i] = holding
+		} else {
+			t.msg[i] = "not checked"
+		}
 		if st.Negated {
-			t.watching[i] = true
 			continue
 		}
-		t.pending[i] = "not checked"
 		for _, v := range st.Vars() {
-			if _, ok := t.owner[v]; !ok {
+			_, known := vars[v]
+			if _, owned := t.owner[v]; !known && !owned {
 				t.owner[v] = i
 			}
 		}
@@ -106,40 +196,62 @@ func newTrial(r *Runner, s *flowyard.Scenario, c *Case) *trial {
 	return t
 }
 
+func (t *trial) count(s state) int {
+	n := 0
+	for _, other := range t.state {
+		if other == s {
+			n++
+		}
+	}
+	return n
+}
+
+// measure keeps the metrics whose change is checked.
+func (t *trial) measure() error {
+	for i, st := range t.stage.Thens {
+		if st.Kind != flowyard.Metrics || (st.Change != flowyard.IncreasesBy && st.Change != flowyard.DoesNotChange) {
+			continue
+		}
+		m, err := t.r.metric(st)
+		if err != nil {
+			return fmt.Errorf("line %d: %w", st.Line, err)
+		}
+		t.from[i] = m.value
+	}
+	return nil
+}
+
 // trigger performs the When. If it fails, whatever happened until then is still checked (once) and traced: it tells
 // where the flow stopped.
 func (t *trial) trigger() {
+	when := *t.stage.When
 	t.start = time.Now()
-	t.r.progress(t.c, t.s.When.Line, "when", Running, "")
-	if t.resp, t.whenErr = t.r.act(*t.s.When, t.s.Timeout); t.whenErr != nil {
+	t.r.progress(t.c, when.Line, "when", Running, "")
+	if t.resp, t.whenErr = t.r.act(when, t.s.Timeout, t.vars); t.whenErr != nil {
 		t.resp = nil
-		t.r.progress(t.c, t.s.When.Line, "when", Failed, t.whenErr.Error())
+		t.r.progress(t.c, when.Line, "when", Failed, t.whenErr.Error())
 	} else {
-		t.r.progress(t.c, t.s.When.Line, "when", Passed, "")
+		t.r.progress(t.c, when.Line, "when", Passed, "")
 	}
-	for _, st := range t.s.Thens {
+	for _, st := range t.stage.Thens {
 		t.r.progress(t.c, st.Line, "then", Running, "")
 	}
 }
 
-// waiting is how many checks may still pass.
-func (t *trial) waiting() int { return len(t.pending) - len(t.final) }
-
 // watch checks the Then lines until there is nothing to wait for.
 func (t *trial) watch(ctx context.Context) error {
 	deadline := t.start.Add(t.s.Timeout)
-	settle := t.start.Add(min(t.s.Settle, t.s.Timeout))
 	for {
-		for i := range t.s.Thens {
+		for i := range t.stage.Thens {
 			if err := t.look(i); err != nil {
-				return fmt.Errorf("line %d: %w", t.s.Thens[i].Line, err)
+				return fmt.Errorf("line %d: %w", t.stage.Thens[i].Line, err)
 			}
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		now := time.Now()
-		if t.whenErr != nil || now.After(deadline) || (t.waiting() == 0 && (len(t.watching) == 0 || now.After(settle))) {
+		if t.whenErr != nil || time.Now().After(deadline) ||
+			(t.count(waiting) == 0 && (t.count(holding) == 0 || t.settled())) {
 			return nil
 		}
 		select {
@@ -149,59 +261,114 @@ func (t *trial) watch(ctx context.Context) error {
 	}
 }
 
+// idle is how long nothing has to happen for the flow to be over, when the scenario does not say.
+const idle = 600 * time.Millisecond
+
+// settled says whether the checks that hold watched for long enough: for @settle or, without it, until the services have
+// nothing more to do, as far as it can be seen from outside.
+func (t *trial) settled() bool {
+	if now := time.Now(); now.After(t.start.Add(min(t.s.Settle, t.s.Timeout))) {
+		return true
+	}
+	if t.s.Fixed || len(t.r.Brokers) > 0 { // what waits in a queue is not seen
+		return false
+	}
+	now, err := t.r.Agent.Activity(agentapi.ActivityRequest{Services: t.r.Recorded, Kafka: t.r.Kafka})
+	if err != nil || now.Busy || t.quiet.IsZero() || now != t.activity {
+		t.quiet, t.activity = time.Now(), now
+		return false
+	}
+	return time.Since(t.quiet) >= idle
+}
+
 // look checks a Then once, if there is still something to know about it. Its error fails the scenario at once.
 func (t *trial) look(i int) error {
-	st := t.s.Thens[i]
-	_, open := t.pending[i]
-	if !t.watching[i] && (!open || t.final[i]) {
+	st := t.stage.Thens[i]
+	if t.state[i] == passed || t.state[i] == broken {
 		return nil
 	}
 	if v, owner := t.missingVar(i); v != "" {
-		if !st.Negated {
-			t.pending[i] = fmt.Sprintf("not checked: it needs $%s, which line %d did not capture", v, t.s.Thens[owner].Line)
-			if t.final[owner] {
-				t.final[i] = true // it never will
+		if t.state[i] == waiting {
+			t.msg[i] = fmt.Sprintf("not checked: it needs $%s, which line %d did not capture", v, t.stage.Thens[owner].Line)
+			if t.state[owner] == broken {
+				t.state[i] = broken // it never will
 			}
 		}
 		return nil
 	}
 	if t.whenErr != nil && st.Kind == flowyard.HTTPResponds {
-		t.pending[i] = fmt.Sprintf("[%s] did not respond", st.Service)
+		t.msg[i] = fmt.Sprintf("[%s] did not respond", st.Service)
 		return nil
 	}
-	msg, captured, err := t.r.check(st, t.resp, t.vars)
-	switch {
-	case err != nil && t.whenErr == nil:
-		return err
-	case err != nil: // the When's error is the one to report
-		if st.Negated {
-			delete(t.watching, i)
-		} else {
-			t.pending[i] = err.Error()
+	got, err := t.r.check(st, t.resp, t.known(i), t.from[i])
+	if err != nil {
+		if t.whenErr == nil {
+			return err
 		}
-	case st.Negated && msg == "": // the forbidden thing happened
-		delete(t.watching, i)
-		t.violated[i] = violation(st)
-		t.r.progress(t.c, st.Line, "then", Failed, t.violated[i])
-	case st.Negated:
-	case msg == "":
-		maps.Copy(t.vars, captured)
-		delete(t.pending, i)
-		t.r.progress(t.c, st.Line, "then", Passed, "")
-	default:
-		t.pending[i] = msg
+		if t.msg[i] = err.Error(); t.state[i] == holding { // the When's error is the one to report
+			t.state[i] = passed
+		}
+		return nil
+	}
+	t.judge(i, got)
+	return nil
+}
+
+// judge decides how a Then is doing by what was found.
+func (t *trial) judge(i int, got found) {
+	st := t.stage.Thens[i]
+	switch {
+	case st.Max >= 0 && got.n > st.Max:
+		t.state[i], t.msg[i] = broken, tooMany(st, got)
+		t.r.progress(t.c, st.Line, "then", Failed, t.msg[i])
+	case got.n < st.Min:
+		t.state[i], t.msg[i] = waiting, got.why
+		if got.n > 0 {
+			t.msg[i] = fmt.Sprintf("it happened %s, expected %s", times(got.n), expected(st))
+		}
 		if st.Kind == flowyard.HTTPResponds {
-			t.final[i] = true
+			t.state[i] = broken // the response is already known
+		}
+	case st.Max >= 0:
+		t.state[i], t.msg[i] = holding, ""
+		t.capture(i, got)
+	default:
+		t.state[i], t.msg[i] = passed, ""
+		t.capture(i, got)
+		t.r.progress(t.c, st.Line, "then", Passed, "")
+	}
+}
+
+func (t *trial) capture(i int, got found) {
+	for v, value := range got.vars {
+		if _, has := t.vars[v]; !has || t.owner[v] == i {
+			t.vars[v] = value
 		}
 	}
-	return nil
+}
+
+// known are the variables that the Then at index i compares with. Those that it captures itself are not there: it is
+// looked at many times, and every one that matches counts.
+func (t *trial) known(i int) jsonmatch.Vars {
+	if t.stage.Thens[i].Max < 0 {
+		return t.vars
+	}
+	out := maps.Clone(t.vars)
+	for v, owner := range t.owner {
+		if owner == i {
+			delete(out, v)
+		}
+	}
+	return out
 }
 
 // missingVar returns a variable the Then at index i has to wait for, and the index of the line that captures it.
 func (t *trial) missingVar(i int) (string, int) {
-	for _, v := range t.s.Thens[i].Vars() {
-		if _, ok := t.vars[v]; !ok && t.owner[v] != i {
-			return v, t.owner[v]
+	for _, v := range t.stage.Thens[i].Vars() {
+		if _, ok := t.vars[v]; !ok {
+			if owner, has := t.owner[v]; has && owner != i {
+				return v, owner
+			}
 		}
 	}
 	return "", 0
@@ -210,26 +377,73 @@ func (t *trial) missingVar(i int) (string, int) {
 // results fills the steps of the case and returns the failures.
 func (t *trial) results() []string {
 	var errs []string
-	for _, m := range t.s.Mocks {
-		t.c.Steps = append(t.c.Steps, StepResult{Line: m.Line, Text: m.Text, Role: "mock", OK: true})
-	}
-	when := StepResult{Line: t.s.When.Line, Text: t.s.When.Text, Role: "when", OK: true}
+	when := StepResult{Line: t.stage.When.Line, Text: t.stage.When.Text, Role: "when", OK: true}
 	if t.whenErr != nil {
 		when.OK, when.Msg = false, t.whenErr.Error()
-		errs = append(errs, fmt.Sprintf("When (line %d): %v", t.s.When.Line, t.whenErr))
+		errs = append(errs, fmt.Sprintf("When (line %d): %v", when.Line, t.whenErr))
 	} else if t.resp != nil {
 		when.Msg = fmt.Sprintf("answered %d", t.resp.Status)
 	}
 	t.c.Steps = append(t.c.Steps, when)
-	for i, st := range t.s.Thens {
-		msg, failed := t.pending[i]
-		if st.Negated {
-			msg, failed = t.violated[i]
+	for i, st := range t.stage.Thens {
+		ok := t.state[i] == passed || t.state[i] == holding
+		res := StepResult{Line: st.Line, Text: st.Text, Role: "then", OK: ok}
+		if !ok {
+			res.Msg = t.msg[i]
+			errs = append(errs, fmt.Sprintf("line %d: %s", st.Line, res.Msg))
 		}
-		if failed {
-			errs = append(errs, fmt.Sprintf("line %d: %s", st.Line, msg))
-		}
-		t.c.Steps = append(t.c.Steps, StepResult{Line: st.Line, Text: st.Text, Role: "then", OK: !failed, Msg: msg})
+		t.c.Steps = append(t.c.Steps, res)
 	}
 	return errs
+}
+
+// RoleOf is what a line does, as StepResult has it.
+func RoleOf(st flowyard.Step) string {
+	word, _, _ := strings.Cut(st.Text, " ")
+	switch word {
+	case "When", "Then", "Given", "Wait", "Fault", "Restart":
+		return strings.ToLower(word)
+	}
+	return "mock"
+}
+
+func times(n int) string {
+	if n == 1 {
+		return "1 time"
+	}
+	return fmt.Sprintf("%d times", n)
+}
+
+// expected says how many times a check has to happen.
+func expected(st flowyard.Step) string {
+	switch {
+	case st.Max < 0:
+		return fmt.Sprintf("at least %d", st.Min)
+	case st.Min == 0:
+		return fmt.Sprintf("at most %d", st.Max)
+	}
+	return fmt.Sprintf("exactly %d", st.Min)
+}
+
+// tooMany says what happened and must not, or not so many times.
+func tooMany(st flowyard.Step, got found) string {
+	what := fmt.Sprintf("[%s] published to (%s)", st.Service, st.Topic)
+	switch st.Kind {
+	case flowyard.Metrics:
+		return got.why
+	case flowyard.HTTPRequest:
+		what = fmt.Sprintf("[%s] called [%s] with %s %s", st.Service, st.Target, st.Method, st.Path)
+	case flowyard.S3Output:
+		what = fmt.Sprintf("[%s] wrote (%s/%s)", st.Service, st.Bucket, st.Key)
+	case flowyard.RedisKey:
+		what = fmt.Sprintf("the Redis key %q is there", st.RedisKey)
+	case flowyard.MessageOutput:
+		if st.Broker != model.Kafka {
+			what = fmt.Sprintf("[%s] published to %s (%s)", st.Service, st.Broker, st.Topic)
+		}
+	}
+	if st.Negated {
+		return what + ", but the scenario says it must not"
+	}
+	return fmt.Sprintf("%s %s, expected %s", what, times(got.n), expected(st))
 }

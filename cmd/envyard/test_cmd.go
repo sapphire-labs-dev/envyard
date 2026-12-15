@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -13,13 +14,15 @@ import (
 func testCmd() *cobra.Command {
 	var f planFlags
 	var deploy engine.DeployOptions
-	var skipDeploy, reset bool
+	var skipDeploy, reset, keepData bool
+	var scenarios []string
 	var junit, reportFile string
 	c := &cobra.Command{
 		Use:     "test " + flowArgs,
 		GroupID: groupRun,
 		Example: `  envyard test                                   every flow
   envyard test --flow checkout --local orders
+  envyard test --scenario "payment is refused"   one scenario (also file.flowyard:42)
   envyard test --skip-deploy --reset             reuse what 'up' deployed
   envyard test --junit out/junit.xml --report out/report.html`,
 		Short: "Deploy each @flow and run its scenarios: trigger the When, verify every Then",
@@ -45,10 +48,20 @@ func testCmd() *cobra.Command {
 				names = []string{f.flow}
 			}
 
+			opt := engine.TestOptions{Plan: f.options(), Deploy: deploy, SkipDeploy: skipDeploy, Reset: reset, KeepData: keepData}
+			if len(scenarios) > 0 {
+				if opt.Only, err = cat.Select(scenarios); err != nil {
+					return err
+				}
+				names = slices.DeleteFunc(names, func(n string) bool { return cat.Flows[n].Only(opt.Only).Scenarios() == 0 })
+				if len(names) == 0 {
+					return fmt.Errorf("the flow '%s' has no such scenario", f.flow)
+				}
+			}
+
 			eng := newEngine()
 			eng.OnPlan = printPlan
-			total, modes, err := eng.Test(ctx, lw, cat, names, engine.TestOptions{
-				Plan: f.options(), Deploy: deploy, SkipDeploy: skipDeploy, Reset: reset})
+			total, modes, err := eng.Test(ctx, lw, cat, names, opt)
 			if err != nil {
 				return err
 			}
@@ -74,6 +87,7 @@ func testCmd() *cobra.Command {
 		},
 	}
 	c.Flags().StringVarP(&f.flow, "flow", "f", "", "run only this @flow (default: all)")
+	c.Flags().StringArrayVarP(&scenarios, "scenario", "s", nil, "run only this scenario: its name (or a part of it) or file:line; repeatable")
 	c.Flags().StringSliceVar(&f.local, "local", nil, localHelp)
 	c.Flags().StringSliceVar(&f.with, "with", nil, "also run these services for real")
 	c.Flags().StringSliceVar(&f.mock, "mock", nil, "force these services to be mocked")
@@ -81,6 +95,7 @@ func testCmd() *cobra.Command {
 	deployFlags(c, &deploy)
 	c.Flags().BoolVar(&skipDeploy, "skip-deploy", false, "run against what is already deployed (after 'up')")
 	c.Flags().BoolVar(&reset, "reset", false, "reset state before every scenario (as if each had @reset)")
+	c.Flags().BoolVar(&keepData, "keep-data", false, "when the environment is already up, keep the data of other runs (default: clean it once)")
 	c.Flags().StringVar(&junit, "junit", "", "write a JUnit XML report to this file")
 	c.Flags().StringVar(&reportFile, "report", "", "write an HTML report (sequence diagram per scenario) to this file")
 	return c

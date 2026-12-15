@@ -1,0 +1,7 @@
+{
+  "kafka": "{{infra.kafka.bootstrapServers}}",
+  "redis": "{{infra.redis.host}}:{{infra.redis.port}}",
+  "database": "{{infra.postgres.url}}",
+  "supplier": "{{services.supplier.url}}",
+  "cacheMinutes": 10
+}

@@ -2,8 +2,10 @@ package flowyard
 
 import (
 	"fmt"
+	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/sapphire-labs-dev/envyard/internal/model"
@@ -24,50 +26,54 @@ func (fl *Flow) Scenarios() int {
 	return n
 }
 
-// Participants is the union (in file order) of the services the scenarios need for real.
+// collect is what pick returns for the lines of the flow, once each, in file order.
+func (fl *Flow) collect(pick func(*Step) []string) []string {
+	var out []string
+	for _, f := range fl.Files {
+		for _, st := range f.steps() {
+			for _, v := range pick(st) {
+				if v != "" && !slices.Contains(out, v) {
+					out = append(out, v)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// Participants are the services the scenarios need for real: every HTTP target and caller, every publisher and whoever
+// has a database, an endpoint or a metric that is looked at.
 func (fl *Flow) Participants() []string {
-	var out []string
-	for _, f := range fl.Files {
-		for _, p := range f.Participants() {
-			if !slices.Contains(out, p) {
-				out = append(out, p)
+	return fl.collect(func(st *Step) []string {
+		switch st.Kind {
+		case HTTPMock, KafkaMock, Fault:
+			return nil
+		case HTTPRequest:
+			if st.Min == 0 { // "not called" is observed through the proxy, even in front of a mock
+				return []string{st.Service}
 			}
+			return []string{st.Service, st.Target}
 		}
-	}
-	return out
+		return []string{st.Service}
+	})
 }
 
-// Topics is the union of the topics, queues or exchanges of a broker the scenarios publish to, check or mock.
+// Topics are the topics, queues or exchanges of a broker the scenarios publish to, check or mock.
 func (fl *Flow) Topics(broker string) []string {
-	var out []string
-	for _, f := range fl.Files {
-		for _, t := range f.Topics(broker) {
-			if !slices.Contains(out, t) {
-				out = append(out, t)
-			}
+	return fl.collect(func(st *Step) []string {
+		switch {
+		case (st.Kind == MessageInput || st.Kind == MessageOutput) && st.Broker == broker:
+			return []string{st.Topic}
+		case st.Kind == KafkaMock && broker == model.Kafka:
+			return []string{st.Topic, st.Reply.Topic}
 		}
-	}
-	return out
+		return nil
+	})
 }
 
-// Buckets is the union of the S3 buckets the scenarios write to or check.
+// Buckets are the S3 buckets the scenarios write to or check.
 func (fl *Flow) Buckets() []string {
-	var out []string
-	for _, f := range fl.Files {
-		steps := slices.Concat(f.BeforeFlow, f.BeforeScenario)
-		for _, s := range f.Scenarios {
-			if s.When != nil {
-				steps = append(steps, *s.When)
-			}
-			steps = append(steps, s.Thens...)
-		}
-		for _, st := range steps {
-			if st.Bucket != "" && !slices.Contains(out, st.Bucket) {
-				out = append(out, st.Bucket)
-			}
-		}
-	}
-	return out
+	return fl.collect(func(st *Step) []string { return []string{st.Bucket} })
 }
 
 // Uses is the infrastructure that the scenarios use, with the buckets and queues that it has to have.
@@ -84,85 +90,66 @@ func (fl *Flow) Uses() map[string][]string {
 	if buckets := fl.Buckets(); len(buckets) > 0 {
 		out["s3"] = buckets
 	}
+	if len(fl.collect(func(st *Step) []string { return append(slices.Clone(st.Args), st.RedisKey) })) > 0 {
+		out["redis"] = nil
+	}
 	return out
 }
 
-// Sent is the union of the topics or queues of a broker Envyard itself publishes to in When lines and hooks.
+// Sent are the topics or queues of a broker Envyard itself publishes to.
 func (fl *Flow) Sent(broker string) []string {
-	return fl.topics(func(st Step) string {
+	return fl.collect(func(st *Step) []string {
 		if st.Kind == MessageInput && st.Broker == broker {
-			return st.Topic
+			return []string{st.Topic}
 		}
-		return ""
+		return nil
 	})
 }
 
 // MockedOn are the topics the Kafka mocks listen to.
 func (fl *Flow) MockedOn() []string {
-	return fl.topics(func(st Step) string {
+	return fl.collect(func(st *Step) []string {
 		if st.Kind == KafkaMock {
-			return st.Topic
+			return []string{st.Topic}
 		}
-		return ""
+		return nil
 	})
 }
 
 // MockedTo are the topics the Kafka mocks answer on.
 func (fl *Flow) MockedTo() []string {
-	return fl.topics(func(st Step) string {
+	return fl.collect(func(st *Step) []string {
 		if st.Kind == KafkaMock {
-			return st.Reply.Topic
+			return []string{st.Reply.Topic}
 		}
-		return ""
+		return nil
 	})
-}
-
-// topics collects what pick returns for the steps Envyard performs (hooks, mocks and triggers).
-func (fl *Flow) topics(pick func(Step) string) []string {
-	var out []string
-	for _, f := range fl.Files {
-		steps := slices.Concat(f.BeforeFlow, f.BeforeScenario)
-		for _, s := range f.Scenarios {
-			steps = append(steps, s.Mocks...)
-			if s.When != nil {
-				steps = append(steps, *s.When)
-			}
-		}
-		for _, st := range steps {
-			if t := pick(st); t != "" && !slices.Contains(out, t) {
-				out = append(out, t)
-			}
-		}
-	}
-	return out
 }
 
 // Entrypoint is the target of the first HTTP trigger: it gets exposed on the host for manual use.
 func (fl *Flow) Entrypoint() string {
 	for _, f := range fl.Files {
 		for _, s := range f.Scenarios {
-			if s.When != nil && s.When.Kind == HTTPRequest {
-				return s.When.Target
+			for _, stage := range s.Stages {
+				if stage.When != nil && stage.When.Kind == HTTPRequest {
+					return stage.When.Target
+				}
 			}
 		}
 	}
 	return ""
 }
 
-// Observed lists services whose behavior the scenarios verify (callers of HTTP checks, Kafka publishers).
+// Observed lists services whose behavior the scenarios verify: callers, publishers and those with something to look at.
 // Mocking one of them makes its checks impossible.
 func (fl *Flow) Observed() []string {
-	var out []string
-	for _, f := range fl.Files {
-		for _, s := range f.Scenarios {
-			for _, st := range s.Thens {
-				if (st.Kind == HTTPRequest || st.Kind == MessageOutput || st.Kind == S3Output) && !slices.Contains(out, st.Service) {
-					out = append(out, st.Service)
-				}
-			}
+	return fl.collect(func(st *Step) []string {
+		switch st.Kind {
+		case HTTPRequest, MessageOutput, S3Output, Metrics, Restart:
+			return []string{st.Service}
 		}
-	}
-	return out
+		return nil
+	})
 }
 
 // Origin describes where the flow comes from, for messages.
@@ -235,6 +222,104 @@ func Load(lw *model.LoadedWorkspace, paths []string, pathName func(string) strin
 		sort.SliceStable(fl.Files, func(i, j int) bool { return fl.Files[i].Path < fl.Files[j].Path })
 	}
 	return c, nil
+}
+
+// Selection says which scenarios to run.
+type Selection func(f *File, s *Scenario) bool
+
+// Select finds scenarios by name (* is any text, and the name of one with Examples is all of its rows) or by file:line.
+// Without one with that name, a part of it is enough.
+func (c *Catalog) Select(patterns []string) (Selection, error) {
+	chosen := map[string]bool{}
+	id := func(f *File, s *Scenario) string { return f.Path + "\n" + s.Name }
+	for _, p := range patterns {
+		found := 0
+		for _, matches := range []func(*File, int) bool{
+			func(f *File, i int) bool { return atLine(f, i, p) || named(f.Scenarios[i].Name, p) },
+			func(f *File, i int) bool {
+				return strings.Contains(strings.ToLower(f.Scenarios[i].Name), strings.ToLower(p))
+			},
+		} {
+			for _, name := range c.Names() {
+				for _, f := range c.Flows[name].Files {
+					for i := range f.Scenarios {
+						if matches(f, i) {
+							chosen[id(f, &f.Scenarios[i])] = true
+							found++
+						}
+					}
+				}
+			}
+			if found > 0 {
+				break
+			}
+		}
+		if found == 0 {
+			return nil, model.Errorf("no scenario is '%s': use its name, a part of it or file:line (envyard flows lists the files)", p)
+		}
+	}
+	return func(f *File, s *Scenario) bool { return chosen[id(f, s)] }, nil
+}
+
+func named(name, pattern string) bool {
+	name, pattern = strings.ToLower(name), strings.ToLower(pattern)
+	return name == pattern || strings.HasPrefix(name, pattern+" (") || (strings.Contains(pattern, "*") && model.Matches(pattern, name))
+}
+
+// atLine says whether "file:line" is inside a scenario, or is its row of Examples.
+func atLine(f *File, i int, pattern string) bool {
+	cut := strings.LastIndex(pattern, ":")
+	if cut < 0 {
+		return false
+	}
+	line, err := strconv.Atoi(pattern[cut+1:])
+	file := strings.TrimPrefix(filepath.ToSlash(pattern[:cut]), "./")
+	path := filepath.ToSlash(f.Path)
+	if err != nil || (path != file && !strings.HasSuffix(path, "/"+file)) {
+		return false
+	}
+	s := f.Scenarios[i]
+	if s.Row == line {
+		return true
+	}
+	if slices.ContainsFunc(f.Scenarios, func(o Scenario) bool { return o.Row == line }) {
+		return false // only that row
+	}
+	next := 0 // line of the scenario after this one, in the file
+	for _, o := range f.Scenarios {
+		if o.Line > s.Line && (next == 0 || o.Line < next) {
+			next = o.Line
+		}
+	}
+	return s.Line <= line && (next == 0 || line < next)
+}
+
+// Only is the flow with the scenarios of a selection and those that they depend on. It is for running: what the flow
+// needs comes from all of it.
+func (fl *Flow) Only(sel Selection) *Flow {
+	out := &Flow{Name: fl.Name}
+	for _, f := range fl.Files {
+		need := map[string]bool{}
+		for i := len(f.Scenarios) - 1; i >= 0; i-- { // who depends on another comes after it
+			if s := &f.Scenarios[i]; need[s.Name] || sel(f, s) {
+				need[s.Name] = true
+				for _, d := range s.Depends {
+					need[d] = true
+				}
+			}
+		}
+		c := *f
+		c.Scenarios = nil
+		for _, s := range f.Scenarios {
+			if need[s.Name] {
+				c.Scenarios = append(c.Scenarios, s)
+			}
+		}
+		if len(c.Scenarios) > 0 {
+			out.Files = append(out.Files, &c)
+		}
+	}
+	return out
 }
 
 // Get returns a flow that has no errors, or a user-facing error listing them.

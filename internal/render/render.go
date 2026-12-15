@@ -223,7 +223,7 @@ func realService(lw *model.LoadedWorkspace, s *model.LoadedService, ps plan.Serv
 		c["env"] = k8s.EnvList(env)
 	}
 	svc := k8s.Service(s.Name, "service", s.Name, m.Port, m.Port, nodePort)
-	k8s.AddPorts(svc, m.MorePorts...)
+	k8s.AddPorts(svc, m.InnerPorts()...)
 	out, err := serviceDeployment(lw, s, ps, c, opt)
 	return append(out, svc), err
 }
@@ -232,7 +232,7 @@ func realService(lw *model.LoadedWorkspace, s *model.LoadedService, ps plan.Serv
 // to probe, and one that crashes on startup must fail the rollout.
 const workerReadySeconds = 5
 
-// worker is a real service without an HTTP port: no probe, no Service and no proxy.
+// worker is a real service without an HTTP port: no probe, no proxy and, unless it has metrics, no Service.
 func worker(lw *model.LoadedWorkspace, s *model.LoadedService, ps plan.Service, opt Options) ([]k8s.Object, error) {
 	env, err := ResolveEnv(lw, s)
 	if err != nil {
@@ -252,6 +252,9 @@ func worker(lw *model.LoadedWorkspace, s *model.LoadedService, ps plan.Service, 
 		return nil, err
 	}
 	out[len(out)-1]["spec"].(k8s.Object)["minReadySeconds"] = workerReadySeconds
+	if port := s.Manifest.Metrics.Port; port != 0 {
+		out = append(out, k8s.Service(s.Name, "service", s.Name, port, port, 0))
+	}
 	return out, nil
 }
 

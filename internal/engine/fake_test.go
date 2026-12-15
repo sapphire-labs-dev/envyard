@@ -97,6 +97,10 @@ func (m *machine) WaitRollouts(ctx context.Context, names []string, _ time.Durat
 	}
 	return ctx.Err()
 }
+func (m *machine) Restart(_ context.Context, service string, _ map[string]*string) error {
+	return m.do("restart %s", service)
+}
+func (m *machine) RestoreEnv(context.Context) ([]string, error)   { return nil, nil }
 func (m *machine) ServiceLog(context.Context, string, int) string { return "" }
 func (m *machine) SaveLogs(_ context.Context, services []string, _ string, _ func(string) string) (int, error) {
 	return len(services), m.do("logs %v", services)

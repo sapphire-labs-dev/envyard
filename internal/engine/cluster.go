@@ -25,6 +25,9 @@ type Cluster interface {
 	ApplySecret(ctx context.Context, manifest []byte) error
 	WaitRollouts(ctx context.Context, deployments []string, timeout time.Duration) error
 	Forward(ctx context.Context, service string, port int) (url string, stop func(), err error)
+	// Restart replaces the pod of a service, with some environment variables changed until RestoreEnv.
+	Restart(ctx context.Context, deployment string, env map[string]*string) error
+	RestoreEnv(ctx context.Context) ([]string, error)
 	ServiceLog(ctx context.Context, service string, lines int) string
 	SaveLogs(ctx context.Context, services []string, dir string, hide func(string) string) (int, error)
 }

@@ -46,6 +46,9 @@ type job struct {
 	lw *model.LoadedWorkspace
 	p  *plan.Plan
 	cl Cluster
+
+	fresh   bool // the namespace is new: there is nothing from other runs
+	changed bool // a scenario changed the variables of some service
 }
 
 func (e *Engine) job(lw *model.LoadedWorkspace, p *plan.Plan) *job {
@@ -141,7 +144,11 @@ func (e *Engine) Up(ctx context.Context, lw *model.LoadedWorkspace, p *plan.Plan
 	if e.secrets, err = secret.Read(envSecrets(lw, p)); err != nil {
 		return "", err
 	}
-	file, err := e.job(lw, p).deploy(ctx, opt)
+	j := e.job(lw, p)
+	file, err := j.deploy(ctx, opt)
+	if err == nil {
+		err = j.afterUp(ctx)
+	}
 	return file, e.hide(ended(ctx, err))
 }
 

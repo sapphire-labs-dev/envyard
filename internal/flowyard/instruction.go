@@ -33,6 +33,12 @@ type form struct {
 // forms are all of them but the mocks of Kafka. The first one that matches is the one.
 var forms = []form{
 	{regexp.MustCompile(`(?s)^Mock\s+` + svc + `\s+\[HTTP\]\s+([A-Za-z]+)\s+(\S+)\s+responds\s+(\d{3})(?:\s+with\s+(.*))?$`), readHTTPMock},
+	{regexp.MustCompile(`(?s)^Fault\s+` + svc + `\s+(?:responds\s+(\d{3})(?:\s+with\s+(.*))?|delays\s+(\S+)|is\s+(unreachable)|ends)$`), readFault},
+	{regexp.MustCompile(`(?s)^Restart\s+` + svc + `(?:\s+with\s+env\s+(\{.*\}))?$`), readRestart},
+	{regexp.MustCompile(`(?s)^\[REDIS\]\s+executes\s+` + sqlString + `(?:\s+with\s+(.*))?$`), readRedisExec},
+	{regexp.MustCompile(`(?s)^(?:` + svc + `\s+)?\[REDIS\]\s+(no\s+)?key\s+` + sqlString + `((?:\s+never)?\s+expires.*?)?(?:\s+with\s+(.*))?$`), readRedisKey},
+	{regexp.MustCompile(`(?s)^` + svc + `\s+\[METRICS\]\s+([A-Za-z_:][A-Za-z0-9_:.]*)\s*(\{[^}]*\})?\s+(increases\s+by|does\s+not\s+change|is\s+at\s+least|is\s+at\s+most|is)(?:\s+(\S+))?$`), readMetrics},
+	{regexp.MustCompile(`(?s)^` + svc + `\s+\[HTTP\]\s+([A-Za-z]+)\s+(\S+)\s+responds\s+(\d{3})(?:\s+matching\s+` + sqlString + `)?(?:\s+with\s+(.*))?$`), readHTTPPoll},
 	{regexp.MustCompile(`(?s)^\[(SQL|CRATE)\]\s+executes\s+` + sqlString + `\s+on\s+` + svc + `$`), readSQLExec},
 	{regexp.MustCompile(`(?s)^` + svc + `\s+\[(SQL|CRATE)\]\s+query\s+` + sqlString + `(?:\s+with\s+(.*))?$`), readSQLQuery},
 	{regexp.MustCompile(`(?s)^\[MONGO\]\s+executes\s+(\{.*\})\s+on\s+` + svc + `$`), readMongoExec},
@@ -46,6 +52,34 @@ var forms = []form{
 // mongoQuery is for what comes before "with": the filter may have that word in it.
 var mongoQuery = regexp.MustCompile(`(?s)^` + svc + `\s+\[MONGO\]\s+query\s+\(([^)]+)\)(?:\s+(\{.*\}))?$`)
 
+var (
+	asVar = regexp.MustCompile(`\s+as\s+\$([A-Za-z_][A-Za-z0-9_]*)$`)
+	times = regexp.MustCompile(`\s+(exactly|at\s+least|at\s+most)\s+(\d+)\s+times?$`)
+)
+
+// readTimes reads how many times something has to happen. It returns the text without that.
+func readTimes(st *Step, head string) (string, error) {
+	m := times.FindStringSubmatch(head)
+	if m == nil {
+		return head, nil
+	}
+	n, err := strconv.Atoi(m[2])
+	if err != nil {
+		return "", err
+	}
+	switch strings.Fields(m[1])[len(strings.Fields(m[1]))-1] {
+	case "exactly":
+		st.Min, st.Max = n, n
+	case "least":
+		if st.Min = n; n == 0 {
+			return "", errors.New("'at least 0 times' is always true")
+		}
+	case "most":
+		st.Min, st.Max = 0, n
+	}
+	return strings.TrimSuffix(head, m[0]), nil
+}
+
 var fromFile = regexp.MustCompile(`\s+from\s+"([^"\n]+)"$`)
 
 // parseInstruction understands the instruction text (without When/Then). Its errors are for the user.
@@ -53,7 +87,10 @@ func parseInstruction(text string, role Role, line int) (Step, error) {
 	if strings.HasPrefix(text, "Mock on ") {
 		return parseKafkaMock(text, role, line)
 	}
-	st := Step{Line: line, Role: role}
+	st := Step{Line: line, Role: role, Min: 1, Max: -1}
+	if m := asVar.FindStringSubmatch(text); m != nil && role == Expectation {
+		st.As, text = m[1], strings.TrimSuffix(text, m[0])
+	}
 	if m := fromFile.FindStringSubmatch(text); m != nil && strings.Contains(text, "[S3]") {
 		st.File, text = m[1], strings.TrimSuffix(text, m[0])
 	}
@@ -65,8 +102,14 @@ func parseInstruction(text string, role Role, line int) (Step, error) {
 		if strings.Contains(head, "[SQL]") || strings.Contains(head, "[CRATE]") || strings.Contains(head, "[MONGO]") {
 			return st, errors.New("database instructions have no headers")
 		}
-		st.Headers, text = headers, head
-		if with != "" {
+		st.Headers = headers
+	}
+	what, err := readTimes(&st, head)
+	if err != nil {
+		return st, err
+	}
+	if headers != nil || what != head {
+		if head, text = what, what; with != "" {
 			text += " with " + with
 		}
 	}
@@ -87,10 +130,9 @@ func parseInstruction(text string, role Role, line int) (Step, error) {
 			body = with
 		}
 		if strings.TrimSpace(body) != "" {
-			if st.Body, err = decodeJSON(body); err != nil {
-				return st, fmt.Errorf("invalid JSON after 'with': %w", err)
+			if err := readBody(&st, body); err != nil {
+				return st, err
 			}
-			st.HasBody = true
 		}
 		return st, nil
 	}
@@ -99,7 +141,9 @@ func parseInstruction(text string, role Role, line int) (Step, error) {
 		"[RABBITMQ] inputs|outputs to (exchange/routing.key) or (queue), [SQS] inputs|outputs to (queue), " +
 		"Mock [svc] [HTTP] ... responds NNN, Mock on (topic) ... outputs to (topic), [SQL] executes \"...\" on [svc], [svc] [SQL] query \"...\" (or [CRATE] for both), " +
 		"[MONGO] executes {...} on [svc], [svc] [MONGO] query (collection) {...}, " +
-		"[S3] inputs to (bucket/key) or [svc] [S3] outputs to (bucket/key))")
+		"[S3] inputs to (bucket/key) or [svc] [S3] outputs to (bucket/key), " +
+		"[REDIS] executes \"...\", [REDIS] key \"...\", [svc] [METRICS] name increases by N, [svc] [HTTP] GET /path responds NNN, " +
+		"Fault [svc] responds NNN|delays 3s|is unreachable|ends, Restart [svc] with env {...})")
 }
 
 // readRequest reads the method and path of an HTTP instruction.
@@ -264,7 +308,7 @@ var (
 // parseKafkaMock understands Mock on (topic) [headers] [with] outputs to (topic) [headers] with.
 func parseKafkaMock(text string, role Role, line int) (Step, error) {
 	syntax := errors.New("a Kafka mock is: Mock on (topic) with {...} outputs to (topic) with {...}")
-	st := Step{Line: line, Role: role, Kind: KafkaMock}
+	st := Step{Line: line, Role: role, Kind: KafkaMock, Min: 1, Max: -1}
 	if role == Expectation {
 		return st, errMockInThen
 	}

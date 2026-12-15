@@ -41,7 +41,7 @@
             {#each c.Steps as st}
               <div class="step {st.Role}">
                 <span class="ln">{st.Line}</span>
-                <span class={st.OK ? 'ok' : 'bad'}>{st.OK ? '✓' : '✗'}</span>
+                <span class={st.OK ? 'ok' : st.Skipped ? 'faint' : 'bad'}>{st.OK ? '✓' : st.Skipped ? '–' : '✗'}</span>
                 <span class="txt">{st.Text}</span>
                 {#if st.Msg && !st.OK}<span class="msg">{st.Msg}</span>{/if}
               </div>

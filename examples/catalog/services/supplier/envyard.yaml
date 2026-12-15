@@ -1,0 +1,13 @@
+apiVersion: envyard.io/v1alpha1
+# The API of another company: it never runs here, it is only mocked.
+kind: External
+name: supplier
+
+port: 8080
+
+provides:
+  http:
+    openapi: api/openapi.yaml
+
+mock:
+  wiremock: wiremock # the standard layout of WireMock: mappings/ and __files/

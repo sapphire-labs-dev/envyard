@@ -1,0 +1,25 @@
+openapi: 3.0.3
+info: { title: Catalog, version: 1.0.0 }
+paths:
+  /products/{sku}:
+    get:
+      parameters:
+        - { name: sku, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: The product, with the stock of the supplier
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Product" }
+        "404": { description: There is no such product }
+components:
+  schemas:
+    Product:
+      type: object
+      required: [sku, price, currency, category]
+      properties:
+        sku: { type: string }
+        price: { type: number }
+        currency: { type: string }
+        category: { type: string }
+        stock: { type: integer, nullable: true, description: null when the supplier does not answer }

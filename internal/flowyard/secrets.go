@@ -8,22 +8,11 @@ import (
 	"github.com/sapphire-labs-dev/envyard/internal/secret"
 )
 
+// steps are all the lines of the file, in order.
 func (f *File) steps() []*Step {
-	var out []*Step
-	add := func(steps []Step) {
-		for i := range steps {
-			out = append(out, &steps[i])
-		}
-	}
-	add(f.BeforeFlow)
-	add(f.BeforeScenario)
+	out := append(pointers(f.BeforeFlow), pointers(f.BeforeScenario)...)
 	for i := range f.Scenarios {
-		s := &f.Scenarios[i]
-		add(s.Mocks)
-		if s.When != nil {
-			out = append(out, s.When)
-		}
-		add(s.Thens)
+		out = append(out, f.Scenarios[i].Steps()...)
 	}
 	return out
 }
@@ -52,10 +41,14 @@ func (fl *Flow) WithSecrets(v secret.Values) *Flow {
 		c.Scenarios = append([]Scenario(nil), f.Scenarios...)
 		for i := range c.Scenarios {
 			s := &c.Scenarios[i]
-			s.Mocks, s.Thens = cloneSteps(s.Mocks), cloneSteps(s.Thens)
-			if s.When != nil {
-				when := *s.When
-				s.When = &when
+			s.Stages = append([]Stage(nil), s.Stages...)
+			for j := range s.Stages {
+				st := &s.Stages[j]
+				st.Setup, st.Thens = cloneSteps(st.Setup), cloneSteps(st.Thens)
+				if st.When != nil {
+					when := *st.When
+					st.When = &when
+				}
 			}
 		}
 		for _, st := range c.steps() {
@@ -89,15 +82,31 @@ func (st *Step) fill(v secret.Values) {
 		return out
 	}
 	st.Headers, st.Body = headers(st.Headers), v.FillJSON(st.Body)
-	st.Path = escaped(v, func(s string) string { return strings.ReplaceAll(url.QueryEscape(s), "+", "%20") }).Fill(st.Path)
-	st.SQL = escaped(v, func(s string) string { return strings.ReplaceAll(s, "'", "''") }).Fill(st.SQL)
-	st.Document = escaped(v, func(s string) string {
-		b, _ := json.Marshal(s)
-		return string(b[1 : len(b)-1])
-	}).Fill(st.Document)
+	st.Path = escaped(v, inPath).Fill(st.Path)
+	st.SQL = escaped(v, inSQL).Fill(st.SQL)
+	st.Document = escaped(v, inJSON).Fill(st.Document)
+	st.RedisKey = v.Fill(st.RedisKey)
+	if st.Args != nil {
+		args := make([]string, len(st.Args))
+		for i, a := range st.Args {
+			args[i] = v.Fill(a)
+		}
+		st.Args = args
+	}
 	if st.Reply != nil {
 		r := *st.Reply
 		r.Headers, r.Body = headers(r.Headers), v.FillJSON(r.Body)
 		st.Reply = &r
 	}
+}
+
+// How a value goes inside a path, the text of an SQL statement and the one of a JSON string.
+
+func inPath(s string) string { return strings.ReplaceAll(url.QueryEscape(s), "+", "%20") }
+
+func inSQL(s string) string { return strings.ReplaceAll(s, "'", "''") }
+
+func inJSON(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b[1 : len(b)-1])
 }

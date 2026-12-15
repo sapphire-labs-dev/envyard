@@ -24,7 +24,9 @@ type TestOptions struct {
 	Plan       plan.Options
 	Deploy     DeployOptions
 	SkipDeploy bool
-	Reset      bool // reset before every scenario
+	Reset      bool               // reset before every scenario
+	KeepData   bool               // leave what other runs left, when the environment is reused
+	Only       flowyard.Selection // nil: every scenario
 }
 
 // Test deploys each flow and runs its scenarios, one flow at a time. A flow that cannot be planned, deployed or
@@ -56,7 +58,7 @@ func (e *Engine) Test(ctx context.Context, lw *model.LoadedWorkspace, cat *flowy
 		}
 		if err != nil {
 			fmt.Fprintf(e.out(), "\nerror: flow '%s' did not run: %v\n", name, err)
-			res = e.notRun(fl, err)
+			res = e.notRun(opt.of(fl), err)
 		}
 		total.Add(res)
 		e.hiding.Flush()
@@ -65,6 +67,14 @@ func (e *Engine) Test(ctx context.Context, lw *model.LoadedWorkspace, cat *flowy
 		}
 	}
 	return total, modes, nil
+}
+
+// of is the part of a flow that runs.
+func (o TestOptions) of(fl *flowyard.Flow) *flowyard.Flow {
+	if o.Only == nil {
+		return fl
+	}
+	return fl.Only(o.Only)
 }
 
 func (e *Engine) testFlow(ctx context.Context, lw *model.LoadedWorkspace, cat *flowyard.Catalog, name string, opt TestOptions,
@@ -103,7 +113,7 @@ func (e *Engine) testFlow(ctx context.Context, lw *model.LoadedWorkspace, cat *f
 		}
 	}
 	e.emit(Event{Type: "stage", Flow: fl.Name, Stage: StageRun, Status: runner.Running})
-	res, err := j.run(ctx, fl, opt.Reset)
+	res, err := j.run(ctx, opt.of(fl), opt)
 	failed := ended(ctx, err)
 	if failed == nil && res.Failed > 0 {
 		failed = fmt.Errorf("%d scenario(s) failed", res.Failed)
@@ -134,7 +144,7 @@ func (e *Engine) notRun(fl *flowyard.Flow, err error) runner.Result {
 }
 
 // run runs the scenarios of a flow that is deployed.
-func (j *job) run(ctx context.Context, fl *flowyard.Flow, reset bool) (runner.Result, error) {
+func (j *job) run(ctx context.Context, fl *flowyard.Flow, opt TestOptions) (runner.Result, error) {
 	fmt.Fprintf(j.out(), "\n==> running flow '%s'\n", fl.Name)
 	agent, stop, err := j.agent(ctx)
 	if err != nil {
@@ -147,8 +157,17 @@ func (j *job) run(ctx context.Context, fl *flowyard.Flow, reset bool) (runner.Re
 	if err := j.consumers(ctx, agent); err != nil {
 		return runner.Result{}, err
 	}
-	r, err := j.runner(agent, reset)
+	r, err := j.runner(agent, opt.Reset)
 	if err != nil {
+		return runner.Result{}, err
+	}
+	if opt.SkipDeploy {
+		j.changed = true // maybe, by a run that was cut
+		if err := r.Restore(ctx); err != nil {
+			return runner.Result{}, err
+		}
+	}
+	if err := j.clean(agent, r, opt.KeepData); err != nil {
 		return runner.Result{}, err
 	}
 	res := r.RunFlow(ctx, fl.WithSecrets(j.secrets))
@@ -168,7 +187,7 @@ func (j *job) run(ctx context.Context, fl *flowyard.Flow, reset bool) (runner.Re
 }
 
 // runner is what runs the scenarios, told what the flow has.
-func (j *job) runner(agent runner.Agent, reset bool) (*runner.Runner, error) {
+func (j *job) runner(agent *runner.AgentClient, reset bool) (*runner.Runner, error) {
 	clean, err := j.resetFor()
 	if err != nil {
 		return nil, err
@@ -184,6 +203,37 @@ func (j *job) runner(agent runner.Agent, reset bool) (*runner.Runner, error) {
 		} else {
 			r.Recorded = append(r.Recorded, s.Name) // every other service, real or mock, is behind a proxy
 		}
+	}
+	_, r.Kafka = j.p.Infra[model.Kafka]
+	restarted := func(ctx context.Context, services ...string) error {
+		if err := j.cl.WaitRollouts(ctx, services, DefaultTimeout); err != nil {
+			return err
+		}
+		return j.consumers(ctx, agent)
+	}
+	r.Restart = func(ctx context.Context, service string, env map[string]*string) error {
+		if !slices.ContainsFunc(j.p.Services, func(s plan.Service) bool { return s.Name == service && !s.Mode.IsMock() }) {
+			return fmt.Errorf("[%s] does not run for real in this flow", service)
+		}
+		j.changed = j.changed || len(env) > 0
+		if err := j.cl.Restart(ctx, service, env); err != nil {
+			return err
+		}
+		return restarted(ctx, service)
+	}
+	r.Restore = func(ctx context.Context) error {
+		if !j.changed {
+			return nil
+		}
+		services, err := j.cl.RestoreEnv(ctx)
+		if err != nil {
+			return err
+		}
+		j.changed = false
+		if len(services) == 0 {
+			return nil
+		}
+		return restarted(ctx, services...)
 	}
 	for _, b := range []string{model.RabbitMQ, model.SQS} {
 		if _, ok := j.p.Infra[b]; ok {

@@ -22,13 +22,15 @@ type ErrorBody struct {
 
 // ResetRequest cleans state without recreating anything.
 type ResetRequest struct {
-	Databases []string       `json:"databases,omitempty"` // URLs: every table or collection is emptied
-	S3        bool           `json:"s3,omitempty"`        // delete every object
-	Redis     string         `json:"redis,omitempty"`     // host:port: FLUSHALL
-	Kafka     bool           `json:"kafka"`               // wait until every consumer group has no lag
-	RabbitMQ  []string       `json:"rabbitmq,omitempty"`  // queues to purge
-	SQS       bool           `json:"sqs,omitempty"`       // purge every queue
-	Consul    *ConsulRequest `json:"consul,omitempty"`    // back to these keys
+	Databases []string `json:"databases,omitempty"` // URLs: every table or collection is emptied
+	// Keep are the tables of each database to leave as they are; a database that is not here is not emptied. Nil: empty all.
+	Keep     map[string][]string `json:"keep,omitempty"`
+	S3       bool                `json:"s3,omitempty"`       // delete every object
+	Redis    string              `json:"redis,omitempty"`    // host:port: FLUSHALL
+	Kafka    bool                `json:"kafka"`              // wait until every consumer group has no lag
+	RabbitMQ []string            `json:"rabbitmq,omitempty"` // queues to purge
+	SQS      bool                `json:"sqs,omitempty"`      // purge every queue
+	Consul   *ConsulRequest      `json:"consul,omitempty"`   // back to these keys
 }
 
 // ReachRequest waits until these host:port take connections.

@@ -1,0 +1,18 @@
+openapi: 3.0.3
+info: { title: Supplier, version: 1.0.0 }
+paths:
+  /stock/{sku}:
+    get:
+      parameters:
+        - { name: sku, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: How many there are
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [available]
+                properties:
+                  available: { type: integer }
+        "503": { description: Not now }

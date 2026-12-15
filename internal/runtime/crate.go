@@ -42,7 +42,7 @@ func crateRefresh(ctx context.Context, conn *pgx.Conn) error {
 	return err
 }
 
-func crateDeleteAll(ctx context.Context, url string) error {
+func crateDeleteAll(ctx context.Context, url string, keep []string) error {
 	conn, err := sqlConnect(ctx, url)
 	if err != nil {
 		return err
@@ -55,7 +55,7 @@ func crateDeleteAll(ctx context.Context, url string) error {
 	if err != nil {
 		return err
 	}
-	for _, t := range tables {
+	for _, t := range except(tables, keep) {
 		if keepsMigrations(t) {
 			continue
 		}

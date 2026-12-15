@@ -124,8 +124,13 @@ func (j *job) useCluster(ctx context.Context) error {
 func (j *job) namespace(ctx context.Context, want k8s.Object) error {
 	flow, shape := j.cl.Active(ctx)
 	why := replaces(flow, shape, want)
-	if why == "" {
-		return nil
+	if flow != "" && why == "" {
+		_, err := j.cl.RestoreEnv(ctx) // of a run that was cut: applying does not take away what it does not know
+		return err
+	}
+	j.fresh = true
+	if err := j.forgetSeeded(); err != nil || why == "" {
+		return err
 	}
 	j.say("%s", why)
 	return j.cl.DeleteNamespace(ctx)

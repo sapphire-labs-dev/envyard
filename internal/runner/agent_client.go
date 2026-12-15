@@ -289,6 +289,32 @@ func (c *AgentClient) Objects(bucket, key string) ([]agentapi.Object, error) {
 	return r.Objects, err
 }
 
+// Redis runs a command or reads some keys.
+func (c *AgentClient) Redis(req agentapi.RedisRequest) (agentapi.RedisResult, error) {
+	var r agentapi.RedisResult
+	err := c.do(http.MethodPost, "/redis", req, &r)
+	return r, err
+}
+
+// Fault replaces what is wrong with a service.
+func (c *AgentClient) Fault(service string, f agentapi.Fault) error {
+	return c.do(http.MethodPost, "/fault", agentapi.FaultRequest{Service: service, Fault: f}, nil)
+}
+
+// Activity says whether the flow is doing something.
+func (c *AgentClient) Activity(req agentapi.ActivityRequest) (agentapi.Activity, error) {
+	var r agentapi.Activity
+	err := c.do(http.MethodPost, "/activity", req, &r)
+	return r, err
+}
+
+// Seeded returns the tables that have rows, by database.
+func (c *AgentClient) Seeded(databases []string) (map[string][]string, error) {
+	var r agentapi.SeededResult
+	err := c.do(http.MethodPost, "/seeded", agentapi.SeededRequest{Databases: databases}, &r)
+	return r.Tables, err
+}
+
 // Reset cleans databases, Redis and Kafka consumer lag.
 func (c *AgentClient) Reset(req agentapi.ResetRequest) error {
 	return c.doFor(agentapi.ResetTimeout*2+callTimeout, http.MethodPost, "/reset", req, nil)

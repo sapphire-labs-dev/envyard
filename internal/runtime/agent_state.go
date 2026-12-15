@@ -1,11 +1,10 @@
 package runtime
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -26,17 +25,31 @@ func (a *Agent) handleStubs(w http.ResponseWriter, r *http.Request) {
 	if req.Stubs == nil {
 		req.Stubs = []agentapi.Stub{}
 	}
-	b, _ := json.Marshal(req.Stubs)
-	hreq, _ := http.NewRequestWithContext(r.Context(), http.MethodPut,
-		fmt.Sprintf("http://%s:%d/stubs", req.Service, agentapi.AdminPort), strings.NewReader(string(b)))
-	resp, err := a.http.Do(hreq)
+	a.tellProxy(w, r, req.Service, "stubs", req.Stubs)
+}
+
+func (a *Agent) handleFault(w http.ResponseWriter, r *http.Request) {
+	var req agentapi.FaultRequest
+	if err := decode(r, &req); err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	a.tellProxy(w, r, req.Service, "fault", req.Fault)
+}
+
+// tellProxy replaces something of the proxy of a service.
+func (a *Agent) tellProxy(w http.ResponseWriter, r *http.Request, service, what string, v any) {
+	b, _ := json.Marshal(v)
+	req, _ := http.NewRequestWithContext(r.Context(), http.MethodPut,
+		fmt.Sprintf("http://%s:%d/%s", service, agentapi.AdminPort, what), bytes.NewReader(b))
+	resp, err := a.http.Do(req)
 	if err != nil {
-		fail(w, http.StatusBadGateway, fmt.Errorf("proxy of %s (is it deployed?): %w", req.Service, err))
+		fail(w, http.StatusBadGateway, fmt.Errorf("proxy of %s (is it deployed?): %w", service, err))
 		return
 	}
 	resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		fail(w, http.StatusBadGateway, fmt.Errorf("proxy of %s: %s", req.Service, resp.Status))
+		fail(w, http.StatusBadGateway, fmt.Errorf("proxy of %s: %s", service, resp.Status))
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -188,16 +201,12 @@ func (a *Agent) resetMessages(req agentapi.ResetRequest) []resetStep {
 func (a *Agent) resetData(req agentapi.ResetRequest) []resetStep {
 	var out []resetStep
 	for _, u := range req.Databases {
-		name, empty := "postgres", truncateAll
-		switch {
-		case strings.HasPrefix(u, mysqlScheme):
-			name, empty = "mysql", mysqlTruncateAll
-		case strings.HasPrefix(u, mongoScheme):
-			name, empty = "mongodb", mongoDeleteAll
-		case strings.HasPrefix(u, crateScheme):
-			name, empty = "cratedb", crateDeleteAll
+		keep, known := req.Keep[u]
+		if req.Keep != nil && !known {
+			continue
 		}
-		out = append(out, resetStep{name, func(ctx context.Context) error { return empty(ctx, u) }})
+		db := databaseOf(u)
+		out = append(out, resetStep{db.name, func(ctx context.Context) error { return db.empty(ctx, u, keep) }})
 	}
 	if req.S3 {
 		out = append(out, resetStep{"s3", func(ctx context.Context) error {
@@ -217,44 +226,24 @@ func (a *Agent) resetData(req agentapi.ResetRequest) []resetStep {
 	return out
 }
 
-func truncateAll(ctx context.Context, url string) error {
+func truncateAll(ctx context.Context, url string, keep []string) error {
 	conn, err := pgx.Connect(ctx, url)
 	if err != nil {
 		return err
 	}
 	defer conn.Close(context.Background())
-	rows, err := conn.Query(ctx, `SELECT format('%I.%I', schemaname, tablename) FROM pg_tables
-		WHERE schemaname NOT IN ('pg_catalog', 'information_schema') AND NOT (tablename = ANY($1))`, keepTables)
+	tables, err := postgresTables(ctx, conn)
 	if err != nil {
 		return err
 	}
-	tables, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil || len(tables) == 0 {
-		return err
+	if len(keep) > 0 {
+		return emptyBut(ctx, conn, except(tables, keep))
+	}
+	if len(tables) == 0 {
+		return nil
 	}
 	_, err = conn.Exec(ctx, "TRUNCATE "+strings.Join(tables, ", ")+" RESTART IDENTITY CASCADE")
 	return err
-}
-
-func flushRedis(ctx context.Context, addr string) error {
-	var d net.Dialer
-	c, err := d.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return err
-	}
-	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(10 * time.Second))
-	if _, err := c.Write([]byte("*1\r\n$8\r\nFLUSHALL\r\n")); err != nil {
-		return err
-	}
-	line, err := bufio.NewReader(c).ReadString('\n')
-	if err != nil {
-		return err
-	}
-	if !strings.HasPrefix(line, "+OK") {
-		return fmt.Errorf("FLUSHALL: %s", strings.TrimSpace(line))
-	}
-	return nil
 }
 
 // waitNoLag waits until every consumer group has consumed everything it is going to (see lagTracker): messages

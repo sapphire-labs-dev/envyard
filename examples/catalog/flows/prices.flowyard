@@ -1,0 +1,60 @@
+@flow('prices')
+@timeout('15s')
+
+# The messages of price-changed come from a system that is not in the workspace: Envyard publishes them.
+
+Scenario: a new price reaches the catalog, only once
+  When [KAFKA_MESSAGE] inputs to (price-changed) with { "eventId": "e-1", "sku": "LAMP-1", "price": 49.90 }
+  Then [catalog] [KAFKA_MESSAGE] outputs to (product-updated) exactly 1 times with { "sku": "LAMP-1", "price": 49.90 } as $update
+  Then [catalog] [SQL] query "SELECT price::float AS price FROM products WHERE sku = 'LAMP-1'" with { "price": 49.9 }
+  Then [REDIS] key "event:e-1" expires in 30d within 1h
+  Then [catalog] [METRICS] catalog_price_changes_total{result="applied"} increases by 1
+
+  # the same message again: nothing happens
+  When [KAFKA_MESSAGE] inputs to (price-changed) with $update
+  Then [catalog] [METRICS] catalog_price_changes_total{result="duplicate"} increases by 1
+  Then not [catalog] [KAFKA_MESSAGE] outputs to (product-updated)
+
+  # the same content in another event
+  When [KAFKA_MESSAGE] inputs to (price-changed) with $update and { "eventId": "e-2", "price": 45 }
+  Then [catalog] [KAFKA_MESSAGE] outputs to (product-updated) with { "eventId": "e-2", "price": 45 }
+
+Scenario: a product is read from the cache the second time
+  Given [KAFKA_MESSAGE] inputs to (price-changed) with { "eventId": "e-3", "sku": "SOFA-1", "price": 900 }
+  Wait until [catalog] [HTTP] GET /products/SOFA-1 responds 200 with { "sku": "$sku" }
+  Given [REDIS] executes "DEL product:$sku"
+  When [HTTP] GET /products/$sku inputs [catalog]
+  Then [catalog] [HTTP] responds 200 with { "price": 900, "currency": "EUR", "category": "furniture", "stock": 12 }
+  Then [catalog] [HTTP] GET /stock/$sku inputs [supplier]
+  Then [REDIS] key "product:$sku" expires in 10m with { "price": 900 }
+  When [HTTP] GET /products/$sku inputs [catalog]
+  Then [catalog] [HTTP] responds 200 with { "price": 900 }
+  Then [catalog] [METRICS] catalog_cache_total{result="hit"} increases by 1
+
+Scenario: the supplier <problem>, and comes back
+  Given [KAFKA_MESSAGE] inputs to (price-changed) with { "eventId": "<event>", "sku": "<sku>", "price": 5 }
+  Wait until [catalog] [SQL] query "SELECT 1 FROM products WHERE sku = '<sku>'"
+  Fault [supplier] <problem>
+  When [HTTP] GET /products/<sku> inputs [catalog]
+  Then [catalog] [HTTP] responds 200 with { "price": 5, "stock": null }
+  Fault [supplier] ends
+  When [HTTP] GET /products/<sku> inputs [catalog]
+  Then [catalog] [HTTP] responds 200 with { "stock": 12 }
+
+  Examples:
+    | problem        | event | sku    |
+    | responds 503   | e-4   | CHAIR1 |
+    | delays 5s      | e-5   | CHAIR2 |
+    | is unreachable | e-6   | CHAIR3 |
+
+Scenario: the data stays after a restart
+  Given [KAFKA_MESSAGE] inputs to (price-changed) with { "eventId": "e-7", "sku": "RUG-1", "price": 30 }
+  Wait until [catalog] [SQL] query "SELECT 1 FROM products WHERE sku = 'RUG-1'"
+  Restart [catalog] with env { "CURRENCY": "USD" }
+  When [HTTP] GET /products/RUG-1 inputs [catalog]
+  Then [catalog] [HTTP] responds 200 with { "price": 30, "currency": "USD" }
+
+Scenario: an unknown product
+  When [HTTP] GET /products/NOTHING inputs [catalog]
+  Then [catalog] [HTTP] responds 404
+  Then not [catalog] [HTTP] GET /stock/NOTHING inputs [supplier]

@@ -1,0 +1,39 @@
+apiVersion: envyard.io/v1alpha1
+kind: Service
+name: catalog
+
+image:
+  build:
+    type: dockerfile
+    dockerfile: ../../app/Dockerfile
+    context: ../../app
+
+port: 8080
+health: /health
+resources: { memory: 64Mi }
+metrics: { path: /metrics, port: 9090 }
+
+env:
+  CURRENCY: EUR
+
+# The service reads its settings from a file, not from environment variables.
+files:
+  /etc/catalog/config.json: config/config.json
+
+provides:
+  http:
+    openapi: api/openapi.yaml
+  events:
+    - topic: product-updated
+      asyncapi: api/asyncapi.yaml
+
+consumes:
+  - topic: price-changed
+
+requires:
+  infra:
+    kafka: {}
+    redis: {}
+    postgres: {}
+  services:
+    supplier: {}

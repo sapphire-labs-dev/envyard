@@ -151,3 +151,29 @@ func TestDown(t *testing.T) {
 		t.Error(was, err)
 	}
 }
+
+// What other runs left goes away once, unless the environment is new or the user wants it.
+func TestAReusedEnvironmentIsCleaned(t *testing.T) {
+	e, m, lw, cat, out := setUp(t)
+	only, err := cat.Select([]string{"two"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opt := local
+	opt.Only = only
+	for _, c := range []struct {
+		name        string
+		skip, keep  bool
+		seeded, all int
+	}{{"new", false, false, 1, 0}, {"again", false, false, 0, 1}, {"without a deploy", true, false, 0, 1}, {"--keep-data", true, true, 0, 0}} {
+		opt.SkipDeploy, opt.KeepData = c.skip, c.keep
+		res, _, err := e.Test(t.Context(), lw, cat, []string{"fa"}, opt)
+		if err != nil || len(res.Cases) != 1 || res.Cases[0].Name != "two" {
+			t.Fatalf("%s: %+v %v\n%s", c.name, res, err, out)
+		}
+		calls := m.took()
+		if strings.Count(calls, "agent /seeded") != c.seeded || strings.Count(calls, "agent /reset") != c.all {
+			t.Errorf("%s:\n%s", c.name, calls)
+		}
+	}
+}

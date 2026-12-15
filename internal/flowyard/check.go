@@ -20,26 +20,24 @@ import (
 // Check validates a parsed file against the catalog and the contracts (docs/reference.md). No cluster needed.
 func Check(lw *model.LoadedWorkspace, f *File) []Diagnostic {
 	c := &checker{lw: lw, f: f}
-	for _, st := range f.BeforeFlow {
+	for _, st := range slices.Concat(f.BeforeFlow, f.BeforeScenario) {
 		c.step(st, nil)
 	}
-	for _, st := range f.BeforeScenario {
-		c.step(st, nil)
-	}
-	for i := range f.Scenarios {
-		s := &f.Scenarios[i]
-		for _, st := range s.Mocks {
-			c.step(st, s)
-		}
-		if s.When != nil {
-			c.step(*s.When, s)
-		}
-		for _, st := range s.Thens {
-			c.step(st, s)
+	for _, s := range f.Scenarios {
+		for _, stage := range s.Stages {
+			for _, st := range stage.Setup {
+				c.step(st, nil)
+			}
+			if stage.When != nil {
+				c.step(*stage.When, nil)
+			}
+			for _, st := range stage.Thens {
+				c.step(st, stage.When)
+			}
 		}
 	}
 	sort.SliceStable(c.diags, func(i, j int) bool { return c.diags[i].Line < c.diags[j].Line })
-	return c.diags
+	return distinct(c.diags)
 }
 
 type checker struct {
@@ -74,17 +72,21 @@ func (c *checker) hasHTTP(line int, s *model.LoadedService) bool {
 	return !s.Manifest.Worker
 }
 
-func (c *checker) step(st Step, sc *Scenario) {
+// step checks a line. The when is the trigger that a Then comes after.
+func (c *checker) step(st Step, when *Step) {
 	c.external(st)
 	switch st.Kind {
 	case HTTPRequest:
 		c.httpRequest(st)
 	case HTTPResponds:
-		c.httpResponds(st, sc)
+		c.httpResponds(st, when)
 	case MessageOutput:
 		c.messageOutput(st)
 	case MessageInput:
-		c.message(st.Line, model.Address{Broker: st.Broker, Name: st.Topic}, st.Body, contract.Full)
+		if st.From != "" && st.Body == nil {
+			return
+		}
+		c.message(st.Line, model.Address{Broker: st.Broker, Name: st.Topic}, st.Body, mode(st))
 	case HTTPMock:
 		c.httpMock(st)
 	case KafkaMock:
@@ -95,6 +97,16 @@ func (c *checker) step(st Step, sc *Scenario) {
 		c.mongo(st)
 	case S3Input, S3Output:
 		c.s3(st)
+	case HTTPPoll:
+		c.httpPoll(st)
+	case RedisExec, RedisKey:
+		c.redis(st)
+	case Metrics:
+		c.metrics(st)
+	case Fault:
+		c.hasService(st)
+	case Restart:
+		c.restart(st)
 	}
 }
 
@@ -104,7 +116,7 @@ func (c *checker) external(st Step) {
 	if st.Kind == HTTPRequest && st.Role == Action {
 		name = st.Target
 	}
-	if s := c.lw.Services[name]; s != nil && s.Manifest.External() && st.Kind != HTTPMock {
+	if s := c.lw.Services[name]; s != nil && s.Manifest.External() && st.Kind != HTTPMock && st.Kind != Fault {
 		c.err(st.Line, "[%s] is External: it does not run, so scenarios can only mock it and check the calls that it gets", name)
 	}
 }
@@ -126,7 +138,7 @@ func (c *checker) httpMock(st Step) {
 	}
 	if st.HasBody {
 		// the stub is what callers receive: it must be a complete, valid response
-		for _, e := range contract.Validate(schema, st.Body, contract.Full) {
+		for _, e := range contract.Validate(schema, jsonmatch.Blank(st.Body), mode(st)) {
 			c.err(st.Line, "mocked response does not match the contract of [%s] %s %s (%d): %s",
 				st.Service, st.Method, op.Template, st.Status, e)
 		}
@@ -201,11 +213,15 @@ func (c *checker) database(st Step, lang infra.Language, what string) {
 	}
 }
 
+// mode says how much of the contract has to be there: all of it in what Envyard sends, but when a variable has the rest.
 func mode(st Step) contract.Mode {
-	if st.Role == Action {
-		return contract.Full
+	switch {
+	case st.Role == Expectation || st.From != "":
+		return contract.Partial
+	case len(jsonmatch.Names(st.Body)) > 0:
+		return contract.Template
 	}
-	return contract.Partial
+	return contract.Full
 }
 
 func (c *checker) httpRequest(st Step) {
@@ -229,6 +245,7 @@ func (c *checker) httpRequest(st Step) {
 	}
 	schema, declared, required := op.RequestSchema()
 	switch {
+	case st.From != "" && st.Body == nil: // all of it is in the variable
 	case st.HasBody && !declared:
 		c.err(st.Line, "%s %s of [%s] declares no request body, but the scenario sends one", st.Method, op.Template, st.Target)
 	case !st.HasBody && declared && required && st.Role == Action:
@@ -240,11 +257,10 @@ func (c *checker) httpRequest(st Step) {
 	}
 }
 
-func (c *checker) httpResponds(st Step, sc *Scenario) {
-	if sc == nil || sc.When == nil {
+func (c *checker) httpResponds(st Step, w *Step) {
+	if w == nil {
 		return
 	}
-	w := sc.When
 	if w.Kind != HTTPRequest {
 		c.err(st.Line, "'responds' checks the HTTP response of the trigger, but this scenario's When is not an HTTP call")
 		return
@@ -271,6 +287,61 @@ func (c *checker) httpResponds(st Step, sc *Scenario) {
 		for _, e := range contract.Validate(schema, jsonmatch.Blank(st.Body), contract.Partial) {
 			c.err(st.Line, "response body does not match the contract of [%s] %s %s (%d): %s",
 				w.Target, w.Method, op.Template, st.Status, e)
+		}
+	}
+}
+
+// hasService is for what only needs a service with an HTTP port.
+func (c *checker) hasService(st Step) bool {
+	s := c.service(st.Line, st.Service)
+	return s != nil && c.hasHTTP(st.Line, s)
+}
+
+// httpPoll looks at the contract if the path is there. If not, it is an endpoint that nobody else calls.
+func (c *checker) httpPoll(st Step) {
+	if !c.hasService(st) {
+		return
+	}
+	op := c.operation(-1, c.lw.Services[st.Service], st.Method, st.Path)
+	if op == nil {
+		return
+	}
+	schema, found := op.ResponseSchema(st.Status)
+	if !found || !st.HasBody {
+		return
+	}
+	for _, e := range contract.Validate(schema, jsonmatch.Blank(st.Body), contract.Partial) {
+		c.err(st.Line, "response body does not match the contract of [%s] %s %s (%d): %s", st.Service, st.Method, op.Template, st.Status, e)
+	}
+}
+
+func (c *checker) redis(st Step) {
+	if st.Service != "" && c.service(st.Line, st.Service) == nil {
+		return
+	}
+	for _, name := range c.lw.Names() {
+		if _, ok := c.lw.Services[name].Manifest.Requires.Infra["redis"]; ok {
+			return
+		}
+	}
+	c.err(st.Line, "no service has redis in requires.infra: nothing would read or write this key")
+}
+
+func (c *checker) metrics(st Step) {
+	s := c.service(st.Line, st.Service)
+	if s != nil && s.Manifest.Worker && s.Manifest.Metrics.Port == 0 {
+		c.err(st.Line, "[%s] is a worker: set 'metrics: {port: ...}' in its envyard.yaml to check its metrics", st.Service)
+	}
+}
+
+func (c *checker) restart(st Step) {
+	if c.service(st.Line, st.Service) == nil {
+		return
+	}
+	env, _ := st.Body.(map[string]any)
+	for _, name := range model.SortedKeys(env) {
+		if _, text := env[name].(string); !text && env[name] != nil {
+			c.err(st.Line, "the value of %s must be a string, or null to take the variable away", name)
 		}
 	}
 }

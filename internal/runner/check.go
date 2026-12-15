@@ -3,6 +3,7 @@ package runner
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -13,14 +14,32 @@ import (
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 )
 
-// check evaluates one Then as if it were positive: "" means what it describes happened.
-// Then it also returns the variables it captured.
+// found is how many times what a check describes happened. When it is not enough, why says what there is instead.
+type found struct {
+	n    int
+	vars jsonmatch.Vars // captured by the first one
+	why  string
+}
+
+// add counts one more. The value is all of it, for "as $name".
+func (f *found) add(st flowyard.Step, captured jsonmatch.Vars, value any) {
+	if f.n++; f.n > 1 {
+		return
+	}
+	f.vars = jsonmatch.Vars{}
+	maps.Copy(f.vars, captured)
+	if st.As != "" {
+		f.vars[st.As] = value
+	}
+}
+
+// check looks for what a Then describes, as if it were positive. From is what a metric had before the trigger.
 // The error is for infrastructure problems (agent unreachable, bad SQL), which fail the scenario at once.
-func (r *Runner) check(st flowyard.Step, resp *agentapi.HTTPResult, vars jsonmatch.Vars) (string, jsonmatch.Vars, error) {
+func (r *Runner) check(st flowyard.Step, resp *agentapi.HTTPResult, vars jsonmatch.Vars, from float64) (found, error) {
+	st = st.Fill(vars)
 	switch st.Kind {
 	case flowyard.HTTPResponds:
-		msg, captured := checkResponse(st, resp, vars)
-		return msg, captured, nil
+		return checkResponse(st, resp, vars), nil
 	case flowyard.HTTPRequest:
 		return r.checkRequest(st, vars)
 	case flowyard.MessageOutput:
@@ -31,24 +50,35 @@ func (r *Runner) check(st flowyard.Step, resp *agentapi.HTTPResult, vars jsonmat
 		return r.checkDocuments(st, vars)
 	case flowyard.SQLQuery:
 		return r.checkRows(st, vars)
+	case flowyard.RedisKey:
+		return r.checkRedis(st, vars)
+	case flowyard.HTTPPoll:
+		return r.checkEndpoint(st, vars)
+	case flowyard.Metrics:
+		return r.checkMetric(st, from)
 	}
-	return "", nil, fmt.Errorf("cannot check this instruction")
+	return found{}, fmt.Errorf("cannot check this instruction")
 }
 
-func checkResponse(st flowyard.Step, resp *agentapi.HTTPResult, vars jsonmatch.Vars) (string, jsonmatch.Vars) {
+func checkResponse(st flowyard.Step, resp *agentapi.HTTPResult, vars jsonmatch.Vars) (got found) {
 	if resp == nil {
-		return "the trigger was not an HTTP call", nil
+		return found{why: "the trigger was not an HTTP call"}
 	}
 	if resp.Status != st.Status {
-		return fmt.Sprintf("[%s] responded %d, expected %d: %s", st.Service, resp.Status, st.Status, short(resp.Body)), nil
+		return found{why: fmt.Sprintf("[%s] responded %d, expected %d: %s", st.Service, resp.Status, st.Status, short(resp.Body))}
 	}
-	return diff(st, resp.Headers, resp.Body, "response", vars)
+	why, captured := diff(st, resp.Headers, resp.Body, "response", vars)
+	if why != "" {
+		return found{why: why}
+	}
+	got.add(st, captured, text(resp.Body))
+	return got
 }
 
-func (r *Runner) checkRequest(st flowyard.Step, vars jsonmatch.Vars) (string, jsonmatch.Vars, error) {
+func (r *Runner) checkRequest(st flowyard.Step, vars jsonmatch.Vars) (got found, err error) {
 	recs, err := r.Agent.Records(st.Target)
 	if err != nil {
-		return "", nil, err
+		return got, err
 	}
 	var near []string
 	for _, rec := range recs {
@@ -65,21 +95,24 @@ func (r *Runner) checkRequest(st flowyard.Step, vars jsonmatch.Vars) (string, js
 		}
 		d, captured := diff(st, rec.RequestHeaders, rec.RequestBody, "request", vars)
 		if d == "" {
-			return "", captured, nil
+			got.add(st, captured, text(rec.RequestBody))
+			continue
 		}
 		near = append(near, d)
 	}
-	msg := fmt.Sprintf("[%s] did not call [%s] with %s %s", st.Service, st.Target, st.Method, st.Path)
+	got.why = fmt.Sprintf("[%s] did not call [%s] with %s %s", st.Service, st.Target, st.Method, st.Path)
 	if len(near) > 0 {
-		return msg + "; closest:\n" + strings.Join(near, "\n"), nil, nil
+		got.why += "; closest:\n" + strings.Join(near, "\n")
+	} else {
+		got.why += "; " + seen(recs)
 	}
-	return msg + "; " + seen(recs), nil, nil
+	return got, nil
 }
 
-func (r *Runner) checkMessage(st flowyard.Step, vars jsonmatch.Vars) (string, jsonmatch.Vars, error) {
+func (r *Runner) checkMessage(st flowyard.Step, vars jsonmatch.Vars) (got found, err error) {
 	msgs, err := r.messages(st)
 	if err != nil {
-		return "", nil, err
+		return got, err
 	}
 	var near []string
 	for _, m := range msgs {
@@ -96,21 +129,24 @@ func (r *Runner) checkMessage(st flowyard.Step, vars jsonmatch.Vars) (string, js
 		}
 		d, captured := diff(st, m.Headers, m.Value, "message", vars)
 		if d == "" {
-			return "", captured, nil
+			got.add(st, captured, text(m.Value))
+			continue
 		}
 		near = append(near, d)
 	}
 	msg := fmt.Sprintf("no matching message on (%s)", st.Topic)
 	if len(near) == 0 {
-		return msg + "; nothing was published after the trigger", nil, nil
+		got.why = msg + "; nothing was published after the trigger"
+	} else {
+		got.why = fmt.Sprintf("%s; %d message(s) seen, closest:\n%s", msg, len(near), near[0])
 	}
-	return fmt.Sprintf("%s; %d message(s) seen, closest:\n%s", msg, len(near), near[0]), nil, nil
+	return got, nil
 }
 
-func (r *Runner) checkObject(st flowyard.Step, vars jsonmatch.Vars) (string, jsonmatch.Vars, error) {
+func (r *Runner) checkObject(st flowyard.Step, vars jsonmatch.Vars) (got found, err error) {
 	objects, err := r.Agent.Objects(st.Bucket, st.Key)
 	if err != nil {
-		return "", nil, err
+		return got, err
 	}
 	var near []string
 	for _, o := range objects {
@@ -123,54 +159,43 @@ func (r *Runner) checkObject(st flowyard.Step, vars jsonmatch.Vars) (string, jso
 		}
 		d, captured := objectDiff(st, o.Headers, o.Body, vars)
 		if d == "" {
-			return "", captured, nil
+			got.add(st, captured, text(o.Body))
+			continue
 		}
 		near = append(near, o.Key+" "+d)
 	}
 	msg := fmt.Sprintf("no matching object on (%s/%s)", st.Bucket, st.Key)
 	if len(near) == 0 {
-		return msg + "; nothing was written there after the trigger", nil, nil
+		got.why = msg + "; nothing was written there after the trigger"
+	} else {
+		got.why = fmt.Sprintf("%s; %d object(s) seen, closest:\n%s", msg, len(near), near[0])
 	}
-	return fmt.Sprintf("%s; %d object(s) seen, closest:\n%s", msg, len(near), near[0]), nil, nil
+	return got, nil
 }
 
-func (r *Runner) checkDocuments(st flowyard.Step, vars jsonmatch.Vars) (string, jsonmatch.Vars, error) {
+func (r *Runner) checkDocuments(st flowyard.Step, vars jsonmatch.Vars) (got found, err error) {
 	url, err := r.databaseURL(st.Service, infra.Mongo)
 	if err != nil {
-		return "", nil, err
+		return got, err
 	}
 	res, err := r.Agent.Mongo(agentapi.MongoRequest{URL: url, Collection: st.Collection,
 		Document: jsonmatch.FillText(st.Document, vars)})
 	if err != nil {
-		return "", nil, err
+		return got, err
 	}
-	d, captured := rowsDiff(st, res.Documents, "document", vars)
-	return d, captured, nil
+	return rowsDiff(st, res.Documents, "document", vars), nil
 }
 
-func (r *Runner) checkRows(st flowyard.Step, vars jsonmatch.Vars) (string, jsonmatch.Vars, error) {
+func (r *Runner) checkRows(st flowyard.Step, vars jsonmatch.Vars) (got found, err error) {
 	url, err := r.databaseURL(st.Service, st.Language)
 	if err != nil {
-		return "", nil, err
+		return got, err
 	}
 	res, err := r.Agent.SQL(agentapi.SQLRequest{URL: url, SQL: st.SQL, Query: true})
 	if err != nil {
-		return "", nil, err
+		return got, err
 	}
-	d, captured := rowsDiff(st, res.Rows, "row", vars)
-	return d, captured, nil
-}
-
-// violation says what happened and must not.
-func violation(st flowyard.Step) string {
-	switch st.Kind {
-	case flowyard.HTTPRequest:
-		return fmt.Sprintf("[%s] called [%s] with %s %s, but the scenario says it must not", st.Service, st.Target, st.Method, st.Path)
-	case flowyard.S3Output:
-		return fmt.Sprintf("[%s] wrote (%s/%s), but the scenario says it must not", st.Service, st.Bucket, st.Key)
-	default:
-		return fmt.Sprintf("[%s] published to (%s), but the scenario says it must not", st.Service, st.Topic)
-	}
+	return rowsDiff(st, res.Rows, "row", vars), nil
 }
 
 // messages returns what was published, after the trigger, to the topic or queue of a step.
@@ -184,32 +209,35 @@ func (r *Runner) messages(st flowyard.Step) ([]agentapi.Message, error) {
 
 // rowsDiff compares query rows: [..] must match the rows in order; {..} must match one of them;
 // without 'with', at least one row is expected. What is the name of a row.
-func rowsDiff[T any](st flowyard.Step, rows []T, what string, vars jsonmatch.Vars) (string, jsonmatch.Vars) {
+func rowsDiff[T any](st flowyard.Step, rows []T, what string, vars jsonmatch.Vars) (got found) {
 	if rows == nil {
 		rows = []T{}
 	}
 	b, _ := json.Marshal(rows)
 	actual, _ := jsonmatch.Decode(string(b))
-	got := short(string(b))
+	all := short(string(b))
 	if !st.HasBody {
 		if len(rows) == 0 {
-			return "the query returned no " + what + "s", nil
+			return found{why: "the query returned no " + what + "s"}
 		}
-		return "", nil
+		got.add(st, nil, actual)
+		return got
 	}
 	if _, one := st.Body.(map[string]any); one {
 		for _, row := range actual.([]any) {
 			if d, captured := jsonmatch.MatchVars(st.Body, row, vars); len(d) == 0 {
-				return "", captured
+				got.add(st, captured, row)
+				return got
 			}
 		}
-		return "no " + what + " matches; got " + got, nil
+		return found{why: "no " + what + " matches; got " + all}
 	}
 	d, captured := jsonmatch.MatchVars(st.Body, actual, vars)
 	if len(d) > 0 {
-		return fmt.Sprintf("%ss differ: %s (got %s)", what, strings.Join(d, "; "), got), nil
+		return found{why: fmt.Sprintf("%ss differ: %s (got %s)", what, strings.Join(d, "; "), all)}
 	}
-	return "", captured
+	got.add(st, captured, actual)
+	return got
 }
 
 // diff compares the headers and the JSON of a step with a request, response or message (what).

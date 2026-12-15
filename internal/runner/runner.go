@@ -5,11 +5,13 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 	"github.com/sapphire-labs-dev/envyard/internal/flowyard"
+	"github.com/sapphire-labs-dev/envyard/internal/jsonmatch"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 )
 
@@ -33,6 +35,9 @@ type Agent interface {
 	Send(broker string, a agentapi.ProduceAction) error
 	MarkBroker(broker string) error
 	Sent(broker string) ([]agentapi.Message, error)
+	Redis(agentapi.RedisRequest) (agentapi.RedisResult, error)
+	Fault(service string, f agentapi.Fault) error
+	Activity(agentapi.ActivityRequest) (agentapi.Activity, error)
 	Reset(agentapi.ResetRequest) error
 }
 
@@ -46,10 +51,19 @@ type Runner struct {
 	Brokers  []string              // RabbitMQ and SQS, when they are deployed
 	ResetAll bool                  // --reset: reset before every scenario
 	Reset    agentapi.ResetRequest // what a reset cleans (from the plan's infra)
-	Poll     time.Duration         // between checks; default 500ms
-	Progress func(Progress)        // optional: told about each scenario and line as the run goes
+	// ResetFlow is what @reset('flow') cleans: what a reset does, but not the rows that came with the deploy.
+	ResetFlow agentapi.ResetRequest
+	Poll      time.Duration  // between checks; default 500ms
+	Progress  func(Progress) // optional: told about each scenario and line as the run goes
+
+	Kafka bool // the flow has it
+	// Restart restarts a service with some environment variables changed (nil: without it), and waits for it. Restore
+	// gives back to those that were restarted so what they had.
+	Restart func(ctx context.Context, service string, env map[string]*string) error
+	Restore func(ctx context.Context) error
 
 	stubbed map[string]bool // services whose proxy currently has stubs
+	faulty  map[string]bool // services with a Fault
 	mocking bool            // there are Kafka mocks listening
 }
 
@@ -61,6 +75,7 @@ const (
 	Running Status = "running"
 	Passed  Status = "passed"
 	Failed  Status = "failed"
+	Skipped Status = "skipped" // something before it failed
 	// Cancelled is neither: the run ended before it was known.
 	Cancelled Status = "cancelled"
 )
@@ -69,7 +84,7 @@ const (
 type Progress struct {
 	Flow, File, Scenario string
 	Line                 int
-	Role                 string // "scenario", "mock", "when", "then"
+	Role                 string // "scenario" or the one of a StepResult
 	Status               Status
 	Msg                  string
 }
@@ -91,10 +106,11 @@ func statusOf(ok bool) Status {
 type Case struct {
 	Flow, File, Name string
 	Line             int
+	Started          time.Time
 	Duration         time.Duration
 	Failures         []string
-	Steps            []StepResult // Mock, When and Then lines, in file order
-	Events           []Event      // what happened after the trigger, in time order
+	Steps            []StepResult // its lines, in file order
+	Events           []Event      // what happened after each trigger, in time order
 }
 
 // Hide changes every text of the case that came from the services.
@@ -135,34 +151,45 @@ func (r *Runner) RunFlow(ctx context.Context, fl *flowyard.Flow) Result {
 	if r.Poll == 0 {
 		r.Poll = 500 * time.Millisecond
 	}
-	r.stubbed = map[string]bool{}
+	r.stubbed, r.faulty = map[string]bool{}, map[string]bool{}
 	var res Result
-	topics, buckets := fl.Topics(model.Kafka), fl.Buckets()
+	seen := watched{fl.Topics(model.Kafka), fl.Buckets()}
 	var rawErr error
-	if len(topics) > 0 {
-		rawErr = r.rawTopics(topics)
+	if len(seen.topics) > 0 {
+		rawErr = r.rawTopics(seen.topics)
 	}
 	for _, f := range fl.Files {
+		if len(f.Scenarios) == 0 {
+			continue
+		}
 		fmt.Fprintf(r.Out, "\n%s\n", f.Path)
-		hookErr := rawErr
-		if hookErr == nil {
-			hookErr = r.installStubs(f.BeforeFlow)
+		hookErr, vars := rawErr, jsonmatch.Vars{}
+		if hookErr == nil && f.ResetFlow {
+			hookErr = r.Agent.Reset(r.ResetFlow)
 		}
 		if hookErr == nil {
-			hookErr = r.hooks("Before Flow", f.BeforeFlow, f.Timeout)
+			hookErr = r.installStubs(f.BeforeFlow, vars)
 		}
+		if hookErr == nil {
+			hookErr = r.hooks(ctx, "Before Flow", f.BeforeFlow, f.Timeout, vars)
+		}
+		passed := map[string]bool{}
 		for i := range f.Scenarios {
 			if ctx.Err() != nil {
 				return res
 			}
 			s := &f.Scenarios[i]
 			start := time.Now()
-			c := Case{Flow: fl.Name, File: f.Path, Name: s.Name, Line: s.Line}
+			c := Case{Flow: fl.Name, File: f.Path, Name: s.Name, Line: s.Line, Started: start}
 			r.progress(&c, 0, "scenario", Running, "")
-			if hookErr != nil {
+			missing := slices.IndexFunc(s.Depends, func(d string) bool { return !passed[d] })
+			switch {
+			case hookErr != nil:
 				c.Failures = []string{"Before Flow failed: " + hookErr.Error()}
-			} else {
-				c.Failures = r.scenario(ctx, f, s, topics, buckets, &c)
+			case missing >= 0:
+				c.Failures = []string{fmt.Sprintf("not run: it depends on '%s', which did not pass", s.Depends[missing])}
+			default:
+				r.scenario(ctx, f, s, vars, seen, &c)
 			}
 			if ctx.Err() != nil { // its failures only say so
 				r.progress(&c, 0, "scenario", Cancelled, "")
@@ -171,8 +198,13 @@ func (r *Runner) RunFlow(ctx context.Context, fl *flowyard.Flow) Result {
 			}
 			c.Duration = time.Since(start)
 			errs := c.Failures
+			passed[s.Name] = len(errs) == 0
 			for _, st := range c.Steps {
-				r.progress(&c, st.Line, st.Role, statusOf(st.OK), st.Msg)
+				status := statusOf(st.OK)
+				if st.Skipped {
+					status = Skipped
+				}
+				r.progress(&c, st.Line, st.Role, status, st.Msg)
 			}
 			r.progress(&c, 0, "scenario", statusOf(len(errs) == 0), strings.Join(errs, "\n"))
 			res.Cases = append(res.Cases, c)
@@ -186,14 +218,19 @@ func (r *Runner) RunFlow(ctx context.Context, fl *flowyard.Flow) Result {
 		}
 	}
 	r.RemoveStubs(r.Agent)
+	if r.Restore != nil {
+		if err := r.Restore(ctx); err != nil {
+			fmt.Fprintf(r.Out, "warning: a service keeps what a Restart line changed: %v\n", err)
+		}
+	}
 	return res
 }
 
-// RemoveStubs leaves no Mock answers behind for whoever uses the environment next. RunFlow does it, unless its context
+// RemoveStubs leaves no Mock answers or faults behind for whoever uses the environment next. RunFlow does it, unless its context
 // ends: then it takes an agent that can still be asked.
 func (r *Runner) RemoveStubs(agent Agent) {
 	r.Agent = agent
-	_ = r.installStubs(nil)
+	_ = r.installStubs(nil, nil)
 }
 
 func (r *Runner) fail(s *flowyard.Scenario, errs []string) {

@@ -157,6 +157,12 @@ func (c *serviceCheck) basics() {
 		c.errf("healthPort must be from 1 to 65535 (got %d)", m.HealthPort)
 	}
 	seen := map[int]bool{m.Port: true}
+	if p := m.Metrics.Port; p != 0 && !isPort(p) {
+		c.errf("metrics.port must be from 1 to 65535 (got %d)", p)
+	}
+	if p := m.Metrics.Path; p != "" && !strings.HasPrefix(p, "/") {
+		c.errf("metrics.path must start with / (got '%s')", p)
+	}
 	for _, port := range m.MorePorts {
 		switch {
 		case !isPort(port):

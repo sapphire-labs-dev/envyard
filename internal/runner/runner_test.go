@@ -33,6 +33,27 @@ type fakeAgent struct {
 	objects   map[string][]agentapi.Object  // S3 bucket -> objects
 	sent      map[string][]agentapi.Message // RabbitMQ and SQS: broker -> messages
 	documents map[string][]json.RawMessage  // MongoDB collection -> documents
+
+	redis    func(agentapi.RedisRequest) agentapi.RedisResult
+	activity func() agentapi.Activity
+}
+
+func (f *fakeAgent) Redis(req agentapi.RedisRequest) (agentapi.RedisResult, error) {
+	f.calls = append(f.calls, "redis "+strings.Join(append(req.Args, req.Pattern), " "))
+	if f.redis == nil {
+		return agentapi.RedisResult{}, nil
+	}
+	return f.redis(req), nil
+}
+func (f *fakeAgent) Fault(svc string, fault agentapi.Fault) error {
+	f.calls = append(f.calls, fmt.Sprintf("fault %s %d %dms %v", svc, fault.Status, fault.DelayMS, fault.Unreachable))
+	return nil
+}
+func (f *fakeAgent) Activity(agentapi.ActivityRequest) (agentapi.Activity, error) {
+	if f.activity == nil {
+		return agentapi.Activity{}, nil
+	}
+	return f.activity(), nil
 }
 
 func (f *fakeAgent) Stubs(svc string, stubs []agentapi.Stub) error {
@@ -385,7 +406,7 @@ func TestTriggerWaitsAsLongAsTheChecks(t *testing.T) {
 	for timeout, want := range map[time.Duration]time.Duration{10 * time.Second: 30 * time.Second, 45 * time.Second: 45 * time.Second} {
 		a := happyAgent()
 		r := &Runner{LW: mustLoad(t), Agent: a}
-		if _, err := r.act(flowyard.Step{Kind: flowyard.HTTPRequest, Target: "gateway"}, timeout); err != nil {
+		if _, err := r.act(flowyard.Step{Kind: flowyard.HTTPRequest, Target: "gateway"}, timeout, nil); err != nil {
 			t.Fatal(err)
 		}
 		if got := a.actions[0].Timeout(); got != want {
@@ -568,7 +589,7 @@ Scenario: s
 	}
 	a := &fakeAgent{}
 	r := &Runner{LW: lw, Agent: a, Out: io.Discard}
-	if _, err := r.act(*f.Scenarios[0].When, 0); err != nil {
+	if _, err := r.act(*f.Scenarios[0].Stages[0].When, 0, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := strings.Join(a.calls, "|"); got != "put review-files/in/1.pdf application/pdf map[x-amz-meta-a:b] from note.pdf" {

@@ -113,42 +113,48 @@ func mysqlValue(typ string, v any) any {
 }
 
 // mysqlTruncateAll empties every table, except those that record which migrations ran.
-func mysqlTruncateAll(ctx context.Context, rawURL string) error {
+func mysqlTruncateAll(ctx context.Context, rawURL string, keep []string) error {
 	db, conn, err := mysqlConn(ctx, rawURL)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
 	defer conn.Close()
-	rows, err := conn.QueryContext(ctx, `SELECT table_name FROM information_schema.tables
-		WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'`)
+	tables, err := mysqlTables(ctx, conn)
 	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	var tables []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			return err
-		}
-		if !keepTable(name) {
-			tables = append(tables, "`"+strings.ReplaceAll(name, "`", "``")+"`")
-		}
-	}
-	if err := rows.Err(); err != nil || len(tables) == 0 {
 		return err
 	}
 	// the setting lasts for this connection only
 	if _, err := conn.ExecContext(ctx, "SET FOREIGN_KEY_CHECKS = 0"); err != nil {
 		return err
 	}
-	for _, t := range tables {
+	for _, t := range except(tables, keep) {
 		if _, err := conn.ExecContext(ctx, "TRUNCATE TABLE "+t); err != nil {
 			return fmt.Errorf("%s: %w", t, err)
 		}
 	}
 	return nil
+}
+
+// mysqlTables are those of the services, quoted.
+func mysqlTables(ctx context.Context, conn *sql.Conn) ([]string, error) {
+	rows, err := conn.QueryContext(ctx, `SELECT table_name FROM information_schema.tables
+		WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var tables []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		if !keepTable(name) {
+			tables = append(tables, "`"+strings.ReplaceAll(name, "`", "``")+"`")
+		}
+	}
+	return tables, rows.Err()
 }
 
 // keepTable ignores case: Liquibase names its tables in capitals on MySQL.

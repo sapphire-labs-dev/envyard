@@ -10,6 +10,7 @@ import (
 	"github.com/sapphire-labs-dev/envyard/internal/flowyard"
 	"github.com/sapphire-labs-dev/envyard/internal/load"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
+	"github.com/sapphire-labs-dev/envyard/internal/runner"
 )
 
 // workspaceView is what the browser needs to draw the map and the run screen.
@@ -159,14 +160,8 @@ func viewOfFile(f *flowyard.File, path string) fileView {
 	fv := fileView{Path: path, Scenarios: []scenarioView{}}
 	for _, s := range f.Scenarios {
 		sv := scenarioView{Name: s.Name, Line: s.Line, Steps: []stepView{}}
-		for _, m := range s.Mocks {
-			sv.Steps = append(sv.Steps, stepView{Line: m.Line, Role: "mock", Text: m.Text})
-		}
-		if s.When != nil {
-			sv.Steps = append(sv.Steps, stepView{Line: s.When.Line, Role: "when", Text: s.When.Text})
-		}
-		for _, t := range s.Thens {
-			sv.Steps = append(sv.Steps, stepView{Line: t.Line, Role: "then", Text: t.Text})
+		for _, st := range s.Steps() {
+			sv.Steps = append(sv.Steps, stepView{Line: st.Line, Role: runner.RoleOf(*st), Text: st.Text})
 		}
 		fv.Scenarios = append(fv.Scenarios, sv)
 	}

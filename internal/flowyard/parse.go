@@ -11,8 +11,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/sapphire-labs-dev/envyard/internal/model"
 )
 
 // Extension of scenario files.
@@ -36,16 +34,28 @@ func ParseFile(path string) (*File, []Diagnostic) {
 // Parse parses the content of a .flowyard file. It keeps going after errors to report as many as possible.
 func Parse(file, content string) (*File, []Diagnostic) {
 	p := &parser{f: &File{Path: file}}
-	p.lines(strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n"))
+	p.lines(p.expand(strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")))
 	p.endScenario()
 	p.releaseTags()
 	p.fileTags()
 	p.scenarioTags()
-	checkVars(p.f, p.errAt)
+	checkVars(p)
+	p.dependencies()
 	if len(p.f.Scenarios) == 0 {
 		p.errAt(1, "the file has no Scenario")
 	}
-	return p.f, p.diags
+	return p.f, distinct(p.diags)
+}
+
+// distinct leaves one of each: the rows of a table repeat the problems of their scenario.
+func distinct(diags []Diagnostic) []Diagnostic {
+	var out []Diagnostic
+	for _, d := range diags {
+		if !slices.Contains(out, d) {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 type section int
@@ -70,9 +80,13 @@ func (p *parser) errAt(line int, format string, a ...any) {
 	p.diags = append(p.diags, Diagnostic{File: p.f.Path, Line: line, Msg: fmt.Sprintf(format, a...)})
 }
 
-func (p *parser) lines(lines []string) {
+func (p *parser) warnAt(line int, format string, a ...any) {
+	p.diags = append(p.diags, Diagnostic{File: p.f.Path, Line: line, Warning: true, Msg: fmt.Sprintf(format, a...)})
+}
+
+func (p *parser) lines(lines []source) {
 	for i := 0; i < len(lines); i++ {
-		line, text := i+1, strings.TrimSpace(lines[i])
+		line, text := lines[i].line, strings.TrimSpace(lines[i].text)
 		switch {
 		case strings.HasPrefix(text, "#"):
 		case text == "":
@@ -86,7 +100,7 @@ func (p *parser) lines(lines []string) {
 		case text == "Before Scenario:":
 			p.hooks(line, secBeforeScenario, "'Before Scenario:' must come once, before the scenarios")
 		case strings.HasPrefix(text, "Scenario:"):
-			p.scenario(line, strings.TrimSpace(strings.TrimPrefix(text, "Scenario:")))
+			p.scenario(lines[i], strings.TrimSpace(strings.TrimPrefix(text, "Scenario:")))
 		default:
 			i += p.instruction(line, text, lines[i+1:])
 		}
@@ -98,8 +112,10 @@ func (p *parser) endScenario() {
 	if p.cur == nil {
 		return
 	}
-	if p.cur.When == nil {
+	if len(p.cur.Stages) == 0 || p.cur.Stages[0].When == nil {
 		p.errAt(p.cur.Line, "scenario '%s' has no When", p.cur.Name)
+	} else if last := p.cur.Stages[len(p.cur.Stages)-1]; last.When == nil {
+		p.errAt(last.Setup[0].Line, "this line comes after the last When: it would do nothing")
 	}
 	p.f.Scenarios = append(p.f.Scenarios, *p.cur)
 	p.cur = nil
@@ -129,26 +145,29 @@ func (p *parser) hooks(line int, sec section, late string) {
 	p.sec = sec
 }
 
-func (p *parser) scenario(line int, name string) {
+func (p *parser) scenario(from source, name string) {
+	line := from.line
 	p.endScenario()
 	p.sec = secScenario
 	if name == "" {
 		p.errAt(line, "scenario name is empty")
 	}
 	for _, s := range p.f.Scenarios {
-		if s.Name == name {
+		if s.Name == name && from.row > 0 && s.Line == line {
+			p.errAt(from.row, "two rows make the same scenario name '%s'", name)
+		} else if s.Name == name {
 			p.errAt(line, "duplicate scenario name '%s' (first at line %d)", name, s.Line)
 		}
 	}
-	p.cur = &Scenario{Name: name, Line: line, Tags: p.tags}
+	p.cur = &Scenario{Name: name, Line: line, Row: from.row, Tags: p.tags}
 	p.tags = nil
 }
 
 // instruction reads one that starts in this line, maybe with a keyword, and says how many of the next ones it takes
 // (its JSON may span lines).
-func (p *parser) instruction(line int, text string, next []string) int {
+func (p *parser) instruction(line int, text string, next []source) int {
 	keyword, instr := "", text
-	for _, kw := range []string{"When", "Then"} {
+	for _, kw := range []string{"When", "Then", "Given", waitUntil} {
 		if strings.HasPrefix(text, kw+" ") {
 			keyword, instr = kw, strings.TrimSpace(text[len(kw):])
 		}
@@ -163,57 +182,108 @@ func (p *parser) instruction(line int, text string, next []string) int {
 	}
 	asWritten := strings.TrimSpace(keyword + " " + instr)
 	negated := false
-	if role == Expectation {
+	if keyword == "Then" {
 		if after, ok := strings.CutPrefix(instr, "not "); ok {
 			negated, instr = true, strings.TrimSpace(after)
 		}
 	}
 	st, err := parseInstruction(instr, role, line)
-	if err == nil && negated && st.Kind != HTTPRequest && st.Kind != MessageOutput && st.Kind != S3Output {
-		err = errors.New("'Then not' works with HTTP calls, Kafka outputs and S3 outputs only")
+	if err == nil {
+		err = fits(&st, keyword, negated, p.sec)
 	}
 	if err != nil {
 		p.errAt(line, "%v", err)
+		add(Step{Kind: unknown, Line: line, Role: role, Min: 1, Max: -1}) // the lines that follow are not wrong because of it
 		return more
 	}
 	if st.File != "" {
 		st.File = filepath.Join(filepath.Dir(p.f.Path), st.File)
 	}
-	st.Text, st.Negated = asWritten, negated
+	st.Text = asWritten
 	add(st)
 	return more
 }
 
+// waitUntil starts a check that is done before the When, until it passes.
+const waitUntil = "Wait until"
+
+// fits says whether an instruction can be where it is, and how many times it has to happen there.
+func fits(st *Step, keyword string, negated bool, sec section) error {
+	counts := st.Kind == HTTPRequest || st.Kind == MessageOutput || st.Kind == S3Output
+	limited := st.Min != 1 || st.Max >= 0
+	switch {
+	case negated && !counts && (st.Kind != RedisKey || st.Absent):
+		return errors.New("'Then not' works with HTTP calls, Kafka outputs, S3 outputs and Redis keys only")
+	case negated && limited:
+		return errors.New("'Then not' already says how many times: none")
+	case !counts && limited && st.Kind != Metrics:
+		return errors.New("'exactly', 'at least' and 'at most' are for the calls, messages and objects of a Then")
+	case negated && st.As != "":
+		return errors.New("'Then not' has nothing to keep in a variable")
+	case keyword == waitUntil && (counts || st.Kind == HTTPResponds):
+		return errors.New("'Wait until' looks at what is there now: a database, a Redis key, a metric or an HTTP GET; calls and messages are checked after a When")
+	case keyword == waitUntil && st.Kind == Metrics && limited:
+		return errors.New("a metric changes after a When; here, use 'is', 'is at least' or 'is at most'")
+	case keyword != "" && (st.Kind == Restart || st.IsMock()):
+		return fmt.Errorf("Mock, Fault and Restart go by themselves, without '%s'", keyword)
+	case st.Kind == Restart && sec != secScenario:
+		return errors.New("Restart is for a scenario, not for the hooks")
+	}
+	if st.Negated = negated; negated {
+		st.Min, st.Max = 0, 0
+	}
+	return nil
+}
+
+// alone are the instructions that have no keyword in a scenario.
+var alone = []string{"Mock ", "Fault ", "Restart "}
+
 // place says where an instruction goes, and its role there. The text is its first line.
 func (p *parser) place(keyword, text string) (add func(Step), role Role, err error) {
 	to := func(steps *[]Step) func(Step) { return func(st Step) { *steps = append(*steps, st) } }
+	if keyword == waitUntil {
+		role = Expectation
+	}
 	if p.sec == secBeforeFlow || p.sec == secBeforeScenario {
-		if keyword != "" {
-			return nil, 0, fmt.Errorf("hooks take actions without When/Then: %s", short(text))
+		if keyword != "" && keyword != waitUntil {
+			return nil, 0, fmt.Errorf("hooks take actions without Given/When/Then: %s", short(text))
 		}
 		if p.sec == secBeforeFlow {
-			return to(&p.f.BeforeFlow), Action, nil
+			return to(&p.f.BeforeFlow), role, nil
 		}
-		return to(&p.f.BeforeScenario), Action, nil
+		return to(&p.f.BeforeScenario), role, nil
+	}
+	if p.sec == secHeader {
+		return nil, 0, fmt.Errorf("unexpected line before any 'Before ...:' or 'Scenario:' block: %s", short(text))
 	}
 	s := p.cur
-	switch {
-	case p.sec == secHeader:
-		return nil, 0, fmt.Errorf("unexpected line before any 'Before ...:' or 'Scenario:' block: %s", short(text))
-	case keyword == "Then":
-		return to(&s.Thens), Expectation, nil
-	case keyword == "When" && s.When != nil:
-		return nil, 0, fmt.Errorf("scenario '%s' already has a When (line %d); a scenario has exactly one trigger", s.Name, s.When.Line)
-	case keyword == "When" && len(s.Thens) > 0:
-		return nil, 0, errors.New("When must be the first line of the scenario")
-	case keyword == "When":
-		return func(st Step) { s.When = &st }, Action, nil
-	case !strings.HasPrefix(text, "Mock "):
-		return nil, 0, fmt.Errorf("expected 'When ...', 'Then ...' or 'Mock ...' inside a scenario: %s", short(text))
-	case s.When != nil:
-		return nil, 0, errors.New("Mock lines come before the When (they must be in place when the trigger runs)")
+	if len(s.Stages) == 0 {
+		s.Stages = []Stage{{}}
 	}
-	return to(&s.Mocks), Action, nil
+	now := &s.Stages[len(s.Stages)-1]
+	if keyword == "Then" {
+		if now.When == nil {
+			return nil, 0, errors.New("a Then needs a When above it")
+		}
+		return to(&now.Thens), Expectation, nil
+	}
+	if keyword == "" && !slices.ContainsFunc(alone, func(a string) bool { return strings.HasPrefix(text, a) }) {
+		return nil, 0, fmt.Errorf("expected 'Given ...', 'When ...', 'Then ...', 'Wait until ...', 'Mock ...', 'Fault ...' or 'Restart ...' inside a scenario: %s", short(text))
+	}
+	if now.When != nil {
+		if len(now.Thens) == 0 && keyword == "When" {
+			return nil, 0, errors.New("the When above has no Then: check something before the next When, or write Given for what only has to be done")
+		}
+		if len(now.Thens) == 0 {
+			return nil, 0, errors.New("this line comes before the When (it must be in place when the trigger runs) or, for the next When, after the Then lines")
+		}
+		s.Stages = append(s.Stages, Stage{})
+		now = &s.Stages[len(s.Stages)-1]
+	}
+	if keyword == "When" {
+		return func(st Step) { now.When = &st }, Action, nil
+	}
+	return to(&now.Setup), role, nil
 }
 
 // fileTags applies the tags at the top of the file.
@@ -227,9 +297,12 @@ func (p *parser) fileTags() {
 		case "timeout":
 			f.Timeout = p.duration(t)
 		case "settle":
-			f.Settle = p.duration(t)
+			f.Settle, f.Fixed = p.settle(t), true
 		case "reset":
-			f.Reset = true
+			f.Reset, f.ResetFlow = t.Arg == "", t.Arg == "flow"
+			if !f.Reset && !f.ResetFlow {
+				p.errAt(t.Line, "@reset('%s'): use @reset, before every scenario, or @reset('flow'), once", t.Arg)
+			}
 		default:
 			p.errAt(t.Line, "unknown file tag @%s (supported: @flow, @timeout, @settle, @reset)", t.Name)
 		}
@@ -248,26 +321,32 @@ func (p *parser) fileTags() {
 		}
 	}
 	f.Timeout = cmp.Or(f.Timeout, DefaultTimeout)
-	f.Settle = cmp.Or(f.Settle, DefaultSettle)
+	if !f.Fixed {
+		f.Settle = DefaultSettle
+	}
 }
 
 // scenarioTags applies the tags of each scenario over those of the file.
 func (p *parser) scenarioTags() {
 	for i := range p.f.Scenarios {
 		s := &p.f.Scenarios[i]
-		s.Timeout, s.Settle, s.Reset = p.f.Timeout, p.f.Settle, p.f.Reset
+		s.Timeout, s.Settle, s.Fixed, s.Reset = p.f.Timeout, p.f.Settle, p.f.Fixed, p.f.Reset
 		for _, t := range s.Tags {
 			switch t.Name {
 			case "timeout":
 				s.Timeout = p.duration(t)
 			case "settle":
-				s.Settle = p.duration(t)
+				s.Settle, s.Fixed = p.settle(t), true
 			case "reset":
-				s.Reset = true
+				if s.Reset = true; t.Arg != "" {
+					p.errAt(t.Line, "@reset('%s') belongs at the top of the file", t.Arg)
+				}
+			case "depends":
+				s.Depends = append(s.Depends, t.Arg)
 			case "flow":
 				p.errAt(t.Line, "@flow belongs at the top of the file, not on a scenario")
 			default:
-				p.errAt(t.Line, "unknown scenario tag @%s (supported: @timeout, @settle, @reset)", t.Name)
+				p.errAt(t.Line, "unknown scenario tag @%s (supported: @timeout, @settle, @reset, @depends)", t.Name)
 			}
 		}
 	}
@@ -282,49 +361,24 @@ func (p *parser) duration(t Tag) time.Duration {
 	return d
 }
 
-// checkVars makes sure every variable has a line that captures it: the first Then that uses it or, for the
-// reply of a Kafka mock, its own "on" part.
-func checkVars(f *File, errAt func(int, string, ...any)) {
-	action := func(st Step) {
-		if st.Kind == KafkaMock {
-			known := st.Vars()
-			for _, v := range varsOf(st.Reply.Headers, st.Reply.Body) {
-				if !slices.Contains(known, v) {
-					errAt(st.Line, "$%s is not captured by the 'on' part of this mock", v)
-				}
-			}
-			return
-		}
-		for _, v := range st.Vars() {
-			errAt(st.Line, "$%s has no value here: variables are captured by Then lines", v)
-		}
+// settle is a duration that may be 0: the checks that came true show that the flow is over.
+func (p *parser) settle(t Tag) time.Duration {
+	if d, err := time.ParseDuration(t.Arg); err == nil && d == 0 {
+		return 0
 	}
-	for _, st := range slices.Concat(f.BeforeFlow, f.BeforeScenario) {
-		action(st)
-	}
-	for _, s := range f.Scenarios {
-		for _, st := range s.Mocks {
-			action(st)
-		}
-		if s.When != nil {
-			action(*s.When)
-		}
-		var known []string
-		for _, st := range s.Thens {
-			for _, v := range st.Vars() {
-				if st.Negated && !slices.Contains(known, v) {
-					errAt(st.Line, "$%s is not captured by a Then above: 'Then not' only compares", v)
-				}
-			}
-			for _, v := range st.filterVars() {
-				if !slices.Contains(known, v) {
-					errAt(st.Line, "$%s is not captured by a Then above: a filter only uses variables", v)
-				}
-			}
-			if !st.Negated {
-				known = append(known, st.Vars()...)
+	return p.duration(t)
+}
+
+// dependencies checks the names of @depends.
+func (p *parser) dependencies() {
+	above := map[string]bool{}
+	for _, s := range p.f.Scenarios {
+		for _, d := range s.Depends {
+			if !above[d] {
+				p.errAt(s.Line, "@depends('%s'): there is no scenario with this name above, in this file", d)
 			}
 		}
+		above[s.Name] = true
 	}
 }
 
@@ -354,78 +408,4 @@ func short(s string) string {
 		return s[:77] + "..."
 	}
 	return s
-}
-
-// Participants are the services a file needs for real: every HTTP target and caller, and every Kafka publisher.
-func (f *File) Participants() []string {
-	var out []string
-	add := func(s string) {
-		if s != "" && !slices.Contains(out, s) {
-			out = append(out, s)
-		}
-	}
-	visit := func(st Step) {
-		switch st.Kind {
-		case HTTPRequest:
-			add(st.Service)
-			if !st.Negated { // "not called" is observed through the proxy, even in front of a mock
-				add(st.Target)
-			}
-		case HTTPResponds, MessageOutput, SQLExec, SQLQuery, MongoExec, MongoQuery, S3Output:
-			add(st.Service) // a database only exists for real services
-		}
-	}
-	for _, st := range f.BeforeFlow {
-		visit(st)
-	}
-	for _, st := range f.BeforeScenario {
-		visit(st)
-	}
-	for _, s := range f.Scenarios {
-		if s.When != nil {
-			visit(*s.When)
-		}
-		for _, st := range s.Thens {
-			visit(st)
-		}
-	}
-	return out
-}
-
-// Topics are the topics, queues or exchanges of a broker that the file publishes to, checks or mocks.
-func (f *File) Topics(broker string) []string {
-	var out []string
-	add := func(t string) {
-		if !slices.Contains(out, t) {
-			out = append(out, t)
-		}
-	}
-	visit := func(st Step) {
-		switch st.Kind {
-		case MessageInput, MessageOutput:
-			if st.Broker == broker {
-				add(st.Topic)
-			}
-		case KafkaMock:
-			if broker == model.Kafka {
-				add(st.Topic)
-				add(st.Reply.Topic)
-			}
-		}
-	}
-	for _, st := range append(append([]Step{}, f.BeforeFlow...), f.BeforeScenario...) {
-		visit(st)
-	}
-	for _, s := range f.Scenarios {
-		for _, st := range s.Mocks {
-			visit(st)
-		}
-		if s.When != nil {
-			visit(*s.When)
-		}
-		for _, st := range s.Thens {
-			visit(st)
-		}
-	}
-	return out
 }

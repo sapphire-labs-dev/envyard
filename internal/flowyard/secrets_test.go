@@ -28,13 +28,13 @@ Scenario: s
 	if got := fl.Secrets(); !slices.Equal(got, []string{"KEY", "TOKEN"}) {
 		t.Errorf("got %v", got)
 	}
-	before := fmt.Sprintf("%+v %+v", *f, *f.Scenarios[0].When)
+	before := fmt.Sprintf("%+v %+v", *f, *f.Scenarios[0].Stages[0].When)
 	out := fl.WithSecrets(secret.Values{"KEY": `k'"&1`, "TOKEN": "t0ken"}).Files[0]
-	s := out.Scenarios[0]
+	s := out.Scenarios[0].Stages[0]
 	for _, c := range []struct{ got, want string }{
 		{out.BeforeScenario[0].SQL, `INSERT INTO t VALUES ('k''"&1')`},
-		{s.Mocks[0].Path, "/x?key=k%27%22%261"},
-		{fmt.Sprint(s.Mocks[0].Body), `map[k:[k'"&1]]`},
+		{s.Setup[0].Path, "/x?key=k%27%22%261"},
+		{fmt.Sprint(s.Setup[0].Body), `map[k:[k'"&1]]`},
 		{s.When.Headers["Authorization"], "Bearer t0ken"},
 	} {
 		if c.got != c.want {
@@ -44,7 +44,7 @@ Scenario: s
 	if !strings.Contains(s.When.Text, "{{secret.TOKEN}}") || strings.Contains(s.Thens[0].Document, "{{") {
 		t.Errorf("%q %q", s.When.Text, s.Thens[0].Document)
 	}
-	if after := fmt.Sprintf("%+v %+v", *f, *f.Scenarios[0].When); after != before {
+	if after := fmt.Sprintf("%+v %+v", *f, *f.Scenarios[0].Stages[0].When); after != before {
 		t.Error("the flow itself changed")
 	}
 }

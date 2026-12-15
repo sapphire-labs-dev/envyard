@@ -94,23 +94,28 @@ func mongoRun(ctx context.Context, req agentapi.MongoRequest) (agentapi.MongoRes
 }
 
 // mongoDeleteAll empties every collection. It does not drop them, because services create their indexes on startup.
-func mongoDeleteAll(ctx context.Context, rawURL string) error {
+func mongoDeleteAll(ctx context.Context, rawURL string, keep []string) error {
 	db, err := mongoDB(rawURL)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = db.Client().Disconnect(context.Background()) }()
-	names, err := db.ListCollectionNames(ctx, bson.D{{Key: "type", Value: "collection"}})
+	names, err := mongoCollections(ctx, db)
 	if err != nil {
 		return err
 	}
-	for _, n := range names {
-		if strings.HasPrefix(n, "system.") || slices.Contains(keepCollections, n) {
-			continue
-		}
+	for _, n := range except(names, keep) {
 		if _, err := db.Collection(n).DeleteMany(ctx, bson.D{}); err != nil {
 			return fmt.Errorf("%s: %w", n, err)
 		}
 	}
 	return nil
+}
+
+// mongoCollections are those of the services.
+func mongoCollections(ctx context.Context, db *mongo.Database) ([]string, error) {
+	names, err := db.ListCollectionNames(ctx, bson.D{{Key: "type", Value: "collection"}})
+	return slices.DeleteFunc(names, func(n string) bool {
+		return strings.HasPrefix(n, "system.") || slices.Contains(keepCollections, n)
+	}), err
 }

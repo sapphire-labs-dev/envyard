@@ -2,6 +2,7 @@
 package model
 
 import (
+	"cmp"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -144,6 +145,7 @@ type Service struct {
 	Resources  Resources         `yaml:"resources"`
 	Env        map[string]string `yaml:"env"`
 	Files      map[string]string `yaml:"files"` // path in the container -> file, relative to the manifest
+	Metrics    Metrics           `yaml:"metrics"`
 	Provides   Provides          `yaml:"provides"`
 	Consumes   []Consumption     `yaml:"consumes"`
 	Requires   Requires          `yaml:"requires"`
@@ -166,6 +168,26 @@ func (s *Service) ProbePort() int {
 		return s.HealthPort
 	}
 	return s.Port
+}
+
+// Metrics is where a service shows its metrics, in the format of Prometheus.
+type Metrics struct {
+	Path string `yaml:"path"` // default: /metrics
+	Port int    `yaml:"port"` // default: the one of the service
+}
+
+// MetricsAt is the path and the port of the metrics.
+func (s *Service) MetricsAt() (path string, port int) {
+	return cmp.Or(s.Metrics.Path, "/metrics"), cmp.Or(s.Metrics.Port, s.Port)
+}
+
+// InnerPorts are the ports that the service has inside the cluster, besides the main one.
+func (s *Service) InnerPorts() []int {
+	out := slices.Clone(s.MorePorts)
+	if p := s.Metrics.Port; p != 0 && p != s.Port && !slices.Contains(out, p) {
+		out = append(out, p)
+	}
+	return out
 }
 
 // Image says how a service image is named and, optionally, how to build it from source.

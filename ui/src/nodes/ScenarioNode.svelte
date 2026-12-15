@@ -2,8 +2,8 @@
   import { Handle, Position } from '@xyflow/svelte';
   let { data } = $props();
   // keyword as written (keeps "Then not": a forbidden call must not read as an expected one)
-  const keyword = (st) => st.text.match(/^(Mock|When|Then not|Then)\b/)?.[1] || st.role;
-  const rest = (st) => st.text.replace(/^(Mock|When|Then not|Then)\s+/, '');
+  const keyword = (st) => st.text.match(/^(Mock|Fault|Restart|Given|Wait until|When|Then not|Then)\b/)?.[1] || st.role;
+  const rest = (st) => st.text.replace(/^(Mock|Fault|Restart|Given|Wait until|When|Then not|Then)\s+/, '');
 </script>
 
 <div class="scn {data.status}">

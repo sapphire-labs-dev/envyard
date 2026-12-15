@@ -15,9 +15,11 @@ import (
 type StepResult struct {
 	Line int
 	Text string
-	Role string // "mock", "when", "then"
+	Role string // "mock", "fault", "given", "wait", "restart", "when", "then"
 	OK   bool
 	Msg  string
+	// Skipped: something before it failed, so it was not reached.
+	Skipped bool
 }
 
 // Verdict says how an event relates to the scenario.
@@ -54,7 +56,7 @@ const Envyard = "envyard"
 
 // trace collects every recorded call and message after the trigger and relates them to the scenario's lines.
 // It is best effort: a report must not fail a scenario.
-func (r *Runner) trace(s *flowyard.Scenario, topics, buckets []string, since time.Time, vars jsonmatch.Vars) []Event {
+func (r *Runner) trace(s *flowyard.Stage, seen watched, vars jsonmatch.Vars) []Event {
 	var evs []Event
 	for _, svc := range r.Recorded {
 		recs, err := r.Agent.Records(svc)
@@ -74,7 +76,7 @@ func (r *Runner) trace(s *flowyard.Scenario, topics, buckets []string, since tim
 				Stubbed: rec.Stubbed, Error: rec.Error})
 		}
 	}
-	for _, t := range topics {
+	for _, t := range seen.topics {
 		msgs, err := r.Agent.Messages(t)
 		if err != nil {
 			continue
@@ -105,7 +107,7 @@ func (r *Runner) trace(s *flowyard.Scenario, topics, buckets []string, since tim
 				Topic: m.Topic, Headers: m.Headers, Request: m.Value, Error: m.Error})
 		}
 	}
-	for _, b := range buckets {
+	for _, b := range seen.buckets {
 		objects, err := r.Agent.Objects(b, "*")
 		if err != nil {
 			continue
@@ -132,12 +134,12 @@ func (r *Runner) trace(s *flowyard.Scenario, topics, buckets []string, since tim
 	for i := range evs {
 		e := &evs[i]
 		e.Verdict = Unverified
-		if s.When != nil && isTrigger(*s.When, *e) {
+		if s.When != nil && isTrigger(s.When.Fill(vars), *e) {
 			e.Verdict, e.Lines = Trigger, []int{s.When.Line}
 			continue
 		}
 		for _, st := range s.Thens {
-			if describes(st, *e, vars) {
+			if describes(st.Fill(vars), *e, vars) {
 				e.Lines = append(e.Lines, st.Line)
 				if st.Negated {
 					e.Verdict = Forbidden
@@ -152,7 +154,7 @@ func (r *Runner) trace(s *flowyard.Scenario, topics, buckets []string, since tim
 }
 
 // publisher returns who publishes a Kafka topic, which Kafka does not tell: the service a Then names, else whoever declares it in the catalog.
-func (r *Runner) publisher(s *flowyard.Scenario, topic string) string {
+func (r *Runner) publisher(s *flowyard.Stage, topic string) string {
 	for _, st := range s.Thens {
 		if st.Kind == flowyard.MessageOutput && st.Broker == model.Kafka && st.Topic == topic {
 			return st.Service
@@ -169,7 +171,7 @@ func (r *Runner) publisher(s *flowyard.Scenario, topic string) string {
 
 // writer returns who wrote an object, which S3 does not tell: the service a Then names, else the only one of the
 // flow that declares the bucket.
-func (r *Runner) writer(s *flowyard.Scenario, bucket, key string) string {
+func (r *Runner) writer(s *flowyard.Stage, bucket, key string) string {
 	for _, st := range s.Thens {
 		if st.Kind == flowyard.S3Output && st.Bucket == bucket && model.Matches(st.Key, key) {
 			return st.Service

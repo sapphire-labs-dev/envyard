@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -10,53 +11,66 @@ import (
 	"github.com/sapphire-labs-dev/envyard/internal/contract"
 	"github.com/sapphire-labs-dev/envyard/internal/flowyard"
 	"github.com/sapphire-labs-dev/envyard/internal/infra"
+	"github.com/sapphire-labs-dev/envyard/internal/jsonmatch"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 )
 
-// installStubs replaces the stubs of every proxy (grouped by service) and the Kafka mocks with the Mock lines given.
-func (r *Runner) installStubs(steps []flowyard.Step) error {
+// installStubs replaces what every proxy answers or breaks (grouped by service) and the Kafka mocks with the Mock and
+// Fault lines given.
+func (r *Runner) installStubs(steps []flowyard.Step, vars jsonmatch.Vars) error {
 	var mocks []agentapi.KafkaMock
-	want := map[string][]agentapi.Stub{}
+	stubs, faults := map[string][]agentapi.Stub{}, map[string]agentapi.Fault{}
 	for _, st := range steps {
-		if st.Kind == flowyard.KafkaMock {
-			m := agentapi.KafkaMock{Topic: st.Topic, Headers: st.Headers, ReplyTopic: st.Reply.Topic, ReplyHeaders: st.Reply.Headers}
-			if st.HasBody {
-				m.Match, _ = json.Marshal(st.Body)
-			}
-			m.Reply, _ = json.Marshal(st.Reply.Body)
-			var err error
-			if m.ReplySchema, err = r.schema(st.Reply.Topic); err != nil {
+		st = ready(st, vars)
+		switch st.Kind {
+		case flowyard.KafkaMock:
+			m, err := r.kafkaMock(st, vars)
+			if err != nil {
 				return err
 			}
 			mocks = append(mocks, m)
-			continue
-		}
-		if st.Kind != flowyard.HTTPMock {
-			continue
-		}
-		stub := agentapi.Stub{Method: st.Method, Path: st.Path, Status: st.Status, Headers: st.Headers}
-		if st.HasBody {
-			stub.Body, _ = json.Marshal(st.Body)
-		}
-		want[st.Service] = append(want[st.Service], stub)
-	}
-	for svc := range r.stubbed {
-		if _, ok := want[svc]; !ok {
-			want[svc] = nil // remove the previous scenario's stubs
+		case flowyard.HTTPMock:
+			stub := agentapi.Stub{Method: st.Method, Path: st.Path, Status: st.Status, Headers: st.Headers}
+			if st.HasBody {
+				stub.Body, _ = json.Marshal(st.Body)
+			}
+			stubs[st.Service] = append(stubs[st.Service], stub)
+		case flowyard.Fault:
+			faults[st.Service] = withFault(faults[st.Service], st)
 		}
 	}
-	for _, svc := range model.SortedKeys(want) {
-		if len(want[svc]) > 0 && !slices.Contains(r.Recorded, svc) {
-			return fmt.Errorf("Mock [%s]: the service is not deployed in this flow (no service of the flow calls it)", svc)
+	for svc := range r.stubbed { // remove those of the previous scenario
+		if _, ok := stubs[svc]; !ok {
+			stubs[svc] = nil
 		}
-		if err := r.Agent.Stubs(svc, want[svc]); err != nil {
+	}
+	for svc := range r.faulty {
+		if _, ok := faults[svc]; !ok {
+			faults[svc] = agentapi.Fault{}
+		}
+	}
+	for _, svc := range model.SortedKeys(stubs) {
+		if err := r.deployed("Mock", svc, len(stubs[svc]) > 0); err != nil {
+			return err
+		}
+		if err := r.Agent.Stubs(svc, stubs[svc]); err != nil {
 			return fmt.Errorf("Mock [%s]: %v", svc, err)
 		}
-		if len(want[svc]) > 0 {
-			r.stubbed[svc] = true
-		} else {
-			delete(r.stubbed, svc)
+		keep(r.stubbed, svc, len(stubs[svc]) > 0)
+	}
+	for _, svc := range model.SortedKeys(faults) {
+		f := faults[svc]
+		some := f.DelayMS > 0 || f.Unreachable || f.Status > 0
+		if !some && !r.faulty[svc] {
+			continue
 		}
+		if err := r.deployed("Fault", svc, some); err != nil {
+			return err
+		}
+		if err := r.Agent.Fault(svc, f); err != nil {
+			return fmt.Errorf("Fault [%s]: %v", svc, err)
+		}
+		keep(r.faulty, svc, some)
 	}
 	if len(mocks) > 0 || r.mocking {
 		if err := r.Agent.KafkaMocks(mocks); err != nil {
@@ -67,17 +81,60 @@ func (r *Runner) installStubs(steps []flowyard.Step) error {
 	return nil
 }
 
-func (r *Runner) hooks(name string, steps []flowyard.Step, timeout time.Duration) error {
+func keep(set map[string]bool, name string, in bool) {
+	if in {
+		set[name] = true
+	} else {
+		delete(set, name)
+	}
+}
+
+func (r *Runner) deployed(what, svc string, needed bool) error {
+	if needed && !slices.Contains(r.Recorded, svc) {
+		return fmt.Errorf("%s [%s]: the service is not deployed in this flow (no service of the flow calls it)", what, svc)
+	}
+	return nil
+}
+
+// withFault adds a Fault line to those above: a service may be slow and then answer an error.
+func withFault(f agentapi.Fault, st flowyard.Step) agentapi.Fault {
+	switch {
+	case st.Ends:
+		return agentapi.Fault{}
+	case st.Delay > 0:
+		f.DelayMS = st.Delay.Milliseconds()
+	case st.Unreachable:
+		f.Unreachable, f.Status = true, 0
+	default:
+		f.Unreachable, f.Status, f.Headers, f.Body = false, st.Status, st.Headers, nil
+		if st.HasBody {
+			f.Body, _ = json.Marshal(st.Body)
+		}
+	}
+	return f
+}
+
+func (r *Runner) kafkaMock(st flowyard.Step, vars jsonmatch.Vars) (agentapi.KafkaMock, error) {
+	m := agentapi.KafkaMock{Topic: st.Topic, Headers: st.Headers, ReplyTopic: st.Reply.Topic}
+	if st.HasBody {
+		m.Match, _ = json.Marshal(st.Body)
+	}
+	reply := ready(flowyard.Step{Headers: st.Reply.Headers, Body: st.Reply.Body}, vars)
+	m.ReplyHeaders = reply.Headers
+	m.Reply, _ = json.Marshal(reply.Body)
+	var err error
+	m.ReplySchema, err = r.schema(st.Reply.Topic)
+	return m, err
+}
+
+// hooks does the lines of a "Before ..." block, in order.
+func (r *Runner) hooks(ctx context.Context, name string, steps []flowyard.Step, timeout time.Duration, vars jsonmatch.Vars) error {
 	for _, st := range steps {
 		if st.IsMock() {
 			continue // installed before the hooks run
 		}
-		res, err := r.act(st, timeout)
-		if err != nil {
+		if err := r.perform(ctx, st, timeout, vars); err != nil {
 			return fmt.Errorf("%s line %d: %v", name, st.Line, err)
-		}
-		if res != nil && res.Status >= 400 {
-			return fmt.Errorf("%s line %d: %s %s answered %d: %s", name, st.Line, st.Method, st.Path, res.Status, short(res.Body))
 		}
 	}
 	return nil
@@ -98,7 +155,8 @@ func (r *Runner) databaseURL(service string, lang infra.Language) (string, error
 
 // act performs an action (HTTP call, Kafka publish or database statement) through the agent. An HTTP call waits for
 // its response as long as the checks do, but never less than the default.
-func (r *Runner) act(st flowyard.Step, timeout time.Duration) (*agentapi.HTTPResult, error) {
+func (r *Runner) act(st flowyard.Step, timeout time.Duration, vars jsonmatch.Vars) (*agentapi.HTTPResult, error) {
+	st = ready(st, vars)
 	switch st.Kind {
 	case flowyard.HTTPRequest:
 		svc, err := r.LW.Service(st.Target)
@@ -131,6 +189,8 @@ func (r *Runner) act(st flowyard.Step, timeout time.Duration) (*agentapi.HTTPRes
 		text, contentType := agentapi.ObjectText(st.Body)
 		return nil, r.Agent.PutObject(agentapi.PutObject{Bucket: st.Bucket, Key: st.Key, Body: text,
 			ContentType: contentType, Headers: st.Headers})
+	case flowyard.RedisExec:
+		return nil, r.redisExec(st)
 	case flowyard.MongoExec:
 		url, err := r.databaseURL(st.Service, infra.Mongo)
 		if err != nil {

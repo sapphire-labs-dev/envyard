@@ -1,0 +1,13 @@
+asyncapi: 2.6.0
+info: { title: Prices, version: 1.0.0 }
+channels:
+  price-changed:
+    subscribe:
+      message:
+        payload:
+          type: object
+          required: [eventId, sku, price]
+          properties:
+            eventId: { type: string }
+            sku: { type: string }
+            price: { type: number, minimum: 0 }

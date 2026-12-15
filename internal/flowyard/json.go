@@ -22,9 +22,9 @@ func decodeJSON(s string) (any, error) {
 }
 
 // joinJSON appends the following lines that belong to the instruction: while the JSON after 'headers' or 'with'
-// has unbalanced brackets, and those that start with 'headers {', 'with {' or 'outputs to ('.
+// has unbalanced brackets, and those that start with 'headers {', 'with {', 'and {', 'without (', 'as $' or 'outputs to ('.
 // It returns the joined text and how many extra lines were consumed.
-func joinJSON(text string, rest []string) (string, int) {
+func joinJSON(text string, rest []source) (string, int) {
 	var buf bytes.Buffer
 	buf.WriteString(text)
 	depth := 0
@@ -34,8 +34,8 @@ func joinJSON(text string, rest []string) (string, int) {
 		depth = bracketDepth(text[i:])
 	}
 	n := 0
-	for n < len(rest) && (depth > 0 || continuationRe.MatchString(rest[n])) {
-		next := rest[n]
+	for n < len(rest) && (depth > 0 || continuationRe.MatchString(rest[n].text)) {
+		next := rest[n].text
 		n++
 		buf.WriteString("\n")
 		buf.WriteString(next)
@@ -44,7 +44,7 @@ func joinJSON(text string, rest []string) (string, int) {
 	return buf.String(), n
 }
 
-var continuationRe = regexp.MustCompile(`^\s*(headers\s+\{|with\s+[\[{"]|outputs\s+to\s+\()`)
+var continuationRe = regexp.MustCompile(`^\s*(headers\s+\{|with\s+[\[{"$]|and\s+\{|without\s+\(|as\s+\$|outputs\s+to\s+\()`)
 
 // firstWord returns where the first of the words starts, outside JSON and quoted strings, or -1.
 func firstWord(s string, words ...string) int {

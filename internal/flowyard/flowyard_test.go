@@ -26,6 +26,8 @@ func loadAcme(t *testing.T) *model.LoadedWorkspace {
 	return lw
 }
 
+func flowOf(f *flowyard.File) *flowyard.Flow { return &flowyard.Flow{Files: []*flowyard.File{f}} }
+
 func TestParseExample(t *testing.T) {
 	f, diags := flowyard.ParseFile(filepath.Join(acmeDir, "flows", "checkout.flowyard"))
 	if len(diags) > 0 {
@@ -37,7 +39,7 @@ func TestParseExample(t *testing.T) {
 	if len(f.BeforeFlow) != 1 || len(f.BeforeScenario) != 1 || len(f.Scenarios) != 2 {
 		t.Fatalf("hooks=%d/%d scenarios=%d", len(f.BeforeFlow), len(f.BeforeScenario), len(f.Scenarios))
 	}
-	s := f.Scenarios[0]
+	s := f.Scenarios[0].Stages[0]
 	if s.When.Kind != flowyard.HTTPRequest || s.When.Target != "gateway" || s.When.Method != "POST" {
 		t.Fatalf("when = %+v", s.When)
 	}
@@ -56,11 +58,11 @@ func TestParseExample(t *testing.T) {
 	if kafka.Kind != flowyard.MessageOutput || kafka.Topic != "payment-processed" || kafka.Service != "payments" {
 		t.Fatalf("kafka step = %+v", kafka)
 	}
-	if want := []string{"inventory", "gateway", "orders", "payments"}; !reflect.DeepEqual(f.Participants(), want) {
-		t.Fatalf("participants = %v", f.Participants())
+	if want := []string{"inventory", "gateway", "orders", "payments"}; !reflect.DeepEqual(flowOf(f).Participants(), want) {
+		t.Fatalf("participants = %v", flowOf(f).Participants())
 	}
-	if !reflect.DeepEqual(f.Topics(model.Kafka), []string{"payment-processed"}) {
-		t.Fatalf("topics = %v", f.Topics(model.Kafka))
+	if !reflect.DeepEqual(flowOf(f).Topics(model.Kafka), []string{"payment-processed"}) {
+		t.Fatalf("topics = %v", flowOf(f).Topics(model.Kafka))
 	}
 }
 
@@ -140,13 +142,12 @@ Scenario: b
 `)
 	assertDiags(t, diags, want{
 		1:  "missing @flow",
-		2:  "scenario 'a' has no When", // it starts with a Then, so no When is ever accepted
-		4:  "When must be the first line",
-		5:  "When must be the first line",
+		3:  "needs a When above it",
+		5:  "the When above has no Then",
 		6:  "needs the caller",
 		7:  "unknown HTTP method",
 		8:  "uses 'outputs'",
-		9:  "When must be the first line",
+		9:  "cannot understand instruction",
 		10: "invalid JSON",
 		12: "duplicate scenario name",
 		13: "'responds' is a check",
@@ -161,7 +162,7 @@ Scenario: a
   When [HTTP] GET /inventory/SKU-1 inputs [inventory]
   When [HTTP] GET /inventory/SKU-2 inputs [inventory]
 `)
-	assertDiags(t, diags, want{5: "already has a When"}, false)
+	assertDiags(t, diags, want{5: "the When above has no Then"}, false)
 }
 
 func TestCheckAgainstContracts(t *testing.T) {
@@ -257,8 +258,8 @@ Scenario: s
 	if len(diags) > 0 {
 		t.Fatal(diags)
 	}
-	s := f.Scenarios[0]
-	m := s.Mocks[0]
+	s := f.Scenarios[0].Stages[0]
+	m := s.Setup[0]
 	if m.Kind != flowyard.KafkaMock || m.Topic != "in" || m.Headers["corr"] != "$c" || !m.HasBody ||
 		m.Reply.Topic != "out" || m.Reply.Headers["corr"] != "$c" || !reflect.DeepEqual(m.Reply.Body, map[string]any{"id": "$id"}) {
 		t.Errorf("mock = %+v reply = %+v", m, m.Reply)
@@ -272,7 +273,7 @@ Scenario: s
 	if !strings.Contains(s.Thens[1].SQL, "a with b") || !s.Thens[1].HasBody || len(s.Thens) != 3 {
 		t.Errorf("sql = %+v", s.Thens[1])
 	}
-	if got := f.Topics(model.Kafka); !reflect.DeepEqual(got, []string{"in", "out", "t"}) {
+	if got := flowOf(f).Topics(model.Kafka); !reflect.DeepEqual(got, []string{"in", "out", "t"}) {
 		t.Errorf("topics = %v", got)
 	}
 }
@@ -290,7 +291,11 @@ func TestVariableAndMockErrors(t *testing.T) {
 		`Then [a] [SQL] query "SELECT 1" headers { "a": "b" }`:                              "no headers",
 		`Then [a] [KAFKA_MESSAGE] outputs to (t) headers { "a": "b" } { "forgot": "with" }`: "expected 'with'",
 	} {
-		_, diags := flowyard.Parse("t.flowyard", "@flow('x')\n\nScenario: s\n  "+line+"\n")
+		given := ""
+		if strings.HasPrefix(line, "Then") {
+			given = "When [HTTP] GET /x inputs [a]\n  "
+		}
+		_, diags := flowyard.Parse("t.flowyard", "@flow('x')\n\nScenario: s\n  "+given+line+"\n")
 		var msgs []string
 		for _, d := range diags {
 			msgs = append(msgs, d.Msg)
@@ -405,7 +410,7 @@ func TestMongoInstructionsAreChecked(t *testing.T) {
 		`Then [reviews] [MONGO] query (c) { a: 1 }`:                                    "invalid JSON in the filter",
 		`Then [reviews] [MONGO] query (c) with 5`:                                      "is a list of documents",
 		`Then [MONGO] executes { "ping": 1 } on [reviews]`:                             "'executes' is an action",
-		`Then not [reviews] [MONGO] query (c)`:                                         "'Then not' works with HTTP calls, Kafka outputs and S3 outputs only",
+		`Then not [reviews] [MONGO] query (c)`:                                         "'Then not' works with HTTP calls, Kafka outputs, S3 outputs and Redis keys only",
 		`Then [reviews] [SQL] query "SELECT 1"`:                                        "no database for [SQL]: it does not declare mysql or postgres",
 		`Then [reviews] [MONGO] query (c) headers { "a": "b" }`:                        "database instructions have no headers",
 	} {
