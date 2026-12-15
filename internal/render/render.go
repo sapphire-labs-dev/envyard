@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
@@ -16,6 +16,7 @@ import (
 	"github.com/sapphire-labs-dev/envyard/internal/k8s"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 	"github.com/sapphire-labs-dev/envyard/internal/plan"
+	stubs "github.com/sapphire-labs-dev/envyard/internal/wiremock"
 )
 
 const (
@@ -35,6 +36,9 @@ type Options struct {
 	// RuntimeImage, when set, puts a recording proxy in front of every service (real or mock) and
 	// deploys the agent (needed by `envyard test`).
 	RuntimeImage string
+	// NoNodePort leaves the entrypoint inside the cluster: its port is one for the whole cluster, so flows in other
+	// namespaces cannot have it too.
+	NoNodePort bool
 }
 
 // Render builds every object of the plan. The first one is the namespace.
@@ -43,7 +47,8 @@ func Render(lw *model.LoadedWorkspace, p *plan.Plan, opt Options) ([]k8s.Object,
 	if err != nil {
 		return nil, err
 	}
-	return append([]k8s.Object{k8s.NamespaceObject(p.Flow, shape(lw.Root(), out))}, out...), nil
+	ns := lw.Workspace.Cluster.Namespace
+	return append([]k8s.Object{k8s.NamespaceObject(ns, p.Flow, shape(lw.Root(), out))}, k8s.Into(ns, out...)...), nil
 }
 
 // shape identifies what cannot change by applying the objects over those of another run: which ones there are (what is
@@ -87,7 +92,7 @@ func objects(lw *model.LoadedWorkspace, p *plan.Plan, opt Options) ([]k8s.Object
 	for _, ps := range p.Services {
 		s := lw.MustService(ps.Name)
 		nodePort := 0
-		if ps.Name == p.Entrypoint {
+		if ps.Name == p.Entrypoint && !opt.NoNodePort {
 			nodePort = EntrypointNodePort
 		}
 		var objs []k8s.Object
@@ -219,7 +224,8 @@ func realService(lw *model.LoadedWorkspace, s *model.LoadedService, ps plan.Serv
 	}
 	svc := k8s.Service(s.Name, "service", s.Name, m.Port, m.Port, nodePort)
 	k8s.AddPorts(svc, m.MorePorts...)
-	return []k8s.Object{serviceDeployment(s, ps, c, opt), svc}, nil
+	out, err := serviceDeployment(lw, s, ps, c, opt)
+	return append(out, svc), err
 }
 
 // workerReadySeconds is how long a worker has to stay up to count as ready: without a port there is nothing
@@ -241,28 +247,86 @@ func worker(lw *model.LoadedWorkspace, s *model.LoadedService, ps plan.Service, 
 	if len(env) > 0 {
 		c["env"] = k8s.EnvList(env)
 	}
-	d := serviceDeployment(s, ps, c, opt)
-	d["spec"].(k8s.Object)["minReadySeconds"] = workerReadySeconds
-	return []k8s.Object{d}, nil
+	out, err := serviceDeployment(lw, s, ps, c, opt)
+	if err != nil {
+		return nil, err
+	}
+	out[len(out)-1]["spec"].(k8s.Object)["minReadySeconds"] = workerReadySeconds
+	return out, nil
 }
 
-// serviceDeployment runs the container of a real service. Published images are pulled with the logins the engine
-// puts in the cluster; without the secret, the pull is anonymous.
-func serviceDeployment(s *model.LoadedService, ps plan.Service, c k8s.Object, opt Options) k8s.Object {
-	d := k8s.Deployment(s.Name, "service", s.Name, c, nil, buildAnnotation(ps, opt))
+// serviceDeployment runs the container of a real service; its files, if any, go first. Published images are pulled with
+// the logins the engine puts in the cluster; without the secret, the pull is anonymous.
+func serviceDeployment(lw *model.LoadedWorkspace, s *model.LoadedService, ps plan.Service, c k8s.Object, opt Options) ([]k8s.Object, error) {
+	notes := map[string]string{}
+	if ps.Mode == plan.Local && opt.BuildID != "" {
+		notes["envyard.io/build-id"] = opt.BuildID // a new local build rolls the pods
+	}
+	var out []k8s.Object
+	var volumes []any
+	if len(s.Manifest.Files) > 0 {
+		files, err := ServiceFiles(lw, s)
+		if err != nil {
+			return nil, err
+		}
+		data, sum := map[string]string{}, sha256.New()
+		var mounts []any
+		for i, target := range model.SortedKeys(files) {
+			key := fmt.Sprintf("file-%d", i)
+			data[key] = files[target]
+			fmt.Fprintln(sum, target, files[target])
+			mounts = append(mounts, k8s.Object{"name": "files", "mountPath": target, "subPath": key, "readOnly": true})
+		}
+		name := s.Name + filesSuffix
+		out = append(out, k8s.ConfigMap(name, "service", data))
+		volumes = []any{k8s.Object{"name": "files", "configMap": k8s.Object{"name": name}}}
+		c["volumeMounts"] = mounts
+		notes["envyard.io/files"] = fmt.Sprintf("%x", sum.Sum(nil)[:8]) // a pod that is up would keep the old ones
+	}
+	d := k8s.Deployment(s.Name, "service", s.Name, c, volumes, notes)
 	if ps.Mode == plan.Image {
 		pod := k8s.Pod(d)
 		pod["imagePullSecrets"] = []any{k8s.Object{"name": k8s.PullSecret}}
 	}
-	return d
+	return append(out, d), nil
 }
 
-// buildAnnotation makes a new local build roll the pods.
-func buildAnnotation(ps plan.Service, opt Options) map[string]string {
-	if ps.Mode == plan.Local && opt.BuildID != "" {
-		return map[string]string{"envyard.io/build-id": opt.BuildID}
+// filesSuffix ends the name of the ConfigMap with the files of a service.
+const filesSuffix = "-files"
+
+// ServiceFiles are the files of a service, by their path in the container, with the addresses that they ask for.
+// {{secret.NAME}} stays as it is.
+func ServiceFiles(lw *model.LoadedWorkspace, s *model.LoadedService) (map[string]string, error) {
+	values := map[string]string{}
+	for name, req := range s.Manifest.Requires.Infra {
+		c, err := infra.In(lw, name)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range c.Outputs(s.Name, req.Database) {
+			values["infra."+name+"."+k] = v
+		}
 	}
-	return nil
+	for name := range s.Manifest.Requires.Services {
+		d, err := lw.Service(name)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range infra.ServiceOutputs(name, d.Manifest.Port) {
+			values["services."+name+"."+k] = v
+		}
+	}
+	out := map[string]string{}
+	for _, target := range model.SortedKeys(s.Manifest.Files) {
+		b, err := os.ReadFile(s.Resolve(s.Manifest.Files[target]))
+		if err != nil {
+			return nil, model.Errorf("%s: files: %v", s.Name, err)
+		}
+		if out[target], err = infra.RenderFile(string(b), values, s.Name+" -> "+s.Manifest.Files[target]); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 // pullPolicy keeps local builds, which are loaded into the nodes, and pulls published tags again on every
@@ -350,7 +414,7 @@ func inFront(objs []k8s.Object, f infra.Front, image string) []k8s.Object {
 
 // agent is the in-cluster helper of `envyard test`, allowed to list pods to identify callers.
 func agent(lw *model.LoadedWorkspace, p *plan.Plan, image string) ([]k8s.Object, error) {
-	env := map[string]string{"NAMESPACE": k8s.Namespace}
+	env := map[string]string{"NAMESPACE": lw.Workspace.Cluster.Namespace}
 	for name := range p.Infra {
 		c, err := infra.In(lw, name)
 		if err != nil {
@@ -374,45 +438,50 @@ func agent(lw *model.LoadedWorkspace, p *plan.Plan, image string) ([]k8s.Object,
 	podSpec := k8s.Pod(dep)
 	podSpec["serviceAccountName"] = agentapi.AgentName
 
-	meta := func() k8s.Object { return k8s.Object{"name": agentapi.AgentName, "namespace": k8s.Namespace} }
+	meta := func() k8s.Object { return k8s.Object{"name": agentapi.AgentName} }
 	return []k8s.Object{
 		{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": meta()},
 		{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role", "metadata": meta(),
 			"rules": []any{k8s.Object{"apiGroups": []string{""}, "resources": []string{"pods"}, "verbs": []string{"get", "list"}}}},
 		{"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding", "metadata": meta(),
 			"roleRef":  k8s.Object{"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": agentapi.AgentName},
-			"subjects": []any{k8s.Object{"kind": "ServiceAccount", "name": agentapi.AgentName, "namespace": k8s.Namespace}}},
+			"subjects": []any{k8s.Object{"kind": "ServiceAccount", "name": agentapi.AgentName}}},
 		dep,
 		k8s.Service(agentapi.AgentName, "agent", agentapi.AgentName, agentapi.AgentPort, agentapi.AgentPort, 0),
 	}, nil
 }
 
+// wiremock answers with the stubs of the service. One that is external may have none: only the Mock lines answer.
 func wiremock(s *model.LoadedService, nodePort int) ([]k8s.Object, error) {
 	mockName := s.Name + "-mock"
-	dir := s.Resolve(s.Manifest.Mock.WireMock)
-	files, err := readFiles(dir, ".json")
-	if err != nil {
-		return nil, err
-	}
-	if len(files) == 0 {
-		return nil, model.Errorf("%s: no *.json mappings in %s", s.Name, dir)
-	}
 	c := k8s.Object{
 		"name":            "wiremock",
 		"image":           WireMockImage,
 		"imagePullPolicy": "IfNotPresent",
 		"args":            []string{"--port", "8080", "--global-response-templating", "--disable-banner"},
 		"ports":           []any{k8s.Object{"containerPort": 8080}},
-		"volumeMounts":    []any{k8s.Object{"name": "mappings", "mountPath": "/home/wiremock/mappings"}},
 		"readinessProbe":  k8s.Object{"tcpSocket": k8s.Object{"port": 8080}, "periodSeconds": 3},
 		"resources":       k8s.Resources("256Mi", ""),
 	}
-	return []k8s.Object{
-		k8s.ConfigMap(mockName, "mock", files),
-		k8s.Deployment(mockName, "mock", mockName, c,
-			[]any{k8s.Object{"name": "mappings", "configMap": k8s.Object{"name": mockName}}}, nil),
-		k8s.Service(s.Name, "mock", mockName, s.Manifest.Port, 8080, nodePort),
-	}, nil
+	var out []k8s.Object
+	var volumes []any
+	if dir := s.Manifest.Mock.WireMock; dir != "" {
+		files, err := stubs.Read(s.Resolve(dir))
+		if err != nil {
+			return nil, model.Errorf("%s: mock.wiremock: %v", s.Name, err)
+		}
+		config, volume := k8s.Files(mockName, "mock", files)
+		out, volumes = append(out, config), append(volumes, volume)
+		c["volumeMounts"] = []any{
+			k8s.Object{"name": "files", "mountPath": "/home/wiremock/mappings", "subPath": stubs.Mappings},
+			k8s.Object{"name": "files", "mountPath": "/home/wiremock/__files", "subPath": stubs.Files},
+		}
+		if !slices.ContainsFunc(model.SortedKeys(files), func(f string) bool { return strings.HasPrefix(f, stubs.Files+"/") }) {
+			c["volumeMounts"] = c["volumeMounts"].([]any)[:1]
+		}
+	}
+	return append(out, k8s.Deployment(mockName, "mock", mockName, c, volumes, nil),
+		k8s.Service(s.Name, "mock", mockName, s.Manifest.Port, 8080, nodePort)), nil
 }
 
 func prism(s *model.LoadedService, nodePort int) ([]k8s.Object, error) {
@@ -439,23 +508,4 @@ func prism(s *model.LoadedService, nodePort int) ([]k8s.Object, error) {
 			[]any{k8s.Object{"name": "spec", "configMap": k8s.Object{"name": mockName}}}, nil),
 		k8s.Service(s.Name, "mock", mockName, s.Manifest.Port, 4010, nodePort),
 	}, nil
-}
-
-func readFiles(dir, suffix string) (map[string]string, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, model.Errorf("cannot read %s: %v", dir, err)
-	}
-	files := map[string]string{}
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), suffix) {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
-		if err != nil {
-			return nil, err
-		}
-		files[e.Name()] = string(data)
-	}
-	return files, nil
 }

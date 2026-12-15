@@ -82,7 +82,7 @@ func (j *job) work() (string, error) { return model.WorkDir(j.lw.Root(), j.p.Flo
 func (j *job) useCluster(ctx context.Context) error {
 	reg := j.lw.Workspace.Registry.Local
 	if reg {
-		if err := j.images().EnsureRegistry(ctx); err != nil {
+		if err := j.images().EnsureRegistry(ctx, j.lw.Workspace.Registry.Port); err != nil {
 			return err
 		}
 	}
@@ -92,13 +92,22 @@ func (j *job) useCluster(ctx context.Context) error {
 	}
 	if exists {
 		j.say("reusing kind cluster '%s'", j.lw.Workspace.Cluster.Name)
+		want, has := j.lw.Workspace.Cluster.HostPort, j.cl.HostPort(ctx, render.EntrypointNodePort)
+		if want != 0 && has != 0 && want != has {
+			j.say("warning: this cluster was created with the port %d, not %d (cluster.hostPort): 'envyard down' and run again to change it", has, want)
+		}
 	} else {
 		work, err := j.work()
 		if err != nil {
 			return err
 		}
+		port, err := execx.FreePort(j.lw.Workspace.Cluster.HostPort, model.DefaultHostPort, "cluster.hostPort")
+		if err != nil {
+			return err
+		}
+		j.say("the entrypoint of the flows will be on http://localhost:%d", port)
 		cfg := filepath.Join(work, "kind-config.yaml")
-		if err := os.WriteFile(cfg, []byte(render.KindConfig(j.lw.Workspace.Cluster.HostPort, reg)), 0o644); err != nil {
+		if err := os.WriteFile(cfg, []byte(render.KindConfig(port, reg)), 0o644); err != nil {
 			return err
 		}
 		if err := j.cl.Create(ctx, cfg); err != nil {
@@ -247,6 +256,9 @@ func envSecrets(lw *model.LoadedWorkspace, p *plan.Plan) []string {
 		}
 		m := lw.MustService(s.Name).Manifest
 		add(m.Env)
+		if files, err := render.ServiceFiles(lw, lw.MustService(s.Name)); err == nil { // Validate says why not
+			add(files)
+		}
 		for _, r := range m.Requires.Infra {
 			add(r.Env)
 			add(r.KV)
@@ -270,7 +282,7 @@ func (j *job) putSecrets(ctx context.Context, namespace k8s.Object, work string,
 	for k, t := range templates {
 		data[k] = j.secrets.Fill(t)
 	}
-	y, err := k8s.ToYAML([]k8s.Object{k8s.FlowSecretObject(data)})
+	y, err := k8s.ToYAML(k8s.Into(k8s.Name(namespace), k8s.FlowSecretObject(data)))
 	if err != nil {
 		return err
 	}
@@ -301,7 +313,7 @@ func (j *job) logins(ctx context.Context, namespace k8s.Object, work string) err
 	if err != nil {
 		return err
 	}
-	secret, err := k8s.ToYAML([]k8s.Object{k8s.PullSecretObject(execx.PullConfig(logins))})
+	secret, err := k8s.ToYAML(k8s.Into(k8s.Name(namespace), k8s.PullSecretObject(execx.PullConfig(logins))))
 	if err != nil {
 		return err
 	}

@@ -209,7 +209,7 @@ func (c Cluster) rolloutItems(ctx context.Context) ([]item, error) {
 
 // kubectl runs a command that only reads, without showing it.
 func (c Cluster) kubectl(ctx context.Context, args ...string) (string, bool) {
-	out, err := command(ctx, "kubectl", append([]string{"--context", c.Context(), "-n", k8s.Namespace}, args...)...).Output()
+	out, err := c.command(ctx, "kubectl", c.Args(args...)...).Output()
 	if exit := (*exec.ExitError)(nil); errors.As(err, &exit) {
 		return strings.TrimSpace(string(exit.Stderr)), false
 	}

@@ -34,7 +34,7 @@ func TestTyposAreErrors(t *testing.T) {
 		{ws, "port: [1]\n", "cannot parse"},
 		{ws, "apiVersion: envyard.io/v9\nnewField: 1\n", "apiVersion 'envyard.io/v9' is not supported: this envyard reads envyard.io/v1alpha1"},
 		{"kind: Service\n" + ws, svc, "kind is 'Service', but a Workspace is expected here"},
-		{ws, "kind: Workspace\n" + svc, "kind is 'Workspace', but a Service is expected here"},
+		{ws, "kind: Workspace\n" + svc, "kind is 'Workspace', but a Service or External is expected here"},
 	} {
 		if _, err := load.Workspace(workspaceOf(t, c.workspace, c.service)); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("want %q, got %v", c.want, err)

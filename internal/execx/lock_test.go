@@ -2,6 +2,8 @@ package execx
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"strings"
@@ -64,4 +66,28 @@ func TestLockEndsWithTheProcess(t *testing.T) {
 		t.Fatalf("after the process was killed: %v", err)
 	}
 	release()
+}
+
+func TestTheSecondOneWaits(t *testing.T) {
+	dir := t.TempDir()
+	release, err := lockIn(dir, "a", "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := waitLock(t.Context(), dir, "a", "second", nil); err == nil || !strings.HasSuffix(err.Error(), "wait for it to finish") {
+		t.Errorf("without waiting: %v", err)
+	}
+	var said []string
+	second, err := waitLock(t.Context(), dir, "a", "second", func(why string) {
+		said = append(said, why)
+		release()
+	})
+	if err != nil || len(said) != 1 || !strings.Contains(said[0], "'first'") {
+		t.Fatalf("got %v, said %q", err, said)
+	}
+	defer second()
+	ctx, cancel := context.WithCancel(t.Context())
+	if _, err := waitLock(ctx, dir, "a", "third", func(string) { cancel() }); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled while it waits: %v", err)
+	}
 }

@@ -75,6 +75,7 @@ func (c *checker) hasHTTP(line int, s *model.LoadedService) bool {
 }
 
 func (c *checker) step(st Step, sc *Scenario) {
+	c.external(st)
 	switch st.Kind {
 	case HTTPRequest:
 		c.httpRequest(st)
@@ -94,6 +95,17 @@ func (c *checker) step(st Step, sc *Scenario) {
 		c.mongo(st)
 	case S3Input, S3Output:
 		c.s3(st)
+	}
+}
+
+// external reports what a service that never runs for real cannot do: it is only called.
+func (c *checker) external(st Step) {
+	name := st.Service
+	if st.Kind == HTTPRequest && st.Role == Action {
+		name = st.Target
+	}
+	if s := c.lw.Services[name]; s != nil && s.Manifest.External() && st.Kind != HTTPMock {
+		c.err(st.Line, "[%s] is External: it does not run, so scenarios can only mock it and check the calls that it gets", name)
 	}
 }
 

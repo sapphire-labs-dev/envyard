@@ -47,41 +47,67 @@ func loginKey(host string) string {
 }
 
 // Logins finds the logins of this machine for some registry hosts, the way the docker command does: a helper
-// for the host, the credentials store or the configuration file. Hosts without a login are left out.
+// for the host, the credentials store or the configuration file. Those that "podman login" saved come after. Hosts
+// without a login are left out.
 func (Docker) Logins(hosts []string) (map[string]Login, error) {
-	dir := os.Getenv("DOCKER_CONFIG")
-	if dir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return nil, err
-		}
-		dir = filepath.Join(home, ".docker")
-	}
-	data, err := os.ReadFile(filepath.Join(dir, "config.json"))
-	if errors.Is(err, os.ErrNotExist) {
-		data, err = []byte("{}"), nil
-	}
+	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, err
 	}
-	var cfg dockerConfig
-	if json.Unmarshal(data, &cfg) != nil {
-		return nil, model.Errorf("cannot read %s: it is not valid JSON", filepath.Join(dir, "config.json"))
-	}
-	if cfg.CredsStore == "" && len(cfg.Auths) == 0 && len(cfg.CredHelpers) == 0 {
-		cfg.CredsStore = defaultStore()
+	docker := filepath.Join(home, ".docker")
+	if dir := os.Getenv("DOCKER_CONFIG"); dir != "" {
+		docker = dir
 	}
 	out := map[string]Login{}
-	for _, h := range hosts {
-		l, ok, err := cfg.login(h)
+	for i, file := range append([]string{filepath.Join(docker, "config.json")}, podmanFiles(home)...) {
+		cfg, err := readLogins(file)
 		if err != nil {
 			return nil, err
 		}
-		if ok {
-			out[h] = l
+		if i == 0 && cfg.CredsStore == "" && len(cfg.Auths) == 0 && len(cfg.CredHelpers) == 0 {
+			cfg.CredsStore = defaultStore()
+		}
+		for _, h := range hosts {
+			if _, known := out[h]; known {
+				continue
+			}
+			l, ok, err := cfg.login(h)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				out[h] = l
+			}
 		}
 	}
 	return out, nil
+}
+
+// podmanFiles are where Podman keeps its logins, in the format of Docker. The first one ends with the session.
+func podmanFiles(home string) []string {
+	var out []string
+	if f := os.Getenv("REGISTRY_AUTH_FILE"); f != "" {
+		out = append(out, f)
+	}
+	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
+		out = append(out, filepath.Join(dir, "containers", "auth.json"))
+	}
+	return append(out, filepath.Join(home, ".config", "containers", "auth.json"))
+}
+
+// readLogins reads a file that may not be there.
+func readLogins(file string) (cfg dockerConfig, err error) {
+	data, err := os.ReadFile(file)
+	if errors.Is(err, os.ErrNotExist) {
+		return cfg, nil
+	}
+	if err != nil {
+		return cfg, err
+	}
+	if json.Unmarshal(data, &cfg) != nil {
+		return cfg, model.Errorf("cannot read %s: it is not valid JSON", file)
+	}
+	return cfg, nil
 }
 
 // defaultStore is the one docker uses when its configuration says nothing about logins, or "" if it is not there.
@@ -115,8 +141,10 @@ func (cfg dockerConfig) login(host string) (Login, bool, error) {
 		}
 	}
 	a, ok := cfg.Auths[key]
-	if !ok {
-		a, ok = cfg.Auths["https://"+host]
+	for _, other := range []string{host, "https://" + host} {
+		if !ok {
+			a, ok = cfg.Auths[other]
+		}
 	}
 	if !ok {
 		return Login{}, false, nil
@@ -193,10 +221,11 @@ const (
 // Ask looks for an image in its own registry, with the docker logins of this machine. It does not pull it.
 // The text is the answer of the registry when the status is ImageUnknown.
 func (Docker) Ask(ctx context.Context, image string) (ImageStatus, string) {
-	out, ok := Capture(ctx, "docker", "buildx", "imagetools", "inspect", image)
-	if !ok && strings.Contains(out, "is not a docker command") { // no buildx: a command that tells less
-		out, ok = Capture(ctx, "docker", "manifest", "inspect", image)
+	if _, ok := Capture(ctx, "docker", "buildx", "imagetools", "inspect", image); ok {
+		return ImageFound, ""
 	}
+	// why it failed is not worth reading: with Podman, or without buildx, it says nothing about the image
+	out, ok := Capture(ctx, "docker", "manifest", "inspect", image)
 	if ok {
 		return ImageFound, ""
 	}

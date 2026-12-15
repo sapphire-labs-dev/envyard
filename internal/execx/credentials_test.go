@@ -3,6 +3,7 @@ package execx
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -129,5 +130,27 @@ func TestImageStatus(t *testing.T) {
 		if got := imageStatus(answer); got != want {
 			t.Errorf("%q = %v, want %v", answer, got, want)
 		}
+	}
+}
+
+func TestPodmanLogins(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("DOCKER_CONFIG", filepath.Join(home, "docker"))
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(home, "run"))
+	write := func(file, user string, hosts ...string) {
+		auths := map[string]any{}
+		for _, h := range hosts {
+			auths[h] = map[string]string{"auth": base64.StdEncoding.EncodeToString([]byte(user + ":p"))}
+		}
+		b, _ := json.Marshal(map[string]any{"auths": auths})
+		if err := errors.Join(os.MkdirAll(filepath.Dir(file), 0o755), os.WriteFile(file, b, 0o644)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(home, "docker", "config.json"), "docker", "ghcr.io")
+	write(filepath.Join(home, "run", "containers", "auth.json"), "podman", "ghcr.io", "docker.io")
+	got, err := (Docker{}).Logins([]string{"ghcr.io", "docker.io", "quay.io"})
+	if err != nil || len(got) != 2 || got["ghcr.io"].Username != "docker" || got["docker.io"].Username != "podman" {
+		t.Errorf("got %d logins, %s, %s: %v", len(got), got["ghcr.io"].Username, got["docker.io"].Username, err)
 	}
 }

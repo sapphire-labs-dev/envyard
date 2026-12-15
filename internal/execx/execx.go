@@ -49,13 +49,17 @@ func say(out io.Writer, format string, a ...any) {
 
 // run shows a command and what it prints, and fails on a non-zero exit.
 func run(ctx context.Context, out io.Writer, dir, name string, args ...string) error {
+	cmd := command(ctx, name, args...)
+	cmd.Dir = dir
+	return show(out, cmd, name, args...)
+}
+
+func show(out io.Writer, cmd *exec.Cmd, name string, args ...string) error {
 	line := name + " " + strings.Join(args, " ")
 	say(out, "  $ %s", line)
 	if _, ok := Which(name); !ok {
 		return model.Errorf("'%s' not found on PATH. Run 'envyard doctor'.", name)
 	}
-	cmd := command(ctx, name, args...)
-	cmd.Dir = dir
 	cmd.Stdout, cmd.Stderr = out, out
 	if err := cmd.Run(); err != nil {
 		return model.Errorf("command failed (%v): %s", err, line)
@@ -79,8 +83,11 @@ func runLine(ctx context.Context, out io.Writer, dir, line string) error {
 
 // Capture runs a command without showing it and returns what it printed; if it failed, with its errors.
 func Capture(ctx context.Context, name string, args ...string) (string, bool) {
+	return capture(command(ctx, name, args...))
+}
+
+func capture(cmd *exec.Cmd) (string, bool) {
 	var stdout, stderr bytes.Buffer
-	cmd := command(ctx, name, args...)
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
 		return strings.TrimSpace(stdout.String() + stderr.String()), false

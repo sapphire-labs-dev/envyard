@@ -28,6 +28,7 @@ type Engine struct {
 	OnEvent func(Event)
 	OnPlan  func(*model.LoadedWorkspace, *plan.Plan) // the CLI prints the plan before deploying
 	What    string                                   // what runs, for who finds the cluster in use
+	NoWait  bool                                     // fail if the cluster is in use, instead of waiting
 
 	cluster func(name string) Cluster // tests have their own; nil: kind
 	docker  Docker                    // the same; nil: the one of this machine
@@ -60,7 +61,7 @@ func (e *Engine) raw() io.Writer {
 
 func (e *Engine) clusterOf(lw *model.LoadedWorkspace) Cluster {
 	if e.cluster == nil {
-		return execx.Cluster{Name: lw.Workspace.Cluster.Name, Out: e.raw()}
+		return execx.ClusterOf(lw.Workspace.Cluster, e.raw())
 	}
 	return e.cluster(lw.Workspace.Cluster.Name)
 }
@@ -112,9 +113,14 @@ func (e *Engine) done(flow, name string, err error) {
 	e.emit(ev)
 }
 
-// lock takes the cluster of a workspace: two runs at once would delete each other's services.
-func (e *Engine) lock(lw *model.LoadedWorkspace) (func(), error) {
-	return e.clusterOf(lw).Lock(cmp.Or(e.What, "envyard"))
+// lock takes the cluster of a workspace: two runs at once would delete each other's services. The second one waits.
+func (e *Engine) lock(ctx context.Context, lw *model.LoadedWorkspace) (func(), error) {
+	var waiting func(string)
+	if !e.NoWait {
+		waiting = func(why string) { fmt.Fprintf(e.out(), "waiting: %s\n", why) }
+	}
+	release, err := e.clusterOf(lw).Lock(ctx, cmp.Or(e.What, "envyard"), waiting)
+	return release, ended(ctx, err)
 }
 
 // ended is the error of an operation: what failed because it was cancelled says nothing.
@@ -127,7 +133,7 @@ func ended(ctx context.Context, err error) error {
 
 // Up deploys a flow and leaves it there. It returns the applied manifests file.
 func (e *Engine) Up(ctx context.Context, lw *model.LoadedWorkspace, p *plan.Plan, opt DeployOptions) (string, error) {
-	release, err := e.lock(lw)
+	release, err := e.lock(ctx, lw)
 	if err != nil {
 		return "", err
 	}
@@ -141,7 +147,7 @@ func (e *Engine) Up(ctx context.Context, lw *model.LoadedWorkspace, p *plan.Plan
 
 // Down deletes the cluster of a workspace; false: there was none.
 func (e *Engine) Down(ctx context.Context, lw *model.LoadedWorkspace) (bool, error) {
-	release, err := e.lock(lw)
+	release, err := e.lock(ctx, lw)
 	if err != nil {
 		return false, err
 	}

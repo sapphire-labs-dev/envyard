@@ -25,7 +25,7 @@ const runtimeDockerfile = "FROM gcr.io/distroless/static-debian12:nonroot\n" +
 // BuildRuntime builds the proxy/agent image (envyard.local/runtime:<version>) with the program that comes inside a
 // released binary, or else with one compiled from the Envyard source tree.
 func (d Docker) BuildRuntime(ctx context.Context, version string) (string, error) {
-	program, err := d.runtimeProgram(ctx, dockerArch(ctx))
+	program, err := d.runtimeProgram(ctx, d.arch(ctx))
 	if err != nil {
 		return "", err
 	}
@@ -121,12 +121,4 @@ func isModule(gomod string) bool {
 		}
 	}
 	return false
-}
-
-func dockerArch(ctx context.Context) string {
-	out, ok := Capture(ctx, "docker", "info", "--format", "{{.Architecture}}")
-	if ok && (strings.Contains(out, "aarch64") || strings.Contains(out, "arm64")) {
-		return "arm64"
-	}
-	return "amd64"
 }

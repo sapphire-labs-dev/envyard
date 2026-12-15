@@ -4,21 +4,68 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/sapphire-labs-dev/envyard/internal/k8s"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 )
 
-// Cluster is one kind cluster plus its kubectl context.
+// Cluster is one kind cluster, and the namespace of a flow in it. Envyard reaches it with a kubeconfig of its own: it
+// neither reads nor changes the one of the user, whose current context may be a cluster that matters.
 type Cluster struct {
-	Name string
-	Out  io.Writer // the commands that change it and what they print
+	Name      string
+	Namespace string
+	Out       io.Writer // the commands that change it and what they print
+}
+
+// ClusterOf is the cluster of a workspace.
+func ClusterOf(c model.Cluster, out io.Writer) Cluster {
+	return Cluster{Name: c.Name, Namespace: c.Namespace, Out: out}
 }
 
 // Context is the kubectl context kind creates for the cluster.
 func (c Cluster) Context() string { return "kind-" + c.Name }
+
+// Kubeconfig is the file that reaches this cluster, and no other.
+func (c Cluster) Kubeconfig() (string, error) {
+	dir, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	dir = filepath.Join(dir, "envyard", "kube")
+	return filepath.Join(dir, c.Name+".yaml"), os.MkdirAll(dir, 0o700)
+}
+
+// command is kind or kubectl with the kubeconfig of the cluster.
+func (c Cluster) command(ctx context.Context, name string, args ...string) *exec.Cmd {
+	cmd := command(ctx, name, args...)
+	file, err := c.Kubeconfig()
+	if err != nil {
+		cmd.Err = err // never without it: it would take the one of the user
+	}
+	cmd.Env = append(cmd.Env, "KUBECONFIG="+file)
+	return cmd
+}
+
+func (c Cluster) run(ctx context.Context, name string, args ...string) error {
+	return show(c.Out, c.command(ctx, name, args...), name, args...)
+}
+
+// Args are the arguments of a kubectl command that works on the namespace.
+func (c Cluster) Args(args ...string) []string {
+	return append([]string{"--context", c.Context(), "-n", c.Namespace}, args...)
+}
+
+// Kubectl is a kubectl command of the user, which only reaches this cluster.
+func (c Cluster) Kubectl(ctx context.Context, args ...string) *exec.Cmd {
+	return c.command(ctx, "kubectl", c.Args(args...)...)
+}
 
 // Exists reports whether kind knows the cluster. Not being able to tell is an error: the cluster may be there.
 func (c Cluster) Exists(ctx context.Context) (bool, error) {
@@ -28,15 +75,46 @@ func (c Cluster) Exists(ctx context.Context) (bool, error) {
 	}
 	for _, l := range strings.Split(out, "\n") {
 		if strings.TrimSpace(l) == c.Name {
-			return true, nil
+			return true, c.reach(ctx)
 		}
 	}
 	return false, nil
 }
 
+// reach gets the kubeconfig of a cluster that somebody else created: another user, or an older Envyard.
+func (c Cluster) reach(ctx context.Context) error {
+	file, err := c.Kubeconfig()
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(file); err == nil {
+		return nil
+	}
+	if out, ok := capture(c.command(ctx, "kind", "export", "kubeconfig", "--name", c.Name)); !ok {
+		return model.Errorf("cannot get the kubeconfig of the cluster %s: %s", c.Name, cut(out, 300))
+	}
+	return nil
+}
+
+// HostPort is the port of this machine where the entrypoint of the flow answers; 0: it is not known.
+func (c Cluster) HostPort(ctx context.Context, nodePort int) int {
+	out, ok := Capture(ctx, "docker", "port", c.node(), fmt.Sprintf("%d/tcp", nodePort))
+	if !ok {
+		return 0
+	}
+	return portOf(out)
+}
+
+// portOf reads what "docker port" answers: an address in each line.
+func portOf(answer string) int {
+	line, _, _ := strings.Cut(answer, "\n")
+	p, _ := strconv.Atoi(strings.TrimSpace(line[strings.LastIndex(line, ":")+1:]))
+	return p
+}
+
 // Create creates the cluster from a kind config file and waits for its control plane.
 func (c Cluster) Create(ctx context.Context, kindConfig string) error {
-	err := run(ctx, c.Out, "", "kind", "create", "cluster", "--name", c.Name, "--config", kindConfig, "--wait", "120s")
+	err := c.run(ctx, "kind", "create", "cluster", "--name", c.Name, "--config", kindConfig, "--wait", "120s")
 	if err != nil && ctx.Err() != nil { // half a cluster would look like one to the next run
 		_ = c.Delete(context.WithoutCancel(ctx))
 	}
@@ -45,13 +123,17 @@ func (c Cluster) Create(ctx context.Context, kindConfig string) error {
 
 // Delete deletes the cluster and everything in it.
 func (c Cluster) Delete(ctx context.Context) error {
-	return run(ctx, c.Out, "", "kind", "delete", "cluster", "--name", c.Name)
+	err := c.run(ctx, "kind", "delete", "cluster", "--name", c.Name)
+	if file, ferr := c.Kubeconfig(); err == nil && ferr == nil {
+		_ = os.Remove(file)
+	}
+	return err
 }
 
 // Active is the flow deployed in the namespace ("" if none) and its shape (see render.Render). One that is being
 // deleted has no shape.
 func (c Cluster) Active(ctx context.Context) (flow, shape string) {
-	out, ok := c.kubectl(ctx, "get", "namespace", k8s.Namespace, "-o", "json")
+	out, ok := c.kubectl(ctx, "get", "namespace", c.Namespace, "-o", "json")
 	var ns k8s.Object
 	if !ok || json.Unmarshal([]byte(out), &ns) != nil {
 		return "", ""
@@ -65,25 +147,25 @@ func (c Cluster) Active(ctx context.Context) (flow, shape string) {
 // DeleteNamespace deletes the namespace of the active flow and waits until it is gone. Its pods get a second to stop:
 // some ignore that they are asked to, and Kubernetes would wait for them for 30.
 func (c Cluster) DeleteNamespace(ctx context.Context) error {
-	if err := run(ctx, c.Out, "", "kubectl", "--context", c.Context(), "delete", "namespace", k8s.Namespace, "--wait=false"); err != nil {
+	if err := c.run(ctx, "kubectl", "--context", c.Context(), "delete", "namespace", c.Namespace, "--wait=false"); err != nil {
 		return err
 	}
 	c.kubectl(ctx, "delete", "pods", "--all", "--grace-period=1", "--wait=false") // only to go faster
-	if out, ok := Capture(ctx, "kubectl", "--context", c.Context(), "wait", "--for=delete", "namespace/"+k8s.Namespace, "--timeout=180s"); !ok {
-		return model.Errorf("the namespace %s of the cluster %s was not deleted: %s", k8s.Namespace, c.Name, out)
+	if out, ok := capture(c.command(ctx, "kubectl", "--context", c.Context(), "wait", "--for=delete", "namespace/"+c.Namespace, "--timeout=180s")); !ok {
+		return model.Errorf("the namespace %s of the cluster %s was not deleted: %s", c.Namespace, c.Name, out)
 	}
 	return nil
 }
 
 // Apply applies a manifests file.
 func (c Cluster) Apply(ctx context.Context, file string) error {
-	return run(ctx, c.Out, "", "kubectl", "--context", c.Context(), "apply", "-f", file)
+	return c.run(ctx, "kubectl", "--context", c.Context(), "apply", "-f", file)
 }
 
 // ApplySecret applies a manifest with secrets, which only goes through the standard input: neither the command nor
 // its output is shown.
 func (c Cluster) ApplySecret(ctx context.Context, manifest []byte) error {
-	cmd := command(ctx, "kubectl", "--context", c.Context(), "apply", "--server-side", "--force-conflicts", "-f", "-")
+	cmd := c.command(ctx, "kubectl", "--context", c.Context(), "apply", "--server-side", "--force-conflicts", "-f", "-")
 	cmd.Stdin = bytes.NewReader(manifest)
 	if err := cmd.Run(); err != nil {
 		return model.Errorf("cannot give the logins and secrets to the cluster %s: kubectl apply failed (%v)", c.Name, err)
@@ -93,6 +175,5 @@ func (c Cluster) ApplySecret(ctx context.Context, manifest []byte) error {
 
 // Status prints the deployments, pods and services of the flow namespace.
 func (c Cluster) Status(ctx context.Context) error {
-	return run(ctx, c.Out, "", "kubectl", "--context", c.Context(), "-n", k8s.Namespace,
-		"get", "deployments,pods,services", "-o", "wide")
+	return c.run(ctx, "kubectl", c.Args("get", "deployments,pods,services", "-o", "wide")...)
 }

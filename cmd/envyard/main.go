@@ -16,7 +16,7 @@ import (
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 )
 
-var version = "0.2.0-dev"
+var version = "0.3.0-dev"
 
 // errSilent signals a failure whose details were already printed.
 var errSilent = errors.New("")
@@ -66,7 +66,7 @@ Getting started (in the folder of envyard-workspace.yaml):
 	)
 	root.SetHelpCommandGroupID(groupStart)
 	root.SetCompletionCommandGroupID(groupStart)
-	root.AddCommand(uiCmd(), checkCmd(), flowsCmd(), testCmd(), validateCmd(), planCmd(), renderCmd(), upCmd(), statusCmd(), downCmd(), doctorCmd())
+	root.AddCommand(uiCmd(), checkCmd(), flowsCmd(), testCmd(), validateCmd(), planCmd(), renderCmd(), upCmd(), statusCmd(), downCmd(), kubectlCmd(), doctorCmd())
 
 	// Ctrl+C ends what runs in order; a second one, at once
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

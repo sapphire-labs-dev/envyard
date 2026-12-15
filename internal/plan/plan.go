@@ -124,7 +124,7 @@ func Make(lw *model.LoadedWorkspace, src Source, opt Options) (*Plan, error) {
 		}
 	}
 	p := &Plan{Flow: src.Flow, Origin: src.Origin}
-	real, err := p.realServices(src, opt)
+	real, err := p.realServices(lw, src, opt)
 	if err != nil {
 		return nil, err
 	}
@@ -147,10 +147,12 @@ func Make(lw *model.LoadedWorkspace, src Source, opt Options) (*Plan, error) {
 }
 
 // realServices are those that run for real, in the order of the scenarios.
-func (p *Plan) realServices(src Source, opt Options) ([]string, error) {
+func (p *Plan) realServices(lw *model.LoadedWorkspace, src Source, opt Options) ([]string, error) {
 	var real []string
 	for _, s := range concat(src.Participants, opt.With) {
-		if !slices.Contains(opt.Mock, s) {
+		if external := lw.MustService(s).Manifest.External(); external && slices.Contains(opt.With, s) {
+			return nil, model.Errorf("--with %s: it is External, it cannot run for real", s)
+		} else if !external && !slices.Contains(opt.Mock, s) {
 			real = append(real, s)
 		}
 	}
@@ -220,7 +222,7 @@ func (p *Plan) addMocks(lw *model.LoadedWorkspace) error {
 			continue
 		}
 		mode := MockOpenAPI
-		if m.Mock.WireMock != "" {
+		if m.Mock.WireMock != "" || m.OpenAPIPath() == "" {
 			mode = MockWireMock
 		}
 		p.Services = append(p.Services, Service{Name: d, Mode: mode})
@@ -299,6 +301,9 @@ func (p *Plan) consumers(lw *model.LoadedWorkspace, real []string, sent map[stri
 				}
 			}
 			isReal := func(name string) bool { return slices.Contains(real, name) }
+			if _, known := lw.Workspace.Topics[from.Name]; known && from.Broker == model.Kafka {
+				continue // the workspace says that it comes from outside
+			}
 			if !slices.ContainsFunc(publishers, isReal) && !slices.Contains(sent[from.Broker], from.Name) {
 				unfed = append(unfed, from.Name)
 				missing = concat(missing, publishers)

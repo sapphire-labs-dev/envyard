@@ -13,15 +13,19 @@ import (
 
 const (
 	// RegistryName is the local registry container; kind nodes reach it by this name on the "kind" network.
-	RegistryName = "kind-registry"
-	// RegistryPort is where the local registry listens on the host.
-	RegistryPort  = 5001
+	RegistryName  = "kind-registry"
 	registryImage = "registry:2"
 	certsDir      = "/etc/containerd/certs.d"
 )
 
-// RegistryHost is the host-side address of the local registry.
-var RegistryHost = fmt.Sprintf("localhost:%d", RegistryPort)
+// RegistryHost is the address of the local registry on this machine: where its container says, if there is one.
+func (Docker) RegistryHost(ctx context.Context) string {
+	port := model.DefaultRegistryPort
+	if out, ok := Capture(ctx, "docker", "port", RegistryName, "5000/tcp"); ok && portOf(out) != 0 {
+		port = portOf(out)
+	}
+	return fmt.Sprintf("localhost:%d", port)
+}
 
 // SplitImage splits "ghcr.io/acme/orders:pr-42" into host "ghcr.io", path "acme/orders" and tag "pr-42".
 // Images without a registry host belong to docker.io.
@@ -52,18 +56,23 @@ func ImageHosts(images []string) []string {
 	return out
 }
 
-// EnsureRegistry starts the local registry container if it is not running.
-func (d Docker) EnsureRegistry(ctx context.Context) error {
+// EnsureRegistry starts the local registry container if it is not running. The port is for a new one; 0: a free one.
+func (d Docker) EnsureRegistry(ctx context.Context, port int) error {
 	state, ok := Capture(ctx, "docker", "inspect", "-f", "{{.State.Running}}", RegistryName)
 	switch {
 	case ok && strings.TrimSpace(state) == "true":
-		say(d.Out, "  local registry %s is running (%s)", RegistryName, RegistryHost)
+		say(d.Out, "  local registry %s is running (%s)", RegistryName, d.RegistryHost(ctx))
 		return nil
 	case ok:
 		return run(ctx, d.Out, "", "docker", "start", RegistryName)
 	}
+	port, err := FreePort(port, model.DefaultRegistryPort, "registry.port")
+	if err != nil {
+		return err
+	}
+	say(d.Out, "  local registry on localhost:%d", port)
 	return run(ctx, d.Out, "", "docker", "run", "-d", "--restart=always", "--name", RegistryName,
-		"-p", fmt.Sprintf("127.0.0.1:%d:5000", RegistryPort), registryImage)
+		"-p", fmt.Sprintf("127.0.0.1:%d:5000", port), registryImage)
 }
 
 // RegistryRunning tells whether the local registry container is up.
@@ -73,9 +82,9 @@ func (Docker) RegistryRunning(ctx context.Context) bool {
 }
 
 // RegistryHas tells whether the local registry has the image.
-func (Docker) RegistryHas(ctx context.Context, image string) bool {
+func (d Docker) RegistryHas(ctx context.Context, image string) bool {
 	_, path, tag := SplitImage(image)
-	req, _ := http.NewRequestWithContext(ctx, http.MethodHead, fmt.Sprintf("http://%s/v2/%s/manifests/%s", RegistryHost, path, tag), nil)
+	req, _ := http.NewRequestWithContext(ctx, http.MethodHead, fmt.Sprintf("http://%s/v2/%s/manifests/%s", d.RegistryHost(ctx), path, tag), nil)
 	req.Header.Set("Accept", strings.Join([]string{
 		"application/vnd.oci.image.index.v1+json", "application/vnd.oci.image.manifest.v1+json",
 		"application/vnd.docker.distribution.manifest.list.v2+json", "application/vnd.docker.distribution.manifest.v2+json",
@@ -98,16 +107,17 @@ func (c Cluster) UseRegistry(ctx context.Context, hosts []string) error {
 	if !ok {
 		return model.Errorf("cannot list the nodes of %s: %s", c.Name, nodes)
 	}
+	local := (Docker{}).RegistryHost(ctx)
 	mirror := fmt.Sprintf("http://%s:5000", RegistryName)
 	for _, node := range strings.Fields(nodes) {
 		if out, ok := Capture(ctx, "docker", "exec", node, "grep", "-q", certsDir, "/etc/containerd/config.toml"); !ok {
 			return model.Errorf("cluster '%s' was created without registry support (%s); "+
 				"recreate it: envyard down, then up/test again", c.Name, strings.TrimSpace(out))
 		}
-		all := append([]string{RegistryHost}, hosts...)
+		all := append([]string{local}, hosts...)
 		for _, h := range all {
 			toml := fmt.Sprintf("[host.%q]\n  capabilities = [\"pull\", \"resolve\"]\n", mirror)
-			if h != RegistryHost {
+			if h != local {
 				toml = fmt.Sprintf("server = %q\n\n", "https://"+registryServer(h)) + toml
 			}
 			dir := certsDir + "/" + h

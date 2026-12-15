@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -63,7 +64,7 @@ func File(file string) (*model.LoadedWorkspace, error) {
 		return nil, model.Errorf("workspace file not found: %s (use -w <file> or run from the workspace directory)", abs)
 	}
 	var ws model.Workspace
-	if err := readYAML(abs, "Workspace", &ws); err != nil {
+	if err := readYAML(abs, &ws, model.KindWorkspace); err != nil {
 		return nil, err
 	}
 	ws.ApplyDefaults()
@@ -99,6 +100,7 @@ func WorkspaceWith(ctx context.Context, file string, opt Options) (*model.Loaded
 			return opt.Sources.contracts.Get(ctx, opt.Warnings, lw.Root(), ws.Contracts, id)
 		}
 	}
+	lw.Fetch = get
 	for _, name := range model.SortedKeys(ws.Services) {
 		ref := ws.Services[name]
 		dir, source, fromPath, err := serviceDir(ctx, lw, name, ref, opt)
@@ -107,7 +109,7 @@ func WorkspaceWith(ctx context.Context, file string, opt Options) (*model.Loaded
 		}
 		f := filepath.Join(dir, ServiceManifest)
 		var m model.Service
-		if err := readYAML(f, "Service", &m); err != nil {
+		if err := readYAML(f, &m, model.KindService, model.KindExternal); err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				return nil, model.Errorf("services.%s: %s not found", name, f)
 			}
@@ -164,12 +166,12 @@ func serviceDir(ctx context.Context, lw *model.LoadedWorkspace, name string, ref
 	return "", "", false, model.Errorf("services.%s: 'path' or 'repo' is required", name)
 }
 
-func readYAML(file, kind string, out any) error {
+func readYAML(file string, out any, kinds ...string) error {
 	data, err := os.ReadFile(file)
 	if err != nil {
 		return err
 	}
-	if err := checkFormat(file, data, kind); err != nil {
+	if err := checkFormat(file, data, kinds); err != nil {
 		return err
 	}
 	dec := yaml.NewDecoder(bytes.NewReader(data))
@@ -181,7 +183,7 @@ func readYAML(file, kind string, out any) error {
 }
 
 // checkFormat refuses the files of another version of Envyard, or of another kind. Both may be left out.
-func checkFormat(file string, data []byte, kind string) error {
+func checkFormat(file string, data []byte, kinds []string) error {
 	var head struct {
 		APIVersion string `yaml:"apiVersion"`
 		Kind       string `yaml:"kind"`
@@ -192,8 +194,8 @@ func checkFormat(file string, data []byte, kind string) error {
 	if v := head.APIVersion; v != "" && v != model.APIVersion {
 		return model.Errorf("%s: apiVersion '%s' is not supported: this envyard reads %s", file, v, model.APIVersion)
 	}
-	if k := head.Kind; k != "" && k != kind {
-		return model.Errorf("%s: kind is '%s', but a %s is expected here", file, k, kind)
+	if k := head.Kind; k != "" && !slices.Contains(kinds, k) {
+		return model.Errorf("%s: kind is '%s', but a %s is expected here", file, k, strings.Join(kinds, " or "))
 	}
 	return nil
 }

@@ -11,10 +11,11 @@ import (
 
 // Cluster is where the flows run: what the engine asks of kind and kubectl (execx.Cluster).
 type Cluster interface {
-	Lock(what string) (release func(), err error)
+	Lock(ctx context.Context, what string, waiting func(why string)) (release func(), err error)
 	Exists(ctx context.Context) (bool, error)
 	Create(ctx context.Context, kindConfig string) error
 	Delete(ctx context.Context) error
+	HostPort(ctx context.Context, nodePort int) int
 	UseRegistry(ctx context.Context, hosts []string) error
 	LoadImages(ctx context.Context, images ...string) error
 
@@ -33,7 +34,7 @@ type Docker interface {
 	Build(ctx context.Context, out io.Writer, s *model.LoadedService, image string) error
 	BuildRuntime(ctx context.Context, version string) (image string, err error)
 	ImageID(ctx context.Context, image string) string
-	EnsureRegistry(ctx context.Context) error
+	EnsureRegistry(ctx context.Context, port int) error
 	RegistryHas(ctx context.Context, image string) bool
 	Ask(ctx context.Context, image string) (execx.ImageStatus, string)
 	Logins(hosts []string) (map[string]execx.Login, error)

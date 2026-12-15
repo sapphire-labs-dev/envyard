@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
@@ -28,6 +29,9 @@ type planFlags struct {
 	mock  []string
 	tag   []string
 }
+
+// noWait is --no-wait.
+var noWait bool
 
 const flowArgs = "[.flowyard files or directories...]"
 
@@ -234,7 +238,7 @@ func renderCmd() *cobra.Command {
 				return err
 			}
 			if err := os.WriteFile(filepath.Join(output, "kind-config.yaml"),
-				[]byte(render.KindConfig(lw.Workspace.Cluster.HostPort, lw.Workspace.Registry.Local)), 0o644); err != nil {
+				[]byte(render.KindConfig(cmp.Or(lw.Workspace.Cluster.HostPort, model.DefaultHostPort), lw.Workspace.Registry.Local)), 0o644); err != nil {
 				return err
 			}
 			fmt.Println("wrote", filepath.Join(output, "resources.yaml"), "and kind-config.yaml")
@@ -271,10 +275,10 @@ func upCmd() *cobra.Command {
 
 			fmt.Printf("\nOK flow '%s' is up\n", p.Flow)
 			if p.Entrypoint != "" {
-				fmt.Printf("  entrypoint %s -> http://localhost:%d\n", p.Entrypoint, lw.Workspace.Cluster.HostPort)
+				fmt.Printf("  entrypoint %s -> http://localhost:%d\n", p.Entrypoint,
+					execx.ClusterOf(lw.Workspace.Cluster, nil).HostPort(cmd.Context(), render.EntrypointNodePort))
 			}
-			fmt.Printf("  other services: kubectl --context %s -n %s port-forward svc/<name> <localPort>:<port>\n",
-				execx.Cluster{Name: lw.Workspace.Cluster.Name}.Context(), k8s.Namespace)
+			fmt.Println("  other services: envyard kubectl port-forward svc/<name> <localPort>:<port>")
 			fmt.Println("  manifests:", resources)
 			return nil
 		},
@@ -290,6 +294,7 @@ func deployFlags(c *cobra.Command, opt *engine.DeployOptions) {
 	c.Flags().BoolVar(&opt.SkipBuild, "skip-build", false, "do not rebuild --local images (reuse what is in Docker)")
 	c.Flags().BoolVar(&opt.Rebuild, "rebuild", false, "build --local images even if their code did not change")
 	c.MarkFlagsMutuallyExclusive("skip-build", "rebuild")
+	c.Flags().BoolVar(&noWait, "no-wait", false, "fail if another envyard is using the cluster, instead of waiting for it to finish")
 }
 
 func statusCmd() *cobra.Command {
@@ -303,7 +308,7 @@ func statusCmd() *cobra.Command {
 				return err
 			}
 			ctx := cmd.Context()
-			cl := execx.Cluster{Name: lw.Workspace.Cluster.Name, Out: os.Stdout}
+			cl := execx.ClusterOf(lw.Workspace.Cluster, os.Stdout)
 			exists, err := cl.Exists(ctx)
 			if err != nil {
 				return err
@@ -317,6 +322,10 @@ func statusCmd() *cobra.Command {
 				flow = "(none)"
 			}
 			fmt.Println("active flow:", flow)
+			fmt.Printf("entrypoint:  http://localhost:%d\n", cl.HostPort(ctx, render.EntrypointNodePort))
+			if lw.Workspace.Registry.Local {
+				fmt.Println("registry:   ", (execx.Docker{}).RegistryHost(ctx))
+			}
 			return cl.Status(ctx)
 		},
 	}
@@ -355,5 +364,5 @@ func requireTools(ctx context.Context) error {
 
 // newEngine is the engine for CLI commands: logs and stages go to the terminal.
 func newEngine() *engine.Engine {
-	return &engine.Engine{Version: version, Out: os.Stdout, What: "envyard " + strings.Join(os.Args[1:], " ")}
+	return &engine.Engine{Version: version, Out: os.Stdout, NoWait: noWait, What: "envyard " + strings.Join(os.Args[1:], " ")}
 }

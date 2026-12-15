@@ -12,6 +12,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/sapphire-labs-dev/envyard/internal/execx"
 	"github.com/sapphire-labs-dev/envyard/internal/ui"
 )
 
@@ -30,6 +31,11 @@ func uiCmd() *cobra.Command {
 			srv, err := ui.New(ui.Config{WorkspaceFile: workspaceFile, Version: version})
 			if err != nil {
 				return err
+			}
+			if !cmd.Flags().Changed("port") {
+				if port, err = execx.FreePort(0, port, "--port"); err != nil {
+					return err
+				}
 			}
 			ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 			if err != nil {
@@ -52,7 +58,7 @@ func uiCmd() *cobra.Command {
 			return nil
 		},
 	}
-	c.Flags().IntVar(&port, "port", 7070, "port to listen on (0 = any free port)")
+	c.Flags().IntVar(&port, "port", 7070, "port to listen on; 0: any. Without it, the first free one from 7070")
 	c.Flags().BoolVar(&noOpen, "no-open", false, "do not open the browser")
 	return c
 }

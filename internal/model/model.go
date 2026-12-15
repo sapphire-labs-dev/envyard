@@ -33,8 +33,21 @@ type Workspace struct {
 	Contracts  Contracts             `yaml:"contracts"`
 	Services   map[string]ServiceRef `yaml:"services"`
 	Infra      map[string]InfraSpec  `yaml:"infra"`
+	// Topics are the Kafka topics that nobody in the catalog publishes, with the contract of their messages.
+	Topics map[string]Topic `yaml:"topics"`
 	// LegacyFlows is the v0.1 'flows:' list; only read to tell users to migrate.
 	LegacyFlows any `yaml:"flows"`
+}
+
+// Topic is a Kafka topic that somebody outside the workspace publishes. Its files are relative to the workspace. Without
+// a contract it only says that the topic is known.
+type Topic struct {
+	AsyncAPI string `yaml:"asyncapi"`
+	Channel  string `yaml:"channel"`
+	Avro     string `yaml:"avro"`
+	Proto    string `yaml:"proto"`
+	Message  string `yaml:"message"`
+	Registry *bool  `yaml:"registry"`
 }
 
 // InfraSpec is a piece of infrastructure that Envyard does not have, which services ask for in requires.infra by its
@@ -52,15 +65,26 @@ type InfraSpec struct {
 
 // Cluster is the kind cluster of the workspace.
 type Cluster struct {
-	Name     string `yaml:"name"`
-	HostPort int    `yaml:"hostPort"`
+	Name      string `yaml:"name"`
+	Namespace string `yaml:"namespace"`
+	// HostPort is where the entrypoint of the flow answers on this machine; 0: the first free one from DefaultHostPort.
+	HostPort int `yaml:"hostPort"`
 }
+
+// What a workspace that does not choose gets. Both ports are only where the search for a free one starts.
+const (
+	DefaultName         = "envyard" // of the cluster and of the namespace
+	DefaultHostPort     = 30080
+	DefaultRegistryPort = 5001
+)
 
 // Registry configures where published images come from.
 type Registry struct {
 	// Local runs a registry on localhost:5001 and makes the kind nodes use it as a mirror of the image
 	// hosts of the catalog (e.g. ghcr.io). It simulates the company registry without credentials.
 	Local bool `yaml:"local"`
+	// Port is where it listens on this machine; 0: the first free one from DefaultRegistryPort.
+	Port int `yaml:"port"`
 }
 
 // Contracts says where the contracts that are not in the service repositories come from.
@@ -93,10 +117,10 @@ type ServiceRef struct {
 // ApplyDefaults fills optional fields.
 func (w *Workspace) ApplyDefaults() {
 	if w.Cluster.Name == "" {
-		w.Cluster.Name = "envyard"
+		w.Cluster.Name = DefaultName
 	}
-	if w.Cluster.HostPort == 0 {
-		w.Cluster.HostPort = 30080
+	if w.Cluster.Namespace == "" {
+		w.Cluster.Namespace = DefaultName
 	}
 	if w.Defaults.ImageTag == "" {
 		w.Defaults.ImageTag = "latest"
@@ -119,11 +143,22 @@ type Service struct {
 	Worker     bool              `yaml:"worker"`     // no HTTP port: it only talks to its infrastructure (e.g. Kafka)
 	Resources  Resources         `yaml:"resources"`
 	Env        map[string]string `yaml:"env"`
+	Files      map[string]string `yaml:"files"` // path in the container -> file, relative to the manifest
 	Provides   Provides          `yaml:"provides"`
 	Consumes   []Consumption     `yaml:"consumes"`
 	Requires   Requires          `yaml:"requires"`
 	Mock       Mock              `yaml:"mock"`
 }
+
+// Kinds of a manifest.
+const (
+	KindWorkspace = "Workspace"
+	KindService   = "Service"
+	KindExternal  = "External"
+)
+
+// External says that the service is of somebody else: it never runs for real, so it has no image.
+func (s *Service) External() bool { return s.Kind == KindExternal }
 
 // ProbePort is the port that says whether the service is ready.
 func (s *Service) ProbePort() int {
@@ -302,7 +337,9 @@ func (s *LoadedService) ConsulName() string {
 }
 
 // Mockable reports whether a mock can be generated for this service.
-func (s *Service) Mockable() bool { return s.Mock.WireMock != "" || s.OpenAPIPath() != "" }
+func (s *Service) Mockable() bool {
+	return s.External() || s.Mock.WireMock != "" || s.OpenAPIPath() != ""
+}
 
 // Publishes returns the declared events of an address. In RabbitMQ both the declaration and the address may have *: the
 // exact one wins, then all that match.
@@ -320,7 +357,8 @@ func (s *Service) Publishes(a Address) []Event {
 	return like
 }
 
-// Publisher returns the first service that declares an address in provides.events, and its declarations.
+// Publisher returns the first service that declares an address in provides.events, and its declarations; after them, who
+// publishes the topics of the workspace.
 func (lw *LoadedWorkspace) Publisher(a Address) (*LoadedService, []Event) {
 	for _, name := range lw.Names() {
 		s := lw.Services[name]
@@ -328,7 +366,25 @@ func (lw *LoadedWorkspace) Publisher(a Address) (*LoadedService, []Event) {
 			return s, evs
 		}
 	}
+	if _, ok := lw.Workspace.Topics[a.Name]; ok && a.Broker == Kafka {
+		w := lw.Outside()
+		return w, w.Manifest.Publishes(a)
+	}
 	return nil, nil
+}
+
+// OutsideName is how messages call who publishes the topics of the workspace.
+const OutsideName = "workspace topics"
+
+// Outside stands for whoever publishes the topics of the workspace. It is not in the catalog.
+func (lw *LoadedWorkspace) Outside() *LoadedService {
+	m := &Service{}
+	for _, name := range SortedKeys(lw.Workspace.Topics) {
+		t := lw.Workspace.Topics[name]
+		m.Provides.Events = append(m.Provides.Events, Event{Topic: name, AsyncAPI: t.AsyncAPI, Channel: t.Channel,
+			Avro: t.Avro, Proto: t.Proto, Message: t.Message, Registry: t.Registry})
+	}
+	return &LoadedService{Name: OutsideName, Dir: lw.Root(), Manifest: m, Fetch: lw.Fetch}
 }
 
 // Matches compares a name with a pattern, where * is any text (also with slashes).
@@ -393,6 +449,8 @@ type LoadedWorkspace struct {
 	File      string
 	Workspace *Workspace
 	Services  map[string]*LoadedService
+	// Fetch gets a contract by its id, as in the services.
+	Fetch func(id string) (string, error)
 }
 
 // Root is the directory of the workspace file.

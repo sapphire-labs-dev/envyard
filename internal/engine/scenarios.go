@@ -33,7 +33,7 @@ type TestOptions struct {
 func (e *Engine) Test(ctx context.Context, lw *model.LoadedWorkspace, cat *flowyard.Catalog, flows []string, opt TestOptions) (runner.Result, map[string]map[string]string, error) {
 	total := runner.Result{}
 	modes := map[string]map[string]string{}
-	release, err := e.lock(lw)
+	release, err := e.lock(ctx, lw)
 	if err != nil {
 		return total, modes, err
 	}

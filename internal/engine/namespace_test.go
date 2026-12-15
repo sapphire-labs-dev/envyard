@@ -8,7 +8,7 @@ import (
 )
 
 func TestWhatStaysBetweenRuns(t *testing.T) {
-	want := k8s.NamespaceObject("orders", "s1")
+	want := k8s.NamespaceObject("envyard", "orders", "s1")
 	for _, c := range []struct{ flow, shape, why string }{
 		{"", "", ""},
 		{"orders", "s1", ""},

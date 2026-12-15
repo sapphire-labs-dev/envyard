@@ -3,9 +3,11 @@ package k8s
 
 import (
 	"bytes"
+	"encoding/base64"
 	"fmt"
 	"regexp"
 	"strconv"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 
@@ -17,8 +19,6 @@ type Object = map[string]any
 
 // Names shared by every object Envyard emits.
 const (
-	// Namespace holds the active flow.
-	Namespace = "envyard"
 	// LabelApp names the service a pod belongs to.
 	LabelApp = "app.kubernetes.io/name"
 	// LabelRole is "service", "mock" or "infra".
@@ -34,11 +34,11 @@ const (
 )
 
 // NamespaceObject is the namespace that holds a flow, annotated with its name and its shape.
-func NamespaceObject(flow, shape string) Object {
+func NamespaceObject(namespace, flow, shape string) Object {
 	return Object{
 		"apiVersion": "v1",
 		"kind":       "Namespace",
-		"metadata":   Object{"name": Namespace, "annotations": Object{AnnotationFlow: flow, AnnotationShape: shape}},
+		"metadata":   Object{"name": namespace, "annotations": Object{AnnotationFlow: flow, AnnotationShape: shape}},
 	}
 }
 
@@ -47,7 +47,7 @@ func PullSecretObject(dockerConfig []byte) Object {
 	return Object{
 		"apiVersion": "v1",
 		"kind":       "Secret",
-		"metadata":   Object{"name": PullSecret, "namespace": Namespace},
+		"metadata":   Object{"name": PullSecret},
 		"type":       "kubernetes.io/dockerconfigjson",
 		"stringData": Object{".dockerconfigjson": string(dockerConfig)},
 	}
@@ -62,16 +62,15 @@ func FlowSecretObject(data map[string]string) Object {
 	return Object{
 		"apiVersion": "v1",
 		"kind":       "Secret",
-		"metadata":   Object{"name": FlowSecret, "namespace": Namespace},
+		"metadata":   Object{"name": FlowSecret},
 		"stringData": values,
 	}
 }
 
 func metadata(name, role string) Object {
 	return Object{
-		"name":      name,
-		"namespace": Namespace,
-		"labels":    Object{LabelApp: name, LabelRole: role},
+		"name":   name,
+		"labels": Object{LabelApp: name, LabelRole: role},
 	}
 }
 
@@ -150,6 +149,26 @@ func ConfigMap(name, role string, data map[string]string) Object {
 	}
 }
 
+// Files is a ConfigMap with files, and the volume that has them by their path.
+func Files(name, role string, files map[string][]byte) (configMap, volume Object) {
+	text, binary := Object{}, Object{}
+	var items []any
+	for i, path := range model.SortedKeys(files) {
+		key := fmt.Sprintf("file-%d", i) // a key cannot have a slash
+		if utf8.Valid(files[path]) {
+			text[key] = string(files[path])
+		} else {
+			binary[key] = base64.StdEncoding.EncodeToString(files[path])
+		}
+		items = append(items, Object{"key": key, "path": path})
+	}
+	configMap = Object{"apiVersion": "v1", "kind": "ConfigMap", "metadata": metadata(name, role), "data": text}
+	if len(binary) > 0 {
+		configMap["binaryData"] = binary
+	}
+	return configMap, Object{"name": "files", "configMap": Object{"name": name, "items": items}}
+}
+
 // Resources requests half the memory limit: more pods fit on a laptop, runaway JVMs are capped.
 func Resources(memory, cpu string) Object {
 	req := Object{"memory": halfOf(memory), "cpu": "50m"}
@@ -173,6 +192,21 @@ func halfOf(q string) string {
 		return "1" + m[2]
 	}
 	return strconv.Itoa(n/2) + m[2]
+}
+
+// Into puts objects in a namespace, all but the namespaces themselves.
+func Into(namespace string, objects ...Object) []Object {
+	for _, o := range objects {
+		if Kind(o) == "Namespace" {
+			continue
+		}
+		o["metadata"].(Object)["namespace"] = namespace
+		subjects, _ := o["subjects"].([]any)
+		for _, s := range subjects {
+			s.(Object)["namespace"] = namespace
+		}
+	}
+	return objects
 }
 
 // ToYAML serializes objects as a multi-document YAML stream.

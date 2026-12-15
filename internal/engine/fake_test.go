@@ -56,10 +56,11 @@ func (m *machine) took() string {
 	return out
 }
 
-func (m *machine) Lock(string) (func(), error)          { return func() {}, nil }
-func (m *machine) Exists(context.Context) (bool, error) { return m.exists, m.fail["exists"] }
-func (m *machine) Create(context.Context, string) error { m.exists = true; return m.do("create") }
-func (m *machine) Delete(context.Context) error         { m.exists = false; return m.do("delete") }
+func (m *machine) Lock(context.Context, string, func(string)) (func(), error) { return func() {}, nil }
+func (m *machine) Exists(context.Context) (bool, error)                       { return m.exists, m.fail["exists"] }
+func (m *machine) Create(context.Context, string) error                       { m.exists = true; return m.do("create") }
+func (m *machine) Delete(context.Context) error                               { m.exists = false; return m.do("delete") }
+func (m *machine) HostPort(context.Context, int) int                          { return 30080 }
 func (m *machine) UseRegistry(_ context.Context, hosts []string) error {
 	return m.do("mirror %v", hosts)
 }
@@ -129,8 +130,8 @@ func (m *machine) Build(_ context.Context, out io.Writer, s *model.LoadedService
 func (m *machine) BuildRuntime(context.Context, string) (string, error) {
 	return "runtime:1", m.do("build runtime")
 }
-func (m *machine) EnsureRegistry(context.Context) error     { return m.do("registry") }
-func (m *machine) RegistryHas(context.Context, string) bool { return false }
+func (m *machine) EnsureRegistry(context.Context, int) error { return m.do("registry") }
+func (m *machine) RegistryHas(context.Context, string) bool  { return false }
 func (m *machine) Ask(_ context.Context, image string) (execx.ImageStatus, string) {
 	return m.missing[image], ""
 }

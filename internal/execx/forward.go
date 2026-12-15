@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sapphire-labs-dev/envyard/internal/k8s"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 )
 
@@ -19,8 +18,7 @@ var forwarding = regexp.MustCompile(`Forwarding from 127\.0\.0\.1:(\d+)`)
 // only for the time it takes to open.
 func (c Cluster) Forward(ctx context.Context, service string, port int) (url string, stop func(), err error) {
 	life, end := context.WithCancel(context.WithoutCancel(ctx))
-	cmd := command(life, "kubectl", "--context", c.Context(), "-n", k8s.Namespace,
-		"port-forward", "svc/"+service, fmt.Sprintf(":%d", port))
+	cmd := c.command(life, "kubectl", c.Args("port-forward", "svc/"+service, fmt.Sprintf(":%d", port))...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		end()

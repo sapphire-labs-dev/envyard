@@ -54,8 +54,8 @@ func (d *checklist) tools(ctx context.Context) {
 		}
 	}
 	if _, ok := execx.Which("docker"); ok {
-		if v, ok := execx.Capture(ctx, "docker", "info", "--format", "{{.ServerVersion}}"); ok {
-			d.ok("docker daemon", "running, version "+v)
+		if v, ok := execx.FindDaemon(ctx); ok {
+			d.ok("docker daemon", fmt.Sprintf("%s %s is running (%s); kind uses %s", v.Product, v.Version, v.Arch, execx.KindProvider(ctx)))
 		} else {
 			d.fail("docker daemon", "not running: start Docker Desktop (or the docker service)")
 		}
@@ -116,12 +116,12 @@ func (d *checklist) environment(ctx context.Context, lw *model.LoadedWorkspace) 
 	d.section("Environment")
 	if lw.Workspace.Registry.Local {
 		if (execx.Docker{}).RegistryRunning(ctx) {
-			d.ok("registry", execx.RegistryName+" on "+execx.RegistryHost)
+			d.ok("registry", execx.RegistryName+" on "+(execx.Docker{}).RegistryHost(ctx))
 		} else {
 			d.info("registry", "not running yet; it starts with 'envyard up' or 'test'")
 		}
 	}
-	cl := execx.Cluster{Name: lw.Workspace.Cluster.Name}
+	cl := execx.ClusterOf(lw.Workspace.Cluster, nil)
 	exists, err := cl.Exists(ctx)
 	switch {
 	case err != nil:

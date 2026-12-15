@@ -3,14 +3,18 @@ package load
 import (
 	"fmt"
 	"os"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 	"github.com/sapphire-labs-dev/envyard/internal/fetch"
 	"github.com/sapphire-labs-dev/envyard/internal/infra"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
+	"github.com/sapphire-labs-dev/envyard/internal/render"
+	"github.com/sapphire-labs-dev/envyard/internal/wiremock"
 )
 
 // Result of a validation: errors block commands, warnings are informative.
@@ -67,7 +71,10 @@ func Validate(lw *model.LoadedWorkspace) Result {
 		c.services()
 		c.contracts()
 		c.mocks()
+		c.files()
 	}
+	v.topics()
+	v.health()
 	v.Errors = append(v.Errors, infra.CheckAgreement(lw)...)
 	if lw.Workspace.LegacyFlows != nil {
 		v.Warnings = append(v.Warnings, "'flows:' in the workspace is no longer used and is ignored: "+
@@ -103,8 +110,18 @@ func (v *validation) workspace() {
 	if !clusterName.MatchString(ws.Cluster.Name) {
 		v.errf("invalid cluster name '%s' (up to 49 lowercase letters, digits, '.' and '-')", ws.Cluster.Name)
 	}
-	if !isPort(ws.Cluster.HostPort) {
-		v.errf("cluster.hostPort must be from 1 to 65535 (got %d)", ws.Cluster.HostPort)
+	if n := ws.Cluster.Namespace; !serviceName.MatchString(n) {
+		v.errf("invalid cluster.namespace '%s' (up to 50 lowercase letters, digits and '-', starting with a letter)", n)
+	} else if n == "default" || strings.HasPrefix(n, "kube-") || n == "local-path-storage" {
+		v.errf("cluster.namespace: '%s' belongs to Kubernetes, and Envyard deletes its namespace; choose another", n)
+	}
+	for _, p := range []struct {
+		field string
+		port  int
+	}{{"cluster.hostPort", ws.Cluster.HostPort}, {"registry.port", ws.Registry.Port}} {
+		if p.port != 0 && !isPort(p.port) {
+			v.errf("%s must be from 1 to 65535 (got %d)", p.field, p.port)
+		}
 	}
 	if t := ws.Defaults.ImageTag; !imageTag.MatchString(t) {
 		v.errf("defaults.imageTag: '%s' is not a valid image tag", t)
@@ -218,6 +235,12 @@ func (c *serviceCheck) agreeOnPartitions(topic string, n int) {
 
 func (c *serviceCheck) image() {
 	m := c.m
+	if m.External() {
+		if m.Image != nil || m.Worker || m.Health != "" || len(m.MorePorts)+len(m.Env)+len(m.Files)+len(m.Consumes)+len(m.Requires.Infra)+len(m.Requires.Services) > 0 {
+			c.errf("it is External, so it never runs: it only has name, port, provides and mock")
+		}
+		return
+	}
 	if m.Image == nil || (m.Image.Repository == "" && m.Image.Build == nil) {
 		c.errf("image.repository or image.build is required")
 	}
@@ -336,6 +359,10 @@ func (c *serviceCheck) contract(field, ref string) {
 func (c *serviceCheck) mocks() {
 	if dir := c.m.Mock.WireMock; dir != "" && !isDir(c.s.Resolve(dir)) {
 		c.errf("mock.wiremock directory not found: %s", dir)
+	} else if dir != "" {
+		if _, err := wiremock.Read(c.s.Resolve(dir)); err != nil {
+			c.errf("mock.wiremock: %v", err)
+		}
 	}
 	var callers []string
 	for _, other := range c.lw.Names() {
@@ -346,6 +373,58 @@ func (c *serviceCheck) mocks() {
 	if len(callers) > 0 && !c.m.Mockable() {
 		c.Warnings = append(c.Warnings, fmt.Sprintf("%s: is called by %s but has no mock source "+
 			"(mock.wiremock or provides.http.openapi); it cannot be mocked", c.s.Name, strings.Join(callers, ", ")))
+	}
+}
+
+// maxFiles is what fits in a ConfigMap, with what Kubernetes adds to it.
+const maxFiles = 900 << 10
+
+func (c *serviceCheck) files() {
+	for _, target := range model.SortedKeys(c.m.Files) {
+		if !path.IsAbs(target) {
+			c.errf("files: '%s' must be an absolute path in the container", target)
+		}
+		if f := c.m.Files[target]; !isFile(c.s.Resolve(f)) {
+			c.errf("files: file not found: %s", f)
+			return
+		}
+	}
+	files, err := render.ServiceFiles(c.lw, c.s)
+	if err != nil {
+		c.validation.errf("%v", err)
+	}
+	total := 0
+	for _, target := range model.SortedKeys(files) {
+		total += len(files[target])
+		if !utf8.ValidString(files[target]) {
+			c.errf("files: %s is not a text file", c.m.Files[target])
+		}
+	}
+	if total > maxFiles {
+		c.errf("files: they have %d KB; the limit is %d KB", total>>10, maxFiles>>10)
+	}
+}
+
+// topics checks those that the workspace declares, as if a service published them.
+func (v *validation) topics() {
+	if len(v.lw.Workspace.Topics) == 0 {
+		return
+	}
+	s := v.lw.Outside()
+	(&serviceCheck{validation: v, s: s, m: s.Manifest}).contracts()
+}
+
+// health warns of the services that count as ready too early.
+func (v *validation) health() {
+	var without []string
+	for _, name := range v.lw.Names() {
+		if m := v.lw.Services[name].Manifest; m.Health == "" && !m.Worker && !m.External() {
+			without = append(without, name)
+		}
+	}
+	if len(without) > 0 {
+		v.Warnings = append(v.Warnings, fmt.Sprintf("%s: without 'health', a service counts as ready when its port opens, "+
+			"which may be before it can work", strings.Join(without, ", ")))
 	}
 }
 

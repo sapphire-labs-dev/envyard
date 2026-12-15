@@ -32,7 +32,7 @@ func CheckTools(ctx context.Context) []string {
 		}
 	}
 	if _, ok := execx.Which("docker"); ok {
-		if _, ok := execx.Capture(ctx, "docker", "info", "--format", "{{.ServerVersion}}"); !ok {
+		if _, ok := execx.FindDaemon(ctx); !ok {
 			problems = append(problems, "docker daemon is not running")
 		}
 	}

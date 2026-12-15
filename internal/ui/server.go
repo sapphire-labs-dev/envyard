@@ -22,6 +22,7 @@ import (
 	"github.com/sapphire-labs-dev/envyard/internal/load"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 	"github.com/sapphire-labs-dev/envyard/internal/plan"
+	"github.com/sapphire-labs-dev/envyard/internal/render"
 	"github.com/sapphire-labs-dev/envyard/internal/report"
 )
 
@@ -178,13 +179,14 @@ func (s *Server) cluster(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	cl := execx.Cluster{Name: lw.Workspace.Cluster.Name}
+	cl := execx.ClusterOf(lw.Workspace.Cluster, nil)
 	out := map[string]any{"name": cl.Name, "problems": engine.CheckTools(ctx)}
 	if exists, err := cl.Exists(ctx); err != nil {
 		out["exists"], out["problems"] = false, append(engine.CheckTools(ctx), err.Error())
 	} else if exists {
 		out["exists"] = true
 		out["activeFlow"], _ = cl.Active(ctx)
+		out["hostPort"] = cl.HostPort(ctx, render.EntrypointNodePort)
 	} else {
 		out["exists"] = false
 	}

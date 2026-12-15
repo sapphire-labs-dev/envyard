@@ -41,6 +41,35 @@ func Render(tpl string, values map[string]string, where string) (string, error) 
 	return out, nil
 }
 
+// address is what a file uses: {{infra.redis.host}} or {{services.payments.url}}. Anything else between braces is of the
+// file itself.
+var address = regexp.MustCompile(`\{\{\s*((?:infra|services)\.[A-Za-z0-9_-]+\.[A-Za-z0-9_]+)\s*}}`)
+
+// RenderFile substitutes the addresses in the text of a file.
+func RenderFile(text string, values map[string]string, where string) (string, error) {
+	missing := ""
+	out := address.ReplaceAllStringFunc(text, func(s string) string {
+		key := address.FindStringSubmatch(s)[1]
+		v, ok := values[key]
+		if !ok && missing == "" {
+			missing = key
+		}
+		return v
+	})
+	if missing != "" {
+		return "", model.Errorf("%s: unknown address '{{%s}}'. The service can use what it has in requires: %s",
+			where, missing, orNone(strings.Join(model.SortedKeys(values), ", ")))
+	}
+	return out, nil
+}
+
+func orNone(s string) string {
+	if s == "" {
+		return "nothing"
+	}
+	return s
+}
+
 // Capability is a piece of ephemeral infrastructure.
 type Capability interface {
 	Name() string
