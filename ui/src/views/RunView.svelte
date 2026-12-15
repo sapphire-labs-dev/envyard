@@ -3,7 +3,7 @@
   import RunDetail from './RunDetail.svelte';
   import { post } from '../lib/api.js';
 
-  let { workspace, cluster, current = $bindable(), onchange } = $props();
+  let { workspace, cluster, info = {}, current = $bindable(), onchange } = $props();
 
   let kind = $state('test');
   let flow = $state('');
@@ -19,11 +19,11 @@
   let busy = $derived(!!cluster?.busy);
 
   const services = $derived(workspace.services.map((s) => s.name));
-  const kinds = [
+  const kinds = $derived([
     ['test', 'Test', 'Deploy each flow and run its scenarios.'],
     ['up', 'Up', 'Deploy a flow and leave it running.'],
-    ['down', 'Down', 'Delete the kind cluster and everything in it.'],
-  ];
+    ['down', 'Down', info.user ? 'Delete the environment of the team.' : 'Delete the kind cluster and everything in it.'],
+  ]);
 
   function toggle(name) {
     local = local.includes(name) ? local.filter((n) => n !== name) : [...local, name];
@@ -41,17 +41,17 @@
 
   async function start() {
     error = '';
-    if (kind === 'down' && !confirm(`Delete the cluster '${workspace.cluster}'? Everything in it will be lost.`)) return;
+    if (kind === 'down' && !confirm(info.user ? 'Delete the environment of the team? Its data will be lost.' : `Delete the cluster '${workspace.cluster}'? Everything in it will be lost.`)) return;
     try {
       const req = { kind, flow, local, reset, skipBuild, skipDeploy, failed: failed && kind === 'test', together: together && kind === 'test' && !flow, tags: pairs(tag, ''), refs: pairs(refs) };
-      const run = await post('/api/runs', req);
+      const run = await post('api/runs', req);
       current = run.id;
       onchange?.();
     } catch (e) {
       error = e.message;
     }
   }
-  const action = $derived({ test: 'Run tests', up: 'Deploy flow', down: 'Delete cluster' }[kind]);
+  const action = $derived({ test: 'Run tests', up: 'Deploy flow', down: info.user ? 'Delete environment' : 'Delete cluster' }[kind]);
 </script>
 
 <div class="runview">
@@ -76,7 +76,7 @@
     {/if}
 
     {#if kind !== 'down'}
-      <div class="field">
+      {#if info.builds !== false}<div class="field">
         <span class="label">Build locally</span>
         <div class="chips">
           {#each services as s}
@@ -84,7 +84,7 @@
           {/each}
         </div>
         <span class="hint">The others use their published images.</span>
-      </div>
+      </div>{/if}
       <label class="field"><span class="label">Image tag</span>
         <input class="input" bind:value={tag} placeholder="payments=1.4.2" />
       </label>
@@ -107,8 +107,8 @@
       </div>
     {/if}
 
-    <button class="btn {kind === 'down' ? 'danger' : 'primary'} go" disabled={busy || (kind === 'up' && !flow)}>
-      {busy ? 'Another run is in progress…' : action}
+    <button class="btn {kind === 'down' ? 'danger' : 'primary'} go" disabled={kind === 'up' && !flow}>
+      {busy ? `${action} (after ${cluster.queued ? `${cluster.queued + 1} runs` : 'the current run'})` : action}
     </button>
     {#if error}<p class="bad small">{error}</p>{/if}
   </form>
@@ -118,7 +118,7 @@
       <RunDetail bind:id={current} {workspace} onend={onchange} />
     {:else}
       <div class="empty">
-        <img class="hero" src="/icon.png" alt="" />
+        <img class="hero" src="icon.png" alt="" />
         <p class="big">Nothing running yet</p>
         <p class="muted">Pick what to run on the left. Each stage lights up as it starts,<br />and every <b>Then</b> line turns green once it is verified.</p>
       </div>

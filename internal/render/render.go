@@ -48,7 +48,12 @@ func Render(lw *model.LoadedWorkspace, p *plan.Plan, opt Options) ([]k8s.Object,
 		return nil, err
 	}
 	ns := lw.Workspace.Cluster.Namespace
-	return append([]k8s.Object{k8s.NamespaceObject(ns, p.Flow, shape(lw.Root(), out))}, k8s.Into(ns, out...)...), nil
+	namespace := k8s.NamespaceObject(ns, p.Flow, shape(lw.Root(), out))
+	if p.Entrypoint != "" {
+		annotations := namespace["metadata"].(k8s.Object)["annotations"].(k8s.Object)
+		annotations[k8s.AnnotationEntrypoint] = fmt.Sprintf("%s:%d", p.Entrypoint, lw.MustService(p.Entrypoint).Manifest.Port)
+	}
+	return append([]k8s.Object{namespace}, k8s.Into(ns, out...)...), nil
 }
 
 // shape identifies what cannot change by applying the objects over those of another run: which ones there are (what is

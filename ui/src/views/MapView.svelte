@@ -24,7 +24,7 @@
     // services without a published image can only be built here
     const participants = workspace.flows.find((x) => x.name === f)?.participants || [];
     const local = workspace.services.filter((s) => !s.image && participants.includes(s.name)).map((s) => s.name);
-    get(`/api/plan?flow=${encodeURIComponent(f)}&local=${encodeURIComponent(local.join(','))}`).then((p) => { if (flow === f) plan = p; })
+    get(`api/plan?flow=${encodeURIComponent(f)}&local=${encodeURIComponent(local.join(','))}`).then((p) => { if (flow === f) plan = p; })
       .catch((e) => (planError = e.message));
   });
 

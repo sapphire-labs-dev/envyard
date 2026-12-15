@@ -19,14 +19,14 @@
   let version = $state(0); // bumps when a run ends, to refresh lists
 
   function loadWorkspace() {
-    get('/api/workspace').then((w) => { workspace = w; error = ''; }).catch((e) => (error = e.message));
+    get('api/workspace').then((w) => { workspace = w; error = ''; }).catch((e) => (error = e.message));
   }
   function loadCluster() {
-    get('/api/cluster').then((c) => (cluster = c)).catch(() => {});
+    get('api/cluster').then((c) => (cluster = c)).catch(() => {});
   }
   loadWorkspace();
   loadCluster();
-  get('/api/info').then((i) => (info = i));
+  get('api/info').then((i) => (info = i));
   $effect(() => { const t = setInterval(loadCluster, 4000); return () => clearInterval(t); });
   $effect(() => { if (location.hash.slice(2).split('?')[0] !== view) location.hash = `/${view}`; });
 
@@ -38,7 +38,7 @@
 <div class="app">
   <aside class="sidebar">
     <a class="brand" href="#/map" onclick={() => (view = 'map')}>
-      <img src="/logo-nav.png" alt="Envyard · Sapphire Labs" />
+      <img src="logo-nav.png" alt="Envyard · Sapphire Labs" />
     </a>
 
     {#if workspace}
@@ -72,11 +72,12 @@
         {/if}
         {#if cluster.busy}
           <button class="btn ghost small run-link" onclick={() => { current = cluster.busy; view = 'run'; }}>
-            <span class="dot running"></span> Run in progress
+            <span class="dot running"></span> Run in progress{cluster.queued ? ` · ${cluster.queued} waiting` : ''}
           </button>
         {/if}
       </div>
     {/if}
+    {#if info.user}<a class="faint small teams" href="../../">{info.user} · all teams</a>{/if}
     <div class="foot faint">
       v{info.version || ''}
       <button class="btn ghost icon" title="Reload the workspace and its scenarios" onclick={loadWorkspace}><Icon name="refresh" /></button>
@@ -91,7 +92,7 @@
     {:else if view === 'map'}
       <MapView {workspace} initialFlow={params.get('flow') || ''} />
     {:else if view === 'run'}
-      <RunView {workspace} {cluster} bind:current onchange={changed} />
+      <RunView {workspace} {cluster} {info} bind:current onchange={changed} />
     {:else if view === 'insights'}
       <InsightsView {version} onopen={(id) => { selected = id; view = 'history'; }} />
     {:else}
@@ -120,6 +121,7 @@
   .line { display: flex; align-items: center; gap: 8px; font-size: 12.5px; word-break: break-word; }
   .small { font-size: 12px; }
   .run-link { justify-content: flex-start; padding: 0; height: 24px; color: var(--run); }
+  .teams { padding: 0 8px; }
   .foot { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; padding: 0 6px; }
   .btn.icon { width: 28px; height: 28px; padding: 0; }
   main { min-width: 0; min-height: 0; overflow: hidden; }

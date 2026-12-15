@@ -97,6 +97,9 @@ func (s *Server) loadAll(ctx context.Context, opt load.Options, flows ...string)
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if t := s.cfg.Team; t != nil {
+		t.Prepare(lw)
+	}
 	v := &workspaceView{Services: []serviceView{}, Flows: []flowView{}, Diagnostics: []diagView{}, Name: lw.Workspace.Name, File: lw.File, Cluster: lw.Workspace.Cluster.Name,
 		HostPort: lw.Workspace.Cluster.HostPort, Registry: lw.Workspace.Registry.Local,
 		ImageTag: lw.Workspace.Defaults.ImageTag}

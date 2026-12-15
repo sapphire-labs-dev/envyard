@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -35,7 +36,40 @@ var dist embed.FS
 type Config struct {
 	WorkspaceFile string
 	Version       string
-	Addr          string // host:port; the host must be a loopback address
+	// Team is for a server that many people use; nil: it is for who runs it, on this machine only.
+	Team *Team
+}
+
+// Team is how the workspace of a team runs in a server.
+type Team struct {
+	// Prepare changes the workspace once it is read: its cluster and its namespace.
+	Prepare func(*model.LoadedWorkspace)
+	Shared  *engine.Shared
+	// Before runs at the start of each run. After, at its end: ok is false when it did not end well.
+	Before func(ctx context.Context, run *history.Run) error
+	After  func(kind string, ok bool)
+	// LocalTag is for the images that are built here; without Builds, nobody can ask for that.
+	LocalTag string
+	Builds   bool
+	Timeout  time.Duration // of a run; 0: none
+	HostPort int           // where the entrypoint answers; 0: nowhere
+}
+
+type userKey struct{}
+
+// WithUser says who makes a request.
+func WithUser(r *http.Request, name string) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), userKey{}, name))
+}
+
+// maxQueue is how many runs can wait.
+const maxQueue = 50
+
+// turn is a run that waits or goes on.
+type turn struct {
+	run    *history.Run
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 // Server is the UI backend.
@@ -47,10 +81,9 @@ type Server struct {
 	life context.Context // of the runs
 	end  context.CancelFunc
 
-	mu     sync.Mutex
-	active *history.Run       // one operation drives the cluster at a time
-	cancel context.CancelFunc // of the active one
-	runs   sync.WaitGroup
+	mu    sync.Mutex
+	queue []*turn // one operation drives the cluster at a time: the first one
+	runs  sync.WaitGroup
 }
 
 // New creates the server; runs are kept next to the workspace in .envyard/runs.
@@ -89,10 +122,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/runs/{id}/cancel", s.cancelRun)
 	mux.HandleFunc("GET /api/runs/{id}/stream", s.stream)
 	mux.HandleFunc("GET /api/runs/{id}/report.html", s.reportHTML)
+	mux.HandleFunc("GET /api/runs/{id}/junit.xml", s.junit)
 	mux.HandleFunc("GET /api/runs/{id}/bug", s.bug)
 	mux.HandleFunc("GET /api/insights", s.insights)
 	mux.HandleFunc("GET /api/coverage", s.coverage)
 	mux.Handle("/", s.static())
+	if s.cfg.Team != nil {
+		return mux // who serves it protects it
+	}
 	return guard(mux)
 }
 
@@ -140,8 +177,13 @@ func (s *Server) static() http.Handler {
 	})
 }
 
-func (s *Server) info(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, map[string]string{"version": s.cfg.Version, "workspace": s.cfg.WorkspaceFile})
+func (s *Server) info(w http.ResponseWriter, r *http.Request) {
+	out := map[string]any{"version": s.cfg.Version, "workspace": s.cfg.WorkspaceFile, "builds": true}
+	if t := s.cfg.Team; t != nil {
+		user, _ := r.Context().Value(userKey{}).(string)
+		out["workspace"], out["user"], out["builds"] = filepath.Base(s.cfg.WorkspaceFile), user, t.Builds
+	}
+	writeJSON(w, out)
 }
 
 func (s *Server) workspace(w http.ResponseWriter, r *http.Request) {
@@ -185,6 +227,9 @@ func (s *Server) cluster(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	if t := s.cfg.Team; t != nil {
+		t.Prepare(lw)
+	}
 	cl := execx.ClusterOf(lw.Workspace.Cluster, nil)
 	out := map[string]any{"name": cl.Name, "problems": engine.CheckTools(ctx)}
 	if exists, err := cl.Exists(ctx); err != nil {
@@ -192,13 +237,17 @@ func (s *Server) cluster(w http.ResponseWriter, r *http.Request) {
 	} else if exists {
 		out["exists"] = true
 		out["activeFlow"], _ = cl.Active(ctx)
-		out["hostPort"] = cl.HostPort(ctx, render.EntrypointNodePort)
+		if s.cfg.Team == nil {
+			out["hostPort"] = cl.HostPort(ctx, render.EntrypointNodePort)
+		} else {
+			out["hostPort"] = s.cfg.Team.HostPort
+		}
 	} else {
 		out["exists"] = false
 	}
 	s.mu.Lock()
-	if s.active != nil {
-		out["busy"] = s.active.ID
+	if len(s.queue) > 0 {
+		out["busy"], out["queued"] = s.queue[0].run.ID, len(s.queue)-1
 	}
 	s.mu.Unlock()
 	writeJSON(w, out)
@@ -226,15 +275,35 @@ func (s *Server) deleteRun(w http.ResponseWriter, r *http.Request) {
 // cancelRun asks a run to stop. It ends a moment later, as the stream tells.
 func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
-	run, cancel := s.active, s.cancel
+	i := slices.IndexFunc(s.queue, func(t *turn) bool { return t.run.ID == r.PathValue("id") })
+	var t *turn
+	if i >= 0 {
+		t = s.queue[i]
+	}
+	if i > 0 { // it has not started
+		s.queue = slices.Delete(s.queue, i, i+1)
+	}
 	s.mu.Unlock()
-	if run == nil || run.ID != r.PathValue("id") {
+	if t == nil {
 		writeError(w, http.StatusConflict, errors.New("this run is not going on"))
 		return
 	}
-	fmt.Fprintln(run, "\ncancelling...")
-	cancel()
-	writeJSON(w, run.Now())
+	fmt.Fprintln(t.run, "\ncancelling...")
+	t.cancel()
+	if i > 0 {
+		s.finish(t.run, engine.ErrCancelled)
+	}
+	writeJSON(w, t.run.Now())
+}
+
+// junit is the report that CI servers understand.
+func (s *Server) junit(w http.ResponseWriter, r *http.Request) {
+	run := s.history.Get(r.PathValue("id"))
+	if run == nil {
+		http.NotFound(w, r)
+		return
+	}
+	http.ServeFile(w, r, s.history.JUnitFile(run.ID))
 }
 
 func (s *Server) reportHTML(w http.ResponseWriter, r *http.Request) {
@@ -352,42 +421,82 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, errors.New("choose a flow"))
 		return
 	}
-	s.mu.Lock()
-	if s.active != nil {
-		busy := s.active.ID
-		s.mu.Unlock()
-		writeError(w, http.StatusConflict, fmt.Errorf("run %s is still going; wait for it to finish", busy))
-		return
-	}
-	if s.life.Err() != nil {
-		s.mu.Unlock()
-		writeError(w, http.StatusServiceUnavailable, errors.New("envyard is stopping"))
+	if t := s.cfg.Team; t != nil && len(req.Local) > 0 && !t.Builds {
+		writeError(w, http.StatusForbidden, errors.New("this server does not build services: choose published images (tags)"))
 		return
 	}
 	run := history.New("ui", req)
+	run.By, _ = r.Context().Value(userKey{}).(string)
+	run.Queue()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.life.Err() != nil {
+		writeError(w, http.StatusServiceUnavailable, errors.New("envyard is stopping"))
+		return
+	}
+	if len(s.queue) > maxQueue {
+		writeError(w, http.StatusTooManyRequests, errors.New("too many runs are waiting"))
+		return
+	}
 	ctx, cancel := context.WithCancel(s.life)
-	s.active, s.cancel = run, cancel
-	s.runs.Go(func() { s.execute(ctx, run) })
-	s.mu.Unlock()
+	s.queue = append(s.queue, &turn{run, ctx, cancel})
 	s.history.Add(run)
+	if len(s.queue) == 1 {
+		s.runs.Go(s.work)
+	} else {
+		fmt.Fprintf(run, "waiting: %d run(s) go first\n", len(s.queue)-1)
+	}
 	writeJSON(w, run.Now())
+}
+
+// work runs what is in the queue, in order, until it is empty.
+func (s *Server) work() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for len(s.queue) > 0 { // whoever makes it longer than empty starts another of these
+		t := s.queue[0]
+		s.mu.Unlock()
+		s.execute(t.ctx, t.run)
+		t.cancel()
+		s.mu.Lock()
+		s.queue = s.queue[1:]
+	}
 }
 
 // execute runs one operation; the cluster tools write to the run's log while it lasts.
 func (s *Server) execute(ctx context.Context, run *history.Run) {
-	defer func() {
-		s.mu.Lock()
-		s.cancel()
-		s.active = nil
-		s.mu.Unlock()
-	}()
-	s.sources.Refresh() // to test what is there now, not what the map shows
-	err := s.operate(ctx, run)
-	if ctx.Err() != nil && err != nil {
+	run.Start()
+	team := s.cfg.Team
+	limited := ctx
+	if team != nil && team.Timeout > 0 {
+		var cancel context.CancelFunc
+		limited, cancel = context.WithTimeout(ctx, team.Timeout)
+		defer cancel()
+	}
+	err := ctx.Err()
+	if err == nil && team != nil && team.Before != nil {
+		err = team.Before(limited, run)
+	}
+	if err == nil {
+		s.sources.Refresh() // to test what is there now, not what the map shows
+		err = s.operate(limited, run)
+	}
+	switch {
+	case ctx.Err() != nil && err != nil:
 		err = engine.ErrCancelled // also when it was still reading the workspace
-	} else if err != nil {
+	case limited.Err() != nil && err != nil:
+		err = model.Errorf("it took more than %s, which is the limit of this server", team.Timeout)
+	}
+	if err != nil && !errors.Is(err, engine.ErrCancelled) {
 		fmt.Fprintf(run, "\nerror: %v\n", err)
 	}
+	if team != nil && team.After != nil {
+		team.After(run.Request.Kind, err == nil)
+	}
+	s.finish(run, err)
+}
+
+func (s *Server) finish(run *history.Run, err error) {
 	run.Finish(err)
 	if err := s.history.Save(run); err != nil {
 		fmt.Fprintln(os.Stderr, "cannot save run:", err)
@@ -417,7 +526,10 @@ func (s *Server) operate(ctx context.Context, run *history.Run) (err error) {
 	}
 	what := strings.TrimSpace("envyard ui: " + req.Kind + " " + req.Flow)
 	eng := &engine.Engine{Version: s.cfg.Version, Out: run, What: what, OnEvent: func(ev engine.Event) { run.Event(lw.Root(), ev) }}
-	popt := plan.Options{Local: req.Local, With: req.With, Mock: req.Mock, Tags: map[string]string{}}
+	if t := s.cfg.Team; t != nil {
+		eng.Shared = t.Shared
+	}
+	popt := plan.Options{LocalTag: s.localTag(), Local: req.Local, With: req.With, Mock: req.Mock, Tags: map[string]string{}}
 	for svc, tag := range req.Tags {
 		if svc == "" {
 			popt.ImageTag = tag
@@ -430,7 +542,7 @@ func (s *Server) operate(ctx context.Context, run *history.Run) (err error) {
 	case "down":
 		existed, err := eng.Down(ctx, lw)
 		if err == nil && !existed {
-			fmt.Fprintf(run, "cluster '%s' does not exist; nothing to do\n", lw.Workspace.Cluster.Name)
+			fmt.Fprintln(run, "nothing is up; nothing to do")
 		}
 		return err
 	}
@@ -473,9 +585,19 @@ func (s *Server) operate(ctx context.Context, run *history.Run) (err error) {
 		if werr := report.Write(s.history.ReportFile(run.ID), res, meta); werr != nil {
 			fmt.Fprintln(run, "cannot write the HTML report:", werr)
 		}
+		if werr := report.WriteJUnit(s.history.JUnitFile(run.ID), res); werr != nil {
+			fmt.Fprintln(run, "cannot write the JUnit report:", werr)
+		}
 	}
 	fmt.Fprintf(run, "\n%d scenario(s): %d passed, %d failed\n", res.Passed+res.Failed, res.Passed, res.Failed)
 	return err
+}
+
+func (s *Server) localTag() string {
+	if s.cfg.Team == nil {
+		return ""
+	}
+	return s.cfg.Team.LocalTag
 }
 
 func refsFrom(r *http.Request) map[string]string {

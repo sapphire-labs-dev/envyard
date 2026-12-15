@@ -51,7 +51,7 @@ export function derive(run, workspace) {
     }
   }
   // a run that ended leaves nothing "running"; what never started stays pending
-  if (run.status && run.status !== 'running') {
+  if (run.status && run.status !== 'running' && run.status !== 'queued') {
     const left = run.status === 'cancelled' ? 'cancelled' : 'failed';
     for (const f of flows) {
       for (const st of Object.values(f.stages)) if (st.status === 'running') st.status = left;

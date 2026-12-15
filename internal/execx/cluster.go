@@ -144,6 +144,19 @@ func (c Cluster) Active(ctx context.Context) (flow, shape string) {
 	return k8s.Annotation(ns, k8s.AnnotationFlow), shape
 }
 
+// Entrypoint is the service that people call in the active flow.
+func (c Cluster) Entrypoint(ctx context.Context) (service string, port int, err error) {
+	out, _ := c.kubectl(ctx, "get", "namespace", c.Namespace, "-o", "json")
+	var ns k8s.Object
+	if json.Unmarshal([]byte(out), &ns) == nil {
+		name, number, _ := strings.Cut(k8s.Annotation(ns, k8s.AnnotationEntrypoint), ":")
+		if port, err = strconv.Atoi(number); err == nil {
+			return name, port, nil
+		}
+	}
+	return "", 0, model.Errorf("no flow with an entrypoint is up in %s", c.Namespace)
+}
+
 // DeleteNamespace deletes the namespace of the active flow and waits until it is gone. Its pods get a second to stop:
 // some ignore that they are asked to, and Kubernetes would wait for them for 30.
 func (c Cluster) DeleteNamespace(ctx context.Context) error {
@@ -171,6 +184,24 @@ func (c Cluster) ApplySecret(ctx context.Context, manifest []byte) error {
 		return model.Errorf("cannot give the logins and secrets to the cluster %s: kubectl apply failed (%v)", c.Name, err)
 	}
 	return nil
+}
+
+// Limits are the memory limits of the containers in the namespace, as Kubernetes writes them.
+func (c Cluster) Limits(ctx context.Context) ([]string, error) {
+	out, ok := c.kubectl(ctx, "get", "deployments", "-o", "jsonpath={.items[*].spec.template.spec.containers[*].resources.limits.memory}")
+	if !ok {
+		return nil, model.Errorf("cannot see what the namespace %s uses: %s", c.Namespace, cut(out, 300))
+	}
+	return strings.Fields(out), nil
+}
+
+// NodeMemory is what the cluster has for pods, as Kubernetes writes it.
+func (c Cluster) NodeMemory(ctx context.Context) (string, error) {
+	out, ok := c.kubectl(ctx, "get", "nodes", "-o", "jsonpath={.items[0].status.allocatable.memory}")
+	if !ok {
+		return "", model.Errorf("cannot see the memory of the cluster %s: %s", c.Name, cut(out, 300))
+	}
+	return out, nil
 }
 
 // Status prints the deployments, pods and services of the flow namespace.

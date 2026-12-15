@@ -27,6 +27,8 @@ const (
 	AnnotationFlow = "envyard.io/flow"
 	// AnnotationShape, on the namespace, identifies what the flow is made of (see render.Shape).
 	AnnotationShape = "envyard.io/shape"
+	// AnnotationEntrypoint, on the namespace, is the service and port that people call: orders:8080.
+	AnnotationEntrypoint = "envyard.io/entrypoint"
 	// PullSecret has the registry logins that pods of published images pull with.
 	PullSecret = "envyard-registries"
 	// FlowSecret has the environment variables of the pods that come from {{secret.NAME}}.

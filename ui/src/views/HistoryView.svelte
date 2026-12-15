@@ -8,23 +8,24 @@
   let runs = $state([]);
 
   function refresh() {
-    get('/api/runs').then((r) => { runs = r; if (!selected && r.length) selected = r[0].id; });
+    get('api/runs').then((r) => { runs = r; if (!selected && r.length) selected = r[0].id; });
   }
   $effect(() => { version; refresh(); });
   // while something runs, keep the list fresh
   $effect(() => {
-    if (!runs.some((r) => r.status === 'running')) return;
+    if (!runs.some(live)) return;
     const t = setInterval(refresh, 3000);
     return () => clearInterval(t);
   });
 
   async function remove(id) {
     if (!confirm('Delete this run from the history?')) return;
-    await del(`/api/runs/${id}`);
+    await del(`api/runs/${id}`);
     runs = runs.filter((r) => r.id !== id);
     if (selected === id) selected = runs[0]?.id;
   }
 
+  const live = (r) => r.status === 'running' || r.status === 'queued';
   const when = (iso) => new Date(iso).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   const took = (r) => r.ended ? `${Math.round((new Date(r.ended) - new Date(r.started)) / 1000)}s` : '…';
   const kinds = { test: 'Test', up: 'Up', down: 'Down', publish: 'Publish' };
@@ -43,9 +44,9 @@
         <span class="dot {r.status}"></span>
         <div class="txt">
           <span class="title">{kinds[r.request.kind]}{r.request.flow ? ` · ${r.request.flow}` : r.request.kind === 'test' ? ' · all flows' : ''}</span>
-          <span class="faint small">{when(r.started)} · {took(r)}{r.request.kind === 'test' && r.status !== 'running' ? ` · ${r.passed}/${r.passed + r.failed} passed` : ''}</span>
+          <span class="faint small">{when(r.started)} · {took(r)}{r.request.kind === 'test' && !live(r) ? ` · ${r.passed}/${r.passed + r.failed} passed` : ''}{r.by ? ` · ${r.by}` : ''}</span>
         </div>
-        {#if r.status !== 'running'}
+        {#if !live(r)}
           <button class="x" title="Delete" onclick={(e) => { e.stopPropagation(); remove(r.id); }}><Icon name="trash" size={14} /></button>
         {/if}
       </div>

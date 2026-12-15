@@ -10,8 +10,8 @@
 
   $effect(() => {
     version;
-    get('/api/insights').then((i) => (insights = i)).catch((e) => (error = e.message));
-    get('/api/coverage').then((c) => (coverage = c)).catch((e) => (error = e.message));
+    get('api/insights').then((i) => (insights = i)).catch((e) => (error = e.message));
+    get('api/coverage').then((c) => (coverage = c)).catch((e) => (error = e.message));
   });
 
   const flaky = $derived(insights?.scenarios.filter((s) => s.flaky) ?? []);

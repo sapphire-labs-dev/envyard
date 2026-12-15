@@ -37,6 +37,9 @@ func (s *Store) dir() string { return filepath.Join(s.root, ".envyard", "runs") 
 
 func (s *Store) file(id, ext string) string { return filepath.Join(s.dir(), id+ext) }
 
+// JUnitFile is the JUnit report of a run.
+func (s *Store) JUnitFile(id string) string { return s.file(id, ".xml") }
+
 // ReportFile is the HTML report of a run.
 func (s *Store) ReportFile(id string) string { return s.file(id, ".html") }
 
@@ -88,7 +91,7 @@ func (s *Store) read(id string) (*Run, error) {
 	if r.ID != id {
 		return nil, fmt.Errorf("%s is not a run", id)
 	}
-	if r.Status == Running { // the program ended during the run
+	if r.going() { // the program ended during the run
 		r.Status, r.Error = Failed, "interrupted"
 	}
 	if r.Cases == nil && r.Report != nil {
@@ -185,7 +188,7 @@ func (s *Store) Save(r *Run) error {
 
 func (s *Store) remove(id string) error {
 	delete(s.seen, id)
-	for _, ext := range []string{".html", ".sum", ".json"} {
+	for _, ext := range []string{".html", ".xml", ".sum", ".json"} {
 		if err := os.Remove(s.file(id, ext)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
@@ -212,7 +215,7 @@ func (s *Store) Delete(id string) error {
 func (s *Store) LastFailed(cat *flowyard.Catalog) (flowyard.Selection, int) {
 	last := map[string]bool{}
 	for _, r := range s.Records() {
-		if r.Status == Cancelled || r.Status == Running {
+		if r.Status == Cancelled || r.Status == Running || r.Status == Queued {
 			continue
 		}
 		for _, c := range r.Cases {

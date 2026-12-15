@@ -113,6 +113,7 @@ type Options struct {
 	With     []string
 	Mock     []string
 	ImageTag string            // overrides the versions of the workspace and its defaults.imageTag
+	LocalTag string            // of what is built here; default: LocalTag
 	Tags     map[string]string // per-service tag (e.g. payments=pr-42), wins over ImageTag
 }
 
@@ -195,7 +196,7 @@ func (p *Plan) addReal(lw *model.LoadedWorkspace, real []string, opt Options) er
 			mode = Local
 		}
 		tag := cmp.Or(opt.Tags[s], opt.ImageTag, lw.Workspace.Services[s].Version, lw.Workspace.Defaults.ImageTag)
-		img, err := imageFor(s, lw.MustService(s).Manifest, mode, tag)
+		img, err := imageFor(s, lw.MustService(s).Manifest, mode, tag, cmp.Or(opt.LocalTag, LocalTag))
 		if err != nil {
 			return err
 		}
@@ -347,13 +348,13 @@ func (p *Plan) has(name string) bool {
 	return false
 }
 
-func imageFor(name string, m *model.Service, mode Mode, tag string) (string, error) {
+func imageFor(name string, m *model.Service, mode Mode, tag, localTag string) (string, error) {
 	repo := "envyard.local/" + name
 	if m.Image != nil && m.Image.Repository != "" {
 		repo = m.Image.Repository
 	}
 	if mode == Local {
-		return repo + ":" + LocalTag, nil
+		return repo + ":" + localTag, nil
 	}
 	if m.Image == nil || m.Image.Repository == "" {
 		return "", model.Errorf("%s: no image.repository; build it locally with --local %s", name, name)

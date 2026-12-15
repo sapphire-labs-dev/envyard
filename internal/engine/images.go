@@ -18,11 +18,13 @@ func (j *job) loadImages(ctx context.Context, opt DeployOptions) (string, error)
 		return "", err
 	}
 	if j.runtime == "" {
-		image, err := j.images().BuildRuntime(ctx, j.Version)
+		err := j.alone(func() (err error) {
+			j.runtime, err = j.images().BuildRuntime(ctx, j.Version)
+			return err
+		})
 		if err != nil {
 			return "", err
 		}
-		j.runtime = image
 	}
 	load := []string{j.runtime}
 	if len(j.p.Local()) == 0 {
@@ -36,7 +38,7 @@ func (j *job) loadImages(ctx context.Context, opt DeployOptions) (string, error)
 	for _, s := range j.p.Local() {
 		load = append(load, s.Image)
 	}
-	return j.runtime, j.cl.LoadImages(ctx, load...)
+	return j.runtime, j.alone(func() error { return j.cl.LoadImages(ctx, load...) })
 }
 
 // checkPublished fails early when the cluster would not find the published image of a real service: in the local

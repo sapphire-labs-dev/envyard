@@ -19,15 +19,16 @@
     const runId = id;
     let stop = () => {};
     run = null; log = ''; error = ''; cancelling = false;
-    get(`/api/runs/${runId}`).then((r) => {
+    get(`api/runs/${runId}`).then((r) => {
       if (runId !== id) return;
       run = { ...r, events: [] };
-      tab = untrack(() => initialTab) || (r.status !== 'running' && r.report ? 'report' : 'pipeline');
+      tab = untrack(() => initialTab) || (r.report ? 'report' : 'pipeline');
       stop = stream(runId, {
+        start: (s) => { run = { ...run, status: s.status, started: s.started }; },
         log: (text) => { log += text; },
         event: (ev) => { run.events = [...run.events, ev]; },
         end: async (s) => {
-          const full = await get(`/api/runs/${runId}`);
+          const full = await get(`api/runs/${runId}`);
           if (runId !== id) return;
           run = full;
           if (full.report && !untrack(() => initialTab)) tab = 'report';
@@ -42,7 +43,7 @@
   async function cancel() {
     cancelling = true;
     try {
-      await post(`/api/runs/${id}/cancel`, {});
+      await post(`api/runs/${id}/cancel`, {});
     } catch {
       cancelling = false; // it had just ended
     }
@@ -52,7 +53,7 @@
   async function rerun() {
     const scenarios = run.report.Flows.flatMap((f) => f.Cases.filter((c) => !c.OK).map((c) => `${c.File}:${c.Line}`));
     try {
-      const started = await post('/api/runs', { ...run.request, scenarios, failed: false });
+      const started = await post('api/runs', { ...run.request, scenarios, failed: false });
       onrerun ? onrerun(started.id) : (id = started.id);
     } catch (e) { error = e.message; }
   }
@@ -65,7 +66,8 @@
 
   const flows = $derived(run && workspace ? derive(run, workspace) : []);
   const kinds = { test: 'Test', up: 'Up', down: 'Down', publish: 'Publish' };
-  const status = { running: 'Running', passed: 'Passed', failed: 'Failed', cancelled: 'Cancelled' };
+  const status = { queued: 'Queued', running: 'Running', passed: 'Passed', failed: 'Failed', cancelled: 'Cancelled' };
+  const live = $derived(run?.status === 'running' || run?.status === 'queued');
   const took = $derived(run?.ended ? `${Math.round((new Date(run.ended) - new Date(run.started)) / 1000)}s` : '');
 </script>
 
@@ -78,17 +80,18 @@
         <h2>{kinds[run.request.kind]}{run.request.flow ? ` · ${run.request.flow}` : run.request.kind === 'test' ? ' · all flows' : ''}</h2>
         <span class="badge {run.status === 'running' ? 'run' : run.status === 'passed' ? 'ok' : run.status === 'cancelled' ? '' : 'bad'}">
           <span class="dot {run.status}"></span>{status[run.status]}</span>
-        {#if run.status === 'running'}
+        {#if live}
           <button class="btn danger cancel" disabled={cancelling} onclick={cancel}>{cancelling ? 'Cancelling…' : 'Cancel'}</button>
         {:else if run.request.kind === 'test' && run.failed && run.report && !run.request.local?.some((l) => l.includes('='))}
           <button class="btn cancel" onclick={rerun}>Run the failed ones again</button>
         {/if}
       </div>
       <div class="meta">
-        {#if run.request.kind === 'test' && run.status !== 'running'}
+        {#if run.request.kind === 'test' && !live}
           <span>{run.passed} passed · {run.failed} failed</span>
         {/if}
         {#if took}<span>{took}</span>{/if}
+        {#if run.by}<span>by {run.by}</span>{/if}
         <span class="mono">{run.id}</span>
       </div>
       <nav>

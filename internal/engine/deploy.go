@@ -44,11 +44,14 @@ func (j *job) deploy(ctx context.Context, opt DeployOptions) (string, error) {
 		name string
 		run  func() error
 	}{
-		{StageCluster, func() error { return j.useCluster(ctx) }},
+		{StageCluster, func() error { return j.alone(func() error { return j.useCluster(ctx) }) }},
 		{StageImages, func() (err error) { runtimeImage, err = j.loadImages(ctx, opt); return err }},
 		{StageNamespace, func() (err error) {
-			objs, err = render.Render(j.lw, j.p, render.Options{BuildID: buildID, RuntimeImage: runtimeImage})
+			objs, err = render.Render(j.lw, j.p, render.Options{BuildID: buildID, RuntimeImage: runtimeImage, NoNodePort: j.Shared != nil})
 			if err != nil {
+				return err
+			}
+			if err := j.room(ctx, render.Memory(objs)); err != nil {
 				return err
 			}
 			return j.namespace(ctx, objs[0])
@@ -105,7 +108,9 @@ func (j *job) useCluster(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		j.say("the entrypoint of the flows will be on http://localhost:%d", port)
+		if j.Shared == nil {
+			j.say("the entrypoint of the flows will be on http://localhost:%d", port)
+		}
 		cfg := filepath.Join(work, "kind-config.yaml")
 		if err := os.WriteFile(cfg, []byte(render.KindConfig(port, reg)), 0o644); err != nil {
 			return err

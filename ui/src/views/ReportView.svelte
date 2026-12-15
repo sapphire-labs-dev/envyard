@@ -16,7 +16,7 @@
   }
   let copied = $state('');
   async function copyBug(c) {
-    const { markdown } = await get(`/api/runs/${runId}/bug?scenario=${encodeURIComponent(`${c.File}::${c.Name}`)}`);
+    const { markdown } = await get(`api/runs/${runId}/bug?scenario=${encodeURIComponent(`${c.File}::${c.Name}`)}`);
     await navigator.clipboard.writeText(markdown);
     copied = c.ID;
     setTimeout(() => (copied = ''), 2000);
@@ -31,7 +31,7 @@
     <div class="tile ok"><span>Passed</span><b>{report.Passed}</b></div>
     <div class="tile" class:bad={report.Failed}><span>Failed</span><b>{report.Failed}</b></div>
     <div class="tile"><span>Duration</span><b>{report.Duration}</b></div>
-    <a class="btn open" href={`/api/runs/${runId}/report.html`} target="_blank"><Icon name="external" size={14} /> Open HTML report</a>
+    <a class="btn open" href={`api/runs/${runId}/report.html`} target="_blank"><Icon name="external" size={14} /> Open HTML report</a>
   </div>
 
   {#each report.Flows as f}

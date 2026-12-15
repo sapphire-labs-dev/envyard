@@ -35,6 +35,7 @@ type Request struct {
 
 // Statuses of a run.
 const (
+	Queued    = "queued"
 	Running   = "running"
 	Passed    = "passed"
 	Failed    = "failed"
@@ -45,6 +46,7 @@ const (
 type Summary struct {
 	ID      string    `json:"id"`
 	Source  string    `json:"source,omitempty"` // "cli" or "ui"
+	By      string    `json:"by,omitempty"`     // who asked for it, in a server
 	Request Request   `json:"request"`
 	Started time.Time `json:"started"`
 	Ended   time.Time `json:"ended,omitzero"`
@@ -85,16 +87,47 @@ type Run struct {
 
 // Msg is something new in a run.
 type Msg struct {
-	Kind string // "event", "log", "end"
+	Kind string // "start", "event", "log", "end"
 	Data any
 }
 
 // New starts a run.
 func New(source string, req Request) *Run {
-	now := time.Now()
+	now := nextID()
 	return &Run{Record: Record{Summary: Summary{ID: now.Format("20060102-150405.000"), Source: source, Request: req,
 		Started: now, Status: Running}}, subs: map[chan Msg]bool{}}
 }
+
+var (
+	idLock sync.Mutex
+	lastID time.Time
+)
+
+// nextID is the time, but never the same one twice: the ids have milliseconds.
+func nextID() time.Time {
+	idLock.Lock()
+	defer idLock.Unlock()
+	now := time.Now().Truncate(time.Millisecond)
+	if !now.After(lastID) {
+		now = lastID.Add(time.Millisecond)
+	}
+	lastID = now
+	return now
+}
+
+// Queue makes the run wait for its turn, until Start.
+func (r *Run) Queue() { r.Status = Queued }
+
+// Start begins a run that was waiting.
+func (r *Run) Start() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.Status, r.Started = Running, time.Now()
+	r.broadcast(Msg{Kind: "start", Data: r.Summary})
+}
+
+// going: it has not ended.
+func (r *Run) going() bool { return r.Status == Running || r.Status == Queued }
 
 // Key is the name of a scenario in the history: it stays when the lines of its file move.
 func Key(root, file, name string) string { return relative(root, file) + "::" + name }
@@ -190,7 +223,7 @@ func (r *Run) Subscribe() (log string, events []engine.Event, ch chan Msg) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	events = append([]engine.Event(nil), r.Events...)
-	if r.Status != Running {
+	if !r.going() {
 		return r.Log, events, nil
 	}
 	ch = make(chan Msg, 1024)
@@ -217,7 +250,7 @@ func (r *Run) Snapshot() *Run {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := &Run{Record: r.Record, Events: append([]engine.Event{}, r.Events...), Log: r.Log, Report: r.Report}
-	if r.Status == Running {
+	if r.going() {
 		out.Log = r.log.String()
 	}
 	return out

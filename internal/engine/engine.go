@@ -30,6 +30,8 @@ type Engine struct {
 	What    string                                   // what runs, for who finds the cluster in use
 	NoWait  bool                                     // fail if the cluster is in use, instead of waiting
 
+	Shared *Shared // nil: the cluster is only for this engine
+
 	cluster func(name string) Cluster // tests have their own; nil: kind
 	docker  Docker                    // the same; nil: the one of this machine
 
@@ -118,6 +120,9 @@ func (e *Engine) done(flow, name string, err error) {
 
 // lock takes the cluster of a workspace: two runs at once would delete each other's services. The second one waits.
 func (e *Engine) lock(ctx context.Context, lw *model.LoadedWorkspace) (func(), error) {
+	if e.Shared != nil {
+		return func() {}, nil
+	}
 	var waiting func(string)
 	if !e.NoWait {
 		waiting = func(why string) { fmt.Fprintf(e.out(), "waiting: %s\n", why) }
@@ -152,7 +157,7 @@ func (e *Engine) Up(ctx context.Context, lw *model.LoadedWorkspace, p *plan.Plan
 	return file, e.hide(ended(ctx, err))
 }
 
-// Down deletes the cluster of a workspace; false: there was none.
+// Down deletes the cluster of a workspace, or only its namespace when others use the cluster; false: there was none.
 func (e *Engine) Down(ctx context.Context, lw *model.LoadedWorkspace) (bool, error) {
 	release, err := e.lock(ctx, lw)
 	if err != nil {
@@ -162,6 +167,12 @@ func (e *Engine) Down(ctx context.Context, lw *model.LoadedWorkspace) (bool, err
 	cl := e.clusterOf(lw)
 	if exists, err := cl.Exists(ctx); err != nil || !exists {
 		return false, ended(ctx, err)
+	}
+	if e.Shared != nil {
+		if flow, _ := cl.Active(ctx); flow == "" {
+			return false, ended(ctx, nil)
+		}
+		return true, ended(ctx, cl.DeleteNamespace(ctx))
 	}
 	return true, ended(ctx, cl.Delete(ctx))
 }
