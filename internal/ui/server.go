@@ -51,6 +51,7 @@ type Team struct {
 	// LocalTag is for the images that are built here; without Builds, nobody can ask for that.
 	LocalTag string
 	Builds   bool
+	Secrets  string        // file with the {{secret.NAME}} of the team
 	Timeout  time.Duration // of a run; 0: none
 	HostPort int           // where the entrypoint answers; 0: nowhere
 }
@@ -527,7 +528,7 @@ func (s *Server) operate(ctx context.Context, run *history.Run) (err error) {
 	what := strings.TrimSpace("envyard ui: " + req.Kind + " " + req.Flow)
 	eng := &engine.Engine{Version: s.cfg.Version, Out: run, What: what, OnEvent: func(ev engine.Event) { run.Event(lw.Root(), ev) }}
 	if t := s.cfg.Team; t != nil {
-		eng.Shared = t.Shared
+		eng.Shared, eng.Secrets = t.Shared, t.Secrets
 	}
 	popt := plan.Options{LocalTag: s.localTag(), Local: req.Local, With: req.With, Mock: req.Mock, Tags: map[string]string{}}
 	for svc, tag := range req.Tags {

@@ -33,6 +33,8 @@ type Options struct {
 	Paths map[string]string
 	// Sources are shared by those who read the same repositories and contracts; nil: nobody else does.
 	Sources *Sources
+	// NoLinks makes the symbolic links of the repositories plain files: they could lead out of them.
+	NoLinks bool
 	// Warnings receives what is wrong but does not stop it, e.g. that a repository could not be fetched; nil: stderr.
 	Warnings io.Writer
 }
@@ -103,7 +105,7 @@ func WorkspaceWith(ctx context.Context, file string, opt Options) (*model.Loaded
 	lw.Fetch = get
 	for _, name := range model.SortedKeys(ws.Services) {
 		ref := ws.Services[name]
-		dir, source, fromPath, err := serviceDir(ctx, lw, name, ref, opt)
+		dir, repo, source, fromPath, err := serviceDir(ctx, lw, name, ref, opt)
 		if err != nil {
 			return nil, err
 		}
@@ -119,31 +121,31 @@ func WorkspaceWith(ctx context.Context, file string, opt Options) (*model.Loaded
 		if m.Name != "" && m.Name != name {
 			return nil, model.Errorf("%s: name '%s' does not match catalog key '%s'", f, m.Name, name)
 		}
-		lw.Services[name] = &model.LoadedService{Name: name, Dir: dir, Manifest: &m, Source: source, FromPath: fromPath, Fetch: get}
+		lw.Services[name] = &model.LoadedService{Name: name, Dir: dir, Manifest: &m, Source: source, FromPath: fromPath, Repo: repo, Fetch: get}
 	}
 	return lw, nil
 }
 
 // serviceDir finds the folder of a service: an override path, a git checkout, or a workspace path.
-func serviceDir(ctx context.Context, lw *model.LoadedWorkspace, name string, ref model.ServiceRef, opt Options) (dir, source string, fromPath bool, err error) {
+func serviceDir(ctx context.Context, lw *model.LoadedWorkspace, name string, ref model.ServiceRef, opt Options) (dir, repo, source string, fromPath bool, err error) {
 	if p, ok := opt.Paths[name]; ok {
 		abs, err := filepath.Abs(p)
 		if err != nil {
-			return "", "", false, err
+			return "", "", "", false, err
 		}
 		if st, err := os.Stat(abs); err != nil || !st.IsDir() {
-			return "", "", false, model.Errorf("--local %s=%s: folder not found", name, p)
+			return "", "", "", false, model.Errorf("--local %s=%s: folder not found", name, p)
 		}
-		return abs, "local " + p, false, nil
+		return abs, "", "local " + p, false, nil
 	}
 	switch {
 	case ref.Path != "" && ref.Repo != "":
-		return "", "", false, model.Errorf("services.%s: use either 'path' or 'repo', not both", name)
+		return "", "", "", false, model.Errorf("services.%s: use either 'path' or 'repo', not both", name)
 	case ref.Path != "":
 		if r, ok := opt.Refs[name]; ok {
-			return "", "", false, model.Errorf("--ref %s=%s: '%s' is a folder of the workspace, not a git repo", name, r, name)
+			return "", "", "", false, model.Errorf("--ref %s=%s: '%s' is a folder of the workspace, not a git repo", name, r, name)
 		}
-		return filepath.Join(lw.Root(), ref.Path), ref.Path, true, nil
+		return filepath.Join(lw.Root(), ref.Path), "", ref.Path, true, nil
 	case ref.Repo != "":
 		want := ref.Ref
 		if r, ok := opt.Refs[name]; ok {
@@ -151,19 +153,19 @@ func serviceDir(ctx context.Context, lw *model.LoadedWorkspace, name string, ref
 		}
 		repos, err := model.WorkDir(lw.Root(), "repos")
 		if err != nil {
-			return "", "", false, err
+			return "", "", "", false, err
 		}
-		co, err := opt.Sources.repos.Get(ctx, opt.Warnings, gitcache.Dir(repos, name, want), ref.Repo, want)
+		co, err := opt.Sources.repos.Get(ctx, opt.Warnings, gitcache.Dir(repos, name, want), ref.Repo, want, opt.NoLinks)
 		if err != nil {
-			return "", "", false, model.Errorf("services.%s: %v", name, err)
+			return "", "", "", false, model.Errorf("services.%s: %v", name, err)
 		}
 		label := want
 		if label == "" {
 			label = "default branch"
 		}
-		return filepath.Join(co.Dir, filepath.FromSlash(ref.Dir)), fmt.Sprintf("git %s @ %s (%s)", ref.Repo, label, co.Commit), false, nil
+		return filepath.Join(co.Dir, filepath.FromSlash(ref.Dir)), co.Dir, fmt.Sprintf("git %s @ %s (%s)", ref.Repo, label, co.Commit), false, nil
 	}
-	return "", "", false, model.Errorf("services.%s: 'path' or 'repo' is required", name)
+	return "", "", "", false, model.Errorf("services.%s: 'path' or 'repo' is required", name)
 }
 
 func readYAML(file string, out any, kinds ...string) error {

@@ -76,6 +76,10 @@ func (s *Server) add(name string, t Team, shared *engine.Shared) error {
 	s.rooms.teams[name] = &room{limit: limit}
 	e := &entry{open: func(ctx context.Context) (string, func(), error) { return s.entrypoint(ctx, name) }}
 	file := s.cfg.path(t.Workspace)
+	secrets := ""
+	if t.Secrets != "" {
+		secrets = s.cfg.path(t.Secrets)
+	}
 	began := false // the runs of a team go one after the other
 	web, err := ui.New(ui.Config{WorkspaceFile: file, Version: s.version, Team: &ui.Team{
 		Prepare: func(lw *model.LoadedWorkspace) {
@@ -99,7 +103,7 @@ func (s *Server) add(name string, t Team, shared *engine.Shared) error {
 			}
 			began = false
 		},
-		LocalTag: "envyard-dev-" + name, Builds: t.Builds, Timeout: s.cfg.Timeout, HostPort: t.EntryPort,
+		LocalTag: "envyard-dev-" + name, Builds: t.Builds, Secrets: secrets, Timeout: s.cfg.Timeout, HostPort: t.EntryPort,
 	}})
 	if err != nil {
 		return fmt.Errorf("team %s: %w", name, err)

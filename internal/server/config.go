@@ -52,6 +52,8 @@ type Team struct {
 	Memory    string `yaml:"memory"`    // the most that its environment can have; default: no limit
 	// Builds lets the team build services here, from their git refs. It runs their build on this machine.
 	Builds bool `yaml:"builds"`
+	// Secrets is the file with the {{secret.NAME}} of the team, as NAME=value lines. Nothing else of this machine is read.
+	Secrets string `yaml:"secrets"`
 	// EntryPort is where the entrypoint of what the team has deployed answers, without a login.
 	EntryPort int `yaml:"entryPort"`
 }
@@ -150,6 +152,11 @@ func (c *Config) check() []string {
 		folders[dir] = name
 		if _, err := os.Stat(c.path(t.Workspace)); err != nil {
 			errf("teams.%s: workspace file not found: %s", name, c.path(t.Workspace))
+		}
+		if t.Secrets != "" {
+			if _, err := os.Stat(c.path(t.Secrets)); err != nil {
+				errf("teams.%s: file of secrets not found: %s", name, c.path(t.Secrets))
+			}
 		}
 		if p := t.EntryPort; p != 0 {
 			if p < 0 || p > 65535 || ports[p] != "" {

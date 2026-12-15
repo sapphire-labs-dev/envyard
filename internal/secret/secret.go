@@ -62,6 +62,19 @@ func Read(names []string) (Values, error) {
 	if err != nil {
 		return nil, err
 	}
+	return read(names, path, os.Getenv, "Set them as environment variables, or as NAME=value lines in "+path)
+}
+
+// ReadFrom gets them from a file, and from nowhere else.
+func ReadFrom(path string, names []string) (Values, error) {
+	nowhere := func(string) string { return "" }
+	if path == "" {
+		return read(names, os.DevNull, nowhere, "This server has no secrets for this team")
+	}
+	return read(names, path, nowhere, "They go in the file of secrets that the server has for this team")
+}
+
+func read(names []string, path string, env func(string) string, where string) (Values, error) {
 	b, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
@@ -70,7 +83,7 @@ func Read(names []string) (Values, error) {
 	out := Values{}
 	var missing []string
 	for _, n := range names {
-		v := os.Getenv(n)
+		v := env(n)
 		if v == "" {
 			v = file[n]
 		}
@@ -84,8 +97,7 @@ func Read(names []string) (Values, error) {
 		out[n] = v
 	}
 	if len(missing) > 0 {
-		return out, model.Errorf("missing secret(s): %s. Set them as environment variables, or as NAME=value lines in %s",
-			strings.Join(missing, ", "), path)
+		return out, model.Errorf("missing secret(s): %s. %s", strings.Join(missing, ", "), where)
 	}
 	return out, nil
 }

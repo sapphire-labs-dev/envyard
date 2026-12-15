@@ -16,7 +16,6 @@ import (
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 	"github.com/sapphire-labs-dev/envyard/internal/plan"
 	"github.com/sapphire-labs-dev/envyard/internal/runner"
-	"github.com/sapphire-labs-dev/envyard/internal/secret"
 )
 
 // TestOptions configures `test`.
@@ -144,10 +143,10 @@ func (e *Engine) environment(ctx context.Context, lw *model.LoadedWorkspace, flo
 		}
 		used = append(used, fl.Secrets()...)
 	}
-	if e.secrets, err = secret.Read(used); err != nil {
+	if e.secrets, err = e.readSecrets(used); err != nil {
 		return nil, err
 	}
-	env, err := secret.Read(envSecrets(lw, p))
+	env, err := e.readSecrets(envSecrets(lw, p))
 	if err != nil && !opt.SkipDeploy { // without a deploy they are only there to be hidden
 		return nil, err
 	}

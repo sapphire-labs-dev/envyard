@@ -49,8 +49,8 @@ func Dir(repos, service, ref string) string {
 var unsafe = regexp.MustCompile(`[^A-Za-z0-9._-]`)
 
 // Get clones url into dir (or fetches it) and checks out ref: a branch of the remote, a tag or a commit. An empty ref
-// means the remote's default branch. What is wrong but does not stop it goes to warnings.
-func (c *Cache) Get(ctx context.Context, warnings io.Writer, dir, url, ref string) (*Checkout, error) {
+// means the remote's default branch. With noLinks, its symbolic links become files with the name of where they go. What is wrong but does not stop it goes to warnings.
+func (c *Cache) Get(ctx context.Context, warnings io.Writer, dir, url, ref string, noLinks bool) (*Checkout, error) {
 	if strings.HasPrefix(ref, "-") || strings.HasPrefix(url, "-") { // git would read it as an option
 		return nil, model.Errorf("invalid git repository or ref: %s %s", url, ref)
 	}
@@ -90,6 +90,11 @@ func (c *Cache) Get(ctx context.Context, warnings io.Writer, dir, url, ref strin
 	commit, err := resolve(ctx, dir, ref)
 	if err != nil {
 		return nil, model.Errorf("%s: %v", url, err)
+	}
+	if noLinks {
+		if out, err := git(ctx, dir, "config", "core.symlinks", "false"); err != nil {
+			return nil, model.Errorf("%s: %s", dir, out)
+		}
 	}
 	if out, err := git(ctx, dir, "checkout", "--quiet", "--force", "--detach", commit); err != nil {
 		return nil, model.Errorf("cannot check out %s of %s: %s", commit, url, out)

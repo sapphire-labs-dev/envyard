@@ -460,12 +460,23 @@ type LoadedService struct {
 	Manifest *Service
 	Source   string // where it came from: "services/orders", "git <url>@<ref> (<sha>)", "local ../orders"
 	FromPath bool   // Source is a plain workspace path (nothing to report)
+	Repo     string // folder of its clone, which its files cannot leave; "": it has none
 	// Fetch gets a contract that is not in the service, by its id, and returns the file.
 	Fetch func(id string) (string, error)
 }
 
 // Resolve returns an absolute path for a file referenced by the manifest.
-func (s *LoadedService) Resolve(rel string) string { return filepath.Join(s.Dir, rel) }
+// When it leaves the repository of the service, it is one that does not exist: whoever can change a branch must not read
+// the files of who runs it.
+func (s *LoadedService) Resolve(rel string) string {
+	file := filepath.Join(s.Dir, rel)
+	if s.Repo != "" {
+		if in, err := filepath.Rel(s.Repo, file); err != nil || !filepath.IsLocal(in) {
+			return filepath.Join(s.Repo, ".git", "outside of the repository")
+		}
+	}
+	return file
+}
 
 // Contract returns the file of a contract named by the manifest: one of the service, or a fetched one.
 func (s *LoadedService) Contract(ref string) (string, error) {

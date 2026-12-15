@@ -31,7 +31,7 @@ func TestFetchesNewCommits(t *testing.T) {
 	cache := filepath.Join(t.TempDir(), "repos", "svc")
 	url := "file:///" + filepath.ToSlash(remote)
 	var c Cache
-	c1, err := c.Get(t.Context(), t.Output(), cache, url, "")
+	c1, err := c.Get(t.Context(), t.Output(), cache, url, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,12 +41,12 @@ func TestFetchesNewCommits(t *testing.T) {
 
 	os.WriteFile(filepath.Join(remote, "a.txt"), []byte("2"), 0o644)
 	git_(t, remote, "commit", "-q", "-am", "two")
-	c2, _ := c.Get(t.Context(), t.Output(), cache, url, "main") // same process: no fetch yet
+	c2, _ := c.Get(t.Context(), t.Output(), cache, url, "main", false) // same process: no fetch yet
 	if c2.Commit != c1.Commit {
 		t.Fatalf("fetched twice in one run")
 	}
 	c.Refresh()
-	c3, err := c.Get(t.Context(), t.Output(), cache, url, "main")
+	c3, err := c.Get(t.Context(), t.Output(), cache, url, "main", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +57,7 @@ func TestFetchesNewCommits(t *testing.T) {
 
 func TestOptionsAreNotRefs(t *testing.T) {
 	for _, c := range [][2]string{{"--upload-pack=x", ""}, {"https://x.example/r.git", "--output=x"}} {
-		if _, err := (&Cache{}).Get(t.Context(), t.Output(), filepath.Join(t.TempDir(), "r"), c[0], c[1]); err == nil || !strings.Contains(err.Error(), "invalid git repository or ref") {
+		if _, err := (&Cache{}).Get(t.Context(), t.Output(), filepath.Join(t.TempDir(), "r"), c[0], c[1], false); err == nil || !strings.Contains(err.Error(), "invalid git repository or ref") {
 			t.Errorf("%v: %v", c, err)
 		}
 	}

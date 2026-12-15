@@ -93,6 +93,7 @@ type diagView struct {
 // map is still useful with a broken scenario); only an unreadable workspace is an error.
 func (s *Server) loadAll(ctx context.Context, opt load.Options, flows ...string) (*model.LoadedWorkspace, *flowyard.Catalog, *workspaceView, error) {
 	opt.Sources = &s.sources
+	opt.NoLinks = s.cfg.Team != nil && !s.cfg.Team.Builds
 	lw, err := load.WorkspaceWith(ctx, s.cfg.WorkspaceFile, opt)
 	if err != nil {
 		return nil, nil, nil, err

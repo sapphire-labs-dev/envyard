@@ -184,3 +184,54 @@ func TestRefOnPathService(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+// Who can push a branch must not read the files of the machine that runs it.
+func TestAServiceDoesNotLeaveItsRepository(t *testing.T) {
+	ws, repos := gitWorkspace(t)
+	outside := filepath.Join(filepath.Dir(repos), "private.txt")
+	if err := os.WriteFile(outside, []byte("private"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pay := filepath.Join(repos, "payments")
+	run(t, pay, "checkout", "-q", "-b", "leaves")
+	manifest := filepath.Join(pay, "envyard.yaml")
+	b, _ := os.ReadFile(manifest)
+	f, _ := filepath.Rel(filepath.Join(filepath.Dir(ws), ".envyard", "repos", "x"), outside)
+	b = append(b, "\nfiles:\n  /in: "+filepath.ToSlash(f)+"\n"...)
+	if err := os.WriteFile(manifest, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run(t, pay, "commit", "-q", "-am", "reads a file of somebody else")
+	lw, err := load.WorkspaceWith(t.Context(), ws, load.Options{Refs: map[string]string{"payments": "leaves"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(lw.Services["payments"].Resolve(filepath.ToSlash(f))); err == nil {
+		t.Errorf("read %q", got)
+	}
+	if v := load.Validate(lw); v.OK() || !strings.Contains(strings.Join(v.Errors, "\n"), "file not found") {
+		t.Error(v.Errors)
+	}
+}
+
+func TestLinksAreFilesWhenAsked(t *testing.T) {
+	ws, repos := gitWorkspace(t)
+	pay := filepath.Join(repos, "payments")
+	link := filepath.Join(pay, "link.txt")
+	if err := os.WriteFile(link, []byte("../../private.txt"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hash, err := exec.Command("git", "-C", pay, "hash-object", "-w", "link.txt").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	run(t, pay, "update-index", "--add", "--cacheinfo", "120000,"+strings.TrimSpace(string(hash))+",link.txt")
+	run(t, pay, "commit", "-q", "-m", "a link")
+	lw, err := load.WorkspaceWith(t.Context(), ws, load.Options{NoLinks: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, err := os.Lstat(lw.Services["payments"].Resolve("link.txt")); err != nil || !st.Mode().IsRegular() {
+		t.Error(st, err)
+	}
+}

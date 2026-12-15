@@ -93,3 +93,19 @@ func TestWriterHidesValuesCutInTwo(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 }
+
+func TestReadFromOnlyItsFile(t *testing.T) {
+	t.Setenv("OF_THE_SERVER", "server-value")
+	file := filepath.Join(t.TempDir(), "team.env")
+	if err := os.WriteFile(file, []byte("OF_THE_TEAM=team-value\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := ReadFrom(file, []string{"OF_THE_TEAM"}); err != nil || v["OF_THE_TEAM"] != "team-value" {
+		t.Error(err)
+	}
+	for _, f := range []string{file, ""} {
+		if v, err := ReadFrom(f, []string{"OF_THE_SERVER"}); err == nil || len(v) != 0 {
+			t.Errorf("%q: the environment of the server was read", f)
+		}
+	}
+}

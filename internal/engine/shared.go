@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"github.com/sapphire-labs-dev/envyard/internal/model"
+	"github.com/sapphire-labs-dev/envyard/internal/secret"
 )
 
 // Shared is a cluster that many engines of this program use at the same time, each one in a namespace of its own. The
@@ -23,6 +24,14 @@ func (e *Engine) alone(do func() error) error {
 		defer e.Shared.one.Unlock()
 	}
 	return do()
+}
+
+// readSecrets finds them in this machine or, when it is of many people, only in the file that is for this workspace.
+func (e *Engine) readSecrets(names []string) (secret.Values, error) {
+	if e.Shared != nil {
+		return secret.ReadFrom(e.Secrets, names)
+	}
+	return secret.Read(names)
 }
 
 // room makes sure that a deploy fits.

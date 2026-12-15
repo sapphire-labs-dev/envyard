@@ -30,7 +30,8 @@ type Engine struct {
 	What    string                                   // what runs, for who finds the cluster in use
 	NoWait  bool                                     // fail if the cluster is in use, instead of waiting
 
-	Shared *Shared // nil: the cluster is only for this engine
+	Shared  *Shared // nil: the cluster is only for this engine
+	Secrets string  // with Shared: the file with the secrets of this workspace
 
 	cluster func(name string) Cluster // tests have their own; nil: kind
 	docker  Docker                    // the same; nil: the one of this machine
@@ -146,7 +147,7 @@ func (e *Engine) Up(ctx context.Context, lw *model.LoadedWorkspace, p *plan.Plan
 		return "", err
 	}
 	defer release()
-	if e.secrets, err = secret.Read(envSecrets(lw, p)); err != nil {
+	if e.secrets, err = e.readSecrets(envSecrets(lw, p)); err != nil {
 		return "", err
 	}
 	j := e.job(lw, p)
