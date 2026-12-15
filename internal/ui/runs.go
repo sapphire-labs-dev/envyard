@@ -28,6 +28,7 @@ type runRequest struct {
 	Reset      bool              `json:"reset"`
 	SkipBuild  bool              `json:"skipBuild"`
 	SkipDeploy bool              `json:"skipDeploy"`
+	Together   bool              `json:"together"` // every flow in one environment
 }
 
 // Run is one operation started from the UI, kept in memory and in .envyard/runs/<id>.json.

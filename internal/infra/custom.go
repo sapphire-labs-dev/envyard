@@ -11,7 +11,7 @@ type custom struct {
 	spec model.InfraSpec
 }
 
-// Resources are those of the capability, whose only Deployment is the server.
+// Resources are those of the capability, whose first Deployment is the server.
 func (c custom) Resources(databases []string) []k8s.Object {
 	objs := c.Capability.Resources(databases)
 	for _, o := range objs {
@@ -27,6 +27,7 @@ func (c custom) Resources(databases []string) []k8s.Object {
 		if c.spec.Memory != "" {
 			server["resources"] = k8s.Resources(c.spec.Memory, "")
 		}
+		break
 	}
 	return objs
 }

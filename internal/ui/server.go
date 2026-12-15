@@ -424,7 +424,8 @@ func (s *Server) operate(ctx context.Context, run *Run) (err error) {
 		return err
 	}
 
-	res, modes, err := eng.Test(ctx, lw, cat, flows, engine.TestOptions{Plan: popt, Deploy: deploy, SkipDeploy: req.SkipDeploy, Reset: req.Reset})
+	res, modes, err := eng.Test(ctx, lw, cat, flows, engine.TestOptions{Plan: popt, Deploy: deploy, SkipDeploy: req.SkipDeploy, Reset: req.Reset,
+		Together: req.Together && req.Flow == ""})
 	for i := range res.Cases {
 		res.Cases[i].File = relPath(lw.Root(), res.Cases[i].File)
 	}

@@ -32,11 +32,14 @@ export function derive(run, workspace) {
 
   const byName = Object.fromEntries(flows.map((f) => [f.name, f]));
   for (const ev of run.events || []) {
+    // the flows that share an environment are deployed at once
+    const of = request.together && !byName[ev.flow] ? flows : [byName[ev.flow]].filter(Boolean);
+    for (const f of of) {
+      if (ev.type === 'plan') f.plan = ev.plan;
+      else if (ev.type === 'stage') f.stages[ev.stage] = { status: ev.status, msg: ev.msg || '' };
+    }
     const f = byName[ev.flow];
-    if (!f) continue;
-    if (ev.type === 'plan') f.plan = ev.plan;
-    else if (ev.type === 'stage') f.stages[ev.stage] = { status: ev.status, msg: ev.msg || '' };
-    else if (ev.type === 'progress') {
+    if (f && ev.type === 'progress') {
       const p = ev.progress;
       const s = f.scenarios.find((x) => x.key === key(p.File, p.Scenario));
       if (!s) continue;

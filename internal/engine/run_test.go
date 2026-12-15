@@ -177,3 +177,22 @@ func TestAReusedEnvironmentIsCleaned(t *testing.T) {
 		}
 	}
 }
+
+// All the flows in one environment: one deploy, and each flow finds no data of the others.
+func TestFlowsTogether(t *testing.T) {
+	e, m, lw, cat, out := setUp(t)
+	opt := local
+	opt.Together = true
+	res, modes, err := e.Test(t.Context(), lw, cat, []string{"fa", "fb"}, opt)
+	if err != nil || res.Passed != 3 || len(res.Cases) != 3 || res.Cases[2].Flow != "fb" {
+		t.Fatalf("%+v %v\n%s", res, err, out)
+	}
+	calls := m.took()
+	if !inOrder(calls, "apply resources.yaml", "agent /seeded", "agent /http", "agent /reset", "agent /http") ||
+		strings.Count(calls, "apply resources.yaml") != 1 || strings.Contains(calls, "delete namespace") {
+		t.Errorf("calls:\n%s", calls)
+	}
+	if modes["fa"]["b"] == "" || modes["fb"]["a"] == "" {
+		t.Errorf("modes = %v", modes)
+	}
+}

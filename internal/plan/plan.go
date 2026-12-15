@@ -74,6 +74,11 @@ func (p *Plan) Local() []Service {
 	return out
 }
 
+// Real tells whether a service runs for real.
+func (p *Plan) Real(name string) bool {
+	return slices.ContainsFunc(p.Services, func(s Service) bool { return s.Name == name && !s.Mode.IsMock() })
+}
+
 // ForInfra is what a capability has to know of the flow.
 func (p *Plan) ForInfra(lw *model.LoadedWorkspace, capability string) infra.Flow {
 	f := infra.Flow{Contents: p.Infra[capability], Topics: p.Topics}
@@ -270,7 +275,7 @@ func (p *Plan) kafkaMocks(lw *model.LoadedWorkspace, real []string, src Source) 
 		for _, t := range src.MockedTo {
 			if len(lw.MustService(s).Manifest.Publishes(model.Address{Broker: model.Kafka, Name: t})) > 0 {
 				p.Warnings = append(p.Warnings, fmt.Sprintf("a Mock answers on (%s), but %s also runs for real and publishes it: "+
-					"both may answer. Put the scenarios that mock it in another @flow", t, s))
+					"both may answer. Put the scenarios that mock it in another @flow, and run them apart", t, s))
 			}
 		}
 	}

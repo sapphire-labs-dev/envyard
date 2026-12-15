@@ -1,6 +1,9 @@
 package engine
 
 import (
+	"fmt"
+	"strings"
+
 	"github.com/sapphire-labs-dev/envyard/internal/flowyard"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 	"github.com/sapphire-labs-dev/envyard/internal/plan"
@@ -49,6 +52,35 @@ func ViewOf(p *plan.Plan) *PlanView {
 		v.Services[s.Name] = s.Mode.String()
 	}
 	return v
+}
+
+// PlanTogether slices the workspace for flows that share one environment. A service that runs for real in one of them does
+// in all of them.
+func PlanTogether(lw *model.LoadedWorkspace, flows []*flowyard.Flow, opt plan.Options) (*plan.Plan, error) {
+	if len(flows) == 1 {
+		return PlanFor(lw, flows[0], opt)
+	}
+	p, err := PlanFor(lw, flowyard.Together(flows), opt)
+	if err != nil {
+		return nil, err
+	}
+	mocked := map[string][]string{} // service that is real here -> flows that have it mocked when they run alone
+	for _, fl := range flows {
+		alone, err := PlanFor(lw, fl, opt)
+		if err != nil {
+			continue // an option for a service of another flow
+		}
+		for _, s := range alone.Services {
+			if s.Mode.IsMock() && p.Real(s.Name) {
+				mocked[s.Name] = append(mocked[s.Name], fl.Name)
+			}
+		}
+	}
+	for _, s := range model.SortedKeys(mocked) {
+		p.Warnings = append(p.Warnings, fmt.Sprintf("%s is a mock in %s when run alone, but runs for real here: "+
+			"what a Mock line does not answer, the service does", s, strings.Join(mocked[s], ", ")))
+	}
+	return p, nil
 }
 
 // PlanFor slices the workspace for one flow.

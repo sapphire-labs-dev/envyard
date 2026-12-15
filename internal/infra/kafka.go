@@ -16,6 +16,8 @@ const (
 
 	registryPort = 8081
 
+	redpandaImage = "docker.redpanda.com/redpandadata/redpanda:v24.2.7"
+
 	// registryURL is the in-cluster address of the Schema Registry that comes with the Kafka capability.
 	registryURL = "http://kafka:8081"
 )
@@ -44,7 +46,7 @@ func (kafka) Resources([]string) []k8s.Object {
 		"--advertise-kafka-addr", fmt.Sprintf("PLAINTEXT://%s:%d", kafkaHost, kafkaPort),
 		"--schema-registry-addr", fmt.Sprintf("0.0.0.0:%d", registryPort),
 	}
-	c := container(kafkaHost, "docker.redpanda.com/redpandadata/redpanda:v24.2.7", kafkaPort, nil, args, "768Mi")
+	c := container(kafkaHost, redpandaImage, kafkaPort, nil, args, "768Mi")
 	svc := k8s.Service(kafkaHost, "infra", kafkaHost, kafkaPort, kafkaPort, 0)
 	spec := svc["spec"].(k8s.Object)
 	spec["ports"] = append(spec["ports"].([]any),

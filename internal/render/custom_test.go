@@ -38,3 +38,29 @@ func TestTheWorkspaceChoosesTheImage(t *testing.T) {
 		}
 	}
 }
+
+// Another product behind the same name is started in its own way.
+func TestTheImageSaysWhichProductItIs(t *testing.T) {
+	lw := loadAcme(t)
+	for image, want := range map[string]string{
+		"apache/kafka:3.9.1":                          "http://schema-registry:8081",
+		"mirror.acme.com/confluentinc/cp-kafka:7.8.0": "http://schema-registry:8081",
+		"mirror.acme.com/redpanda:v25":                "http://kafka:8081",
+	} {
+		lw.Workspace.Infra = map[string]model.InfraSpec{"kafka": {Image: image}}
+		c, err := infra.In(lw, "kafka")
+		if err != nil {
+			t.Fatal(err)
+		}
+		user, _ := infra.As[infra.AgentUser](c)
+		server := k8s.Pod(c.Resources(nil)[0])["containers"].([]any)[0].(k8s.Object)
+		if got := c.Outputs("", "")["schemaRegistryUrl"]; got != want || user.AgentEnv(infra.Flow{})["SCHEMA_REGISTRY"] != want || server["image"] != image {
+			t.Errorf("%s: registry %s, image %v", image, got, server["image"])
+		}
+	}
+	lw.Workspace.Infra = map[string]model.InfraSpec{"mysql": {Image: "mariadb:11.4"}}
+	c, _ := infra.In(lw, "mysql")
+	if got := c.Outputs("a-b", "")["jdbcUrl"]; got != "jdbc:mariadb://mysql:3306/a_b" {
+		t.Error(got)
+	}
+}

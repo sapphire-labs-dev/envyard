@@ -14,7 +14,7 @@ import (
 func testCmd() *cobra.Command {
 	var f planFlags
 	var deploy engine.DeployOptions
-	var skipDeploy, reset, keepData bool
+	var skipDeploy, reset, keepData, together bool
 	var scenarios []string
 	var junit, reportFile string
 	c := &cobra.Command{
@@ -23,6 +23,7 @@ func testCmd() *cobra.Command {
 		Example: `  envyard test                                   every flow
   envyard test --flow checkout --local orders
   envyard test --scenario "payment is refused"   one scenario (also file.flowyard:42)
+  envyard test --together                        one environment for every flow
   envyard test --skip-deploy --reset             reuse what 'up' deployed
   envyard test --junit out/junit.xml --report out/report.html`,
 		Short: "Deploy each @flow and run its scenarios: trigger the When, verify every Then",
@@ -48,7 +49,7 @@ func testCmd() *cobra.Command {
 				names = []string{f.flow}
 			}
 
-			opt := engine.TestOptions{Plan: f.options(), Deploy: deploy, SkipDeploy: skipDeploy, Reset: reset, KeepData: keepData}
+			opt := engine.TestOptions{Plan: f.options(), Deploy: deploy, SkipDeploy: skipDeploy, Reset: reset, KeepData: keepData, Together: together}
 			if len(scenarios) > 0 {
 				if opt.Only, err = cat.Select(scenarios); err != nil {
 					return err
@@ -96,6 +97,8 @@ func testCmd() *cobra.Command {
 	c.Flags().BoolVar(&skipDeploy, "skip-deploy", false, "run against what is already deployed (after 'up')")
 	c.Flags().BoolVar(&reset, "reset", false, "reset state before every scenario (as if each had @reset)")
 	c.Flags().BoolVar(&keepData, "keep-data", false, "when the environment is already up, keep the data of other runs (default: clean it once)")
+	c.Flags().BoolVar(&together, "together", false, togetherHelp)
+	c.MarkFlagsMutuallyExclusive("flow", "together")
 	c.Flags().StringVar(&junit, "junit", "", "write a JUnit XML report to this file")
 	c.Flags().StringVar(&reportFile, "report", "", "write an HTML report (sequence diagram per scenario) to this file")
 	return c

@@ -125,7 +125,7 @@ func In(lw *model.LoadedWorkspace, name string) (Capability, error) {
 	spec, ok := lw.Workspace.Infra[name]
 	if c, builtin := all[name]; builtin {
 		if ok {
-			return custom{c, spec}, nil
+			return custom{variant(c, spec.Image), spec}, nil
 		}
 		return c, nil
 	}

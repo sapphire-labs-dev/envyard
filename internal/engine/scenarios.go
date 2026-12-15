@@ -27,11 +27,13 @@ type TestOptions struct {
 	Reset      bool               // reset before every scenario
 	KeepData   bool               // leave what other runs left, when the environment is reused
 	Only       flowyard.Selection // nil: every scenario
+	Together   bool               // all the flows in one environment
 }
 
-// Test deploys each flow and runs its scenarios, one flow at a time. A flow that cannot be planned, deployed or
-// reached counts as failed (all its scenarios) and the next one runs; only a cluster that does not come up stops
-// everything, or ctx: then the result has what had finished by then. Modes (flow -> service -> mode) feed the reports.
+// Test deploys each flow and runs its scenarios, one flow at a time, or all of them in one environment (Together). A flow
+// that cannot be planned, deployed or reached counts as failed (all its scenarios) and the next one runs; only a cluster
+// that does not come up stops everything, or ctx: then the result has what had finished by then. Modes
+// (flow -> service -> mode) feed the reports.
 func (e *Engine) Test(ctx context.Context, lw *model.LoadedWorkspace, cat *flowyard.Catalog, flows []string, opt TestOptions) (runner.Result, map[string]map[string]string, error) {
 	total := runner.Result{}
 	modes := map[string]map[string]string{}
@@ -40,33 +42,79 @@ func (e *Engine) Test(ctx context.Context, lw *model.LoadedWorkspace, cat *flowy
 		return total, modes, err
 	}
 	defer release()
+
+	// each environment has one flow, or all of those without errors
+	var environments [][]*flowyard.Flow
+	var all []*flowyard.Flow
 	for _, name := range flows {
-		fl, known := cat.Flows[name]
-		if !known {
-			_, err := cat.Get(name)
+		fl, err := cat.Get(name)
+		if err != nil && cat.Flows[name] == nil {
 			return total, modes, err
 		}
-		res, err := e.testFlow(ctx, lw, cat, name, opt, modes)
-		if ctx.Err() != nil {
-			total.Add(res)
-			e.hiding.Flush()
-			return total, modes, ErrCancelled
+		switch {
+		case err != nil:
+			total.Add(e.notRun(opt.of(cat.Flows[name]), err))
+		case opt.Together:
+			all = append(all, fl)
+		default:
+			environments = append(environments, []*flowyard.Flow{fl})
 		}
-		var down clusterError
-		if !errors.As(err, &down) {
-			err = e.hide(err)
-		}
-		if err != nil {
-			fmt.Fprintf(e.out(), "\nerror: flow '%s' did not run: %v\n", name, err)
-			res = e.notRun(opt.of(fl), err)
-		}
-		total.Add(res)
+	}
+	if len(all) > 0 {
+		environments = append(environments, all)
+	}
+
+	for _, flows := range environments {
+		err := e.testIn(ctx, lw, flows, opt, modes, &total)
 		e.hiding.Flush()
-		if errors.As(err, &down) {
+		if err != nil {
 			return total, modes, err
 		}
 	}
 	return total, modes, nil
+}
+
+// testIn runs flows in one environment. Its error is of what stops everything.
+func (e *Engine) testIn(ctx context.Context, lw *model.LoadedWorkspace, flows []*flowyard.Flow, opt TestOptions,
+	modes map[string]map[string]string, total *runner.Result) error {
+	failed := func(fl *flowyard.Flow, err error) {
+		err = e.hide(err)
+		fmt.Fprintf(e.out(), "\nerror: flow '%s' did not run: %v\n", fl.Name, err)
+		total.Add(e.notRun(opt.of(fl), err))
+	}
+	j, err := e.environment(ctx, lw, flows, opt, modes)
+	if ctx.Err() != nil {
+		return ErrCancelled
+	}
+	if err != nil {
+		for _, fl := range flows {
+			failed(fl, err)
+		}
+		var down clusterError
+		if errors.As(err, &down) {
+			return err
+		}
+		return nil
+	}
+	for _, fl := range flows {
+		e.emit(Event{Type: "stage", Flow: fl.Name, Stage: StageRun, Status: runner.Running})
+		res, err := j.run(ctx, opt.of(fl), opt)
+		j.fresh = false
+		bad := ended(ctx, err)
+		if bad == nil && res.Failed > 0 {
+			bad = fmt.Errorf("%d scenario(s) failed", res.Failed)
+		}
+		e.done(fl.Name, StageRun, bad)
+		if err != nil && ctx.Err() == nil {
+			failed(fl, err)
+			continue
+		}
+		total.Add(res)
+		if ctx.Err() != nil {
+			return ErrCancelled
+		}
+	}
+	return nil
 }
 
 // of is the part of a flow that runs.
@@ -77,49 +125,44 @@ func (o TestOptions) of(fl *flowyard.Flow) *flowyard.Flow {
 	return fl.Only(o.Only)
 }
 
-func (e *Engine) testFlow(ctx context.Context, lw *model.LoadedWorkspace, cat *flowyard.Catalog, name string, opt TestOptions,
-	modes map[string]map[string]string) (runner.Result, error) {
-	fl, err := cat.Get(name) // refuses flows with errors
+// environment plans what the flows need and deploys it, unless it is there.
+func (e *Engine) environment(ctx context.Context, lw *model.LoadedWorkspace, flows []*flowyard.Flow, opt TestOptions,
+	modes map[string]map[string]string) (*job, error) {
+	p, err := PlanTogether(lw, flows, opt.Plan)
 	if err != nil {
-		return runner.Result{}, err
-	}
-	p, err := PlanFor(lw, fl, opt.Plan)
-	if err != nil {
-		return runner.Result{}, err
+		return nil, err
 	}
 	if e.OnPlan != nil {
 		e.OnPlan(lw, p)
 	}
-	e.emit(Event{Type: "plan", Flow: fl.Name, Plan: ViewOf(p)})
-	modes[fl.Name] = map[string]string{}
-	for _, s := range p.Services {
-		modes[fl.Name][s.Name] = strings.Replace(s.Mode.String(), " (OpenAPI)", "", 1)
+	e.emit(Event{Type: "plan", Flow: p.Flow, Plan: ViewOf(p)})
+	var used []string
+	for _, fl := range flows {
+		modes[fl.Name] = map[string]string{}
+		for _, s := range p.Services {
+			modes[fl.Name][s.Name] = strings.Replace(s.Mode.String(), " (OpenAPI)", "", 1)
+		}
+		used = append(used, fl.Secrets()...)
 	}
-	if e.secrets, err = secret.Read(fl.Secrets()); err != nil {
-		return runner.Result{}, err
+	if e.secrets, err = secret.Read(used); err != nil {
+		return nil, err
 	}
 	env, err := secret.Read(envSecrets(lw, p))
 	if err != nil && !opt.SkipDeploy { // without a deploy they are only there to be hidden
-		return runner.Result{}, err
+		return nil, err
 	}
 	maps.Copy(e.secrets, env)
 	j := e.job(lw, p)
-	if !opt.SkipDeploy {
-		if _, err := j.deploy(ctx, opt.Deploy); err != nil {
-			if flow, _ := j.cl.Active(ctx); flow == p.Flow {
-				j.saveLogs(ctx)
-			}
-			return runner.Result{}, err
+	if opt.SkipDeploy {
+		return j, nil
+	}
+	if _, err := j.deploy(ctx, opt.Deploy); err != nil {
+		if flow, _ := j.cl.Active(ctx); flow == p.Flow {
+			j.saveLogs(ctx)
 		}
+		return nil, err
 	}
-	e.emit(Event{Type: "stage", Flow: fl.Name, Stage: StageRun, Status: runner.Running})
-	res, err := j.run(ctx, opt.of(fl), opt)
-	failed := ended(ctx, err)
-	if failed == nil && res.Failed > 0 {
-		failed = fmt.Errorf("%d scenario(s) failed", res.Failed)
-	}
-	e.done(fl.Name, StageRun, failed)
-	return res, err
+	return j, nil
 }
 
 // notRun is the result of a flow whose scenarios could not run: all of them failed, for the same reason.
@@ -195,7 +238,7 @@ func (j *job) runner(agent *runner.AgentClient, reset bool) (*runner.Runner, err
 	r := &runner.Runner{LW: j.lw, Agent: agent, Out: j.out(), ResetAll: reset, Reset: clean,
 		Progress: func(pr runner.Progress) {
 			pr.Msg = j.secrets.Hide(pr.Msg)
-			j.emit(Event{Type: "progress", Flow: j.p.Flow, Progress: &pr})
+			j.emit(Event{Type: "progress", Flow: pr.Flow, Progress: &pr})
 		}}
 	for _, s := range j.p.Services {
 		if j.lw.MustService(s.Name).Manifest.Worker {

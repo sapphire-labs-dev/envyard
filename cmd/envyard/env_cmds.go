@@ -28,7 +28,11 @@ type planFlags struct {
 	with  []string
 	mock  []string
 	tag   []string
+
+	together bool // every flow, in one environment
 }
+
+const togetherHelp = "run every flow in one environment, with all that they need: one deploy instead of one per flow, but more services at once"
 
 // noWait is --no-wait.
 var noWait bool
@@ -71,12 +75,14 @@ func (f *planFlags) useWorkingCopies() {
 }
 
 func (f *planFlags) register(c *cobra.Command) {
-	c.Flags().StringVarP(&f.flow, "flow", "f", "", "the @flow('name') of the .flowyard scenarios to run (required)")
+	c.Flags().StringVarP(&f.flow, "flow", "f", "", "the @flow('name') of the .flowyard scenarios to run")
 	c.Flags().StringSliceVar(&f.local, "local", nil, localHelp)
 	c.Flags().StringSliceVar(&f.with, "with", nil, "also run these services for real")
 	c.Flags().StringSliceVar(&f.mock, "mock", nil, "force these services to be mocked")
 	c.Flags().StringSliceVar(&f.tag, "tag", nil, tagHelp)
-	_ = c.MarkFlagRequired("flow")
+	c.Flags().BoolVar(&f.together, "together", false, togetherHelp)
+	c.MarkFlagsMutuallyExclusive("flow", "together")
+	c.MarkFlagsOneRequired("flow", "together")
 }
 
 // makePlan loads the workspace, finds the @flow in the .flowyard files (args, default: workspace dir) and slices.
@@ -89,15 +95,29 @@ func (f *planFlags) makePlan(ctx context.Context, args []string) (*model.LoadedW
 	if len(args) == 0 {
 		args = []string{lw.Root()}
 	}
-	cat, err := flowyard.Load(lw, args, rel, f.flow)
+	var names []string
+	if !f.together {
+		names = []string{f.flow}
+	}
+	cat, err := flowyard.Load(lw, args, rel, names...)
 	if err != nil {
 		return nil, nil, err
 	}
-	fl, err := cat.Get(f.flow)
-	if err != nil {
-		return nil, nil, err
+	if f.together {
+		names = cat.Names()
 	}
-	p, err := engine.PlanFor(lw, fl, f.options())
+	var flows []*flowyard.Flow
+	for _, name := range names {
+		fl, err := cat.Get(name)
+		if err != nil {
+			return nil, nil, err
+		}
+		flows = append(flows, fl)
+	}
+	if len(flows) == 0 {
+		return nil, nil, model.Errorf("no %s files found in %s", flowyard.Extension, strings.Join(args, ", "))
+	}
+	p, err := engine.PlanTogether(lw, flows, f.options())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -134,7 +154,7 @@ func validateCmd() *cobra.Command {
 func planCmd() *cobra.Command {
 	var f planFlags
 	c := &cobra.Command{
-		Use:     "plan --flow <name> " + flowArgs,
+		Use:     "plan (--flow <name> | --together) " + flowArgs,
 		GroupID: groupInspect,
 		Example: `  envyard plan --flow checkout
   envyard plan --flow orders --with payments`,
@@ -211,7 +231,7 @@ func renderCmd() *cobra.Command {
 	var f planFlags
 	var output string
 	c := &cobra.Command{
-		Use:     "render --flow <name> " + flowArgs,
+		Use:     "render (--flow <name> | --together) " + flowArgs,
 		GroupID: groupInspect,
 		Short:   "Write the Kubernetes manifests for a flow (no cluster needed)",
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -254,7 +274,7 @@ func upCmd() *cobra.Command {
 	var f planFlags
 	var opt engine.DeployOptions
 	c := &cobra.Command{
-		Use:     "up --flow <name> " + flowArgs,
+		Use:     "up (--flow <name> | --together) " + flowArgs,
 		GroupID: groupRun,
 		Example: `  envyard up --flow checkout --local orders
   envyard up --flow checkout --local orders=../orders   # your working copy`,

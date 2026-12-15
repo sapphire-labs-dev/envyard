@@ -17,6 +17,18 @@ type Flow struct {
 	Files []*File
 }
 
+// TogetherName is the flow that all the others make when they share one environment.
+const TogetherName = "together"
+
+// Together is a flow with everything that some flows have.
+func Together(flows []*Flow) *Flow {
+	out := &Flow{Name: TogetherName}
+	for _, fl := range flows {
+		out.Files = append(out.Files, fl.Files...)
+	}
+	return out
+}
+
 // Scenarios counts the scenarios across files.
 func (fl *Flow) Scenarios() int {
 	n := 0
