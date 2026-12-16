@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/sapphire-labs-dev/envyard/internal/jsonmatch"
 )
 
 // Instructions about what is inside a service or its infrastructure: Redis, metrics and endpoints; and those that make a
@@ -212,26 +214,77 @@ func readRestart(st *Step, m []string) (string, error) {
 	return m[1], nil
 }
 
+// word takes a word from the start of a text.
+func word(text, w string) (rest string, ok bool) {
+	text = strings.TrimSpace(text)
+	rest, ok = strings.CutPrefix(text, w)
+	if !ok || rest == "" || !strings.ContainsRune(" \t\n", rune(rest[0])) {
+		return text, false
+	}
+	return strings.TrimSpace(rest), true
+}
+
+// readRaw reads the text of "with raw": what goes out as it is.
+func readRaw(st *Step, text string) error {
+	send := st.Role == Action && (st.Kind == HTTPRequest || st.Kind == MessageInput || st.Kind == HTTPMock || st.Kind == Fault)
+	if !send {
+		return errors.New("'raw' is for the requests and messages that Envyard sends, and the answers of Mock and Fault")
+	}
+	v, err := decodeJSON(text)
+	s, ok := v.(string)
+	if err != nil || !ok {
+		return errors.New("after 'raw' goes a text between double quotes; bytes that are not text are \"base64:...\"")
+	}
+	st.Body, st.HasBody, st.Raw = s, true, true
+	if _, err := st.RawBytes(); err != nil {
+		return fmt.Errorf("invalid base64 after 'raw': %w", err)
+	}
+	return nil
+}
+
 var fromVar = regexp.MustCompile(`^\$([A-Za-z_][A-Za-z0-9_]*)(?:\s+|$)`)
 
 // readBody reads what comes after "with": a JSON value or, in an action, a variable with changes:
 // $order and {"id": "2"} without ("debug", "customer.email").
 func readBody(st *Step, body string) error {
 	body = strings.TrimSpace(body)
+	if text, ok := word(body, "raw"); ok {
+		return readRaw(st, text)
+	}
+	rest, exactly := word(body, "exactly")
+	if exactly {
+		body = rest
+	}
+	errExactly := errors.New("'exactly' compares: it is for what a Then or a Wait until looks at")
+	if exactly && st.Role == Action {
+		return errExactly
+	}
 	m := fromVar.FindStringSubmatch(body)
 	if m == nil {
 		v, err := decodeJSON(body)
+		if err != nil && insideExactly.MatchString(body) {
+			return errors.New(`inside the JSON, 'exactly' is a field: { "$exactly": {...} }`)
+		}
 		if err != nil {
 			return fmt.Errorf("invalid JSON after 'with': %w", err)
 		}
+		if st.Role == Action && jsonmatch.HasExactly(v) {
+			return errExactly
+		}
 		st.Body, st.HasBody = v, true
+		if exactly {
+			switch v.(type) { // anything else has no fields to compare
+			case map[string]any, []any:
+				st.Body = map[string]any{jsonmatch.Exactly: v}
+			}
+		}
 		return nil
 	}
 	if st.Role == Expectation {
 		return fmt.Errorf("to compare with a variable, write it as a JSON string: \"$%s\"", m[1])
 	}
 	st.From, st.HasBody = m[1], true
-	rest := strings.TrimSpace(body[len(m[0]):])
+	rest = strings.TrimSpace(body[len(m[0]):])
 	if after, ok := strings.CutPrefix(rest, "and"); ok {
 		dec := json.NewDecoder(strings.NewReader(after))
 		dec.UseNumber()
@@ -254,3 +307,6 @@ func readBody(st *Step, body string) error {
 	}
 	return nil
 }
+
+// insideExactly is "prices": exactly {...}, which is not JSON.
+var insideExactly = regexp.MustCompile(`:\s*exactly\s*[{\[]`)

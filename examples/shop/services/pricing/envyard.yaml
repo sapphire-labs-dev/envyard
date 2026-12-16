@@ -1,0 +1,40 @@
+apiVersion: envyard.io/v1alpha1
+kind: Service
+name: pricing
+
+image:
+  # repository: ghcr.io/acme/pricing  # its published image, for who does not build it
+  build: { type: jib }  # pom.xml. Envyard brings jib: the project does not need to have it
+
+port: 8080  # the default of Spring Boot
+health: /actuator/health  # actuator
+resources: { memory: 768Mi }
+
+env:
+  JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=75 -XX:+UseSerialGC -XX:TieredStopAtLevel=1"
+
+provides:
+  http:
+    openapi: api/openapi.yaml
+  events:
+    - topic: order-priced  # PricingApplication.java:48
+      asyncapi: api/asyncapi.yaml
+
+consumes:
+  - topic: product-changed  # PricingApplication.java:47
+  - topic: order-placed  # PricingApplication.java:48
+
+requires:
+  infra:
+    kafka:  # a dependency of the project
+      env:
+        SPRING_KAFKA_BOOTSTRAPSERVERS: "{{bootstrapServers}}"
+        SPRING_KAFKA_STREAMS_PROPERTIES_COMMIT_INTERVAL_MS: "200"
+    redis:  # a dependency of the project
+      env:
+        SPRING_DATA_REDIS_HOST: "{{host}}"
+        SPRING_DATA_REDIS_PORT: "{{port}}"
+  services:
+    supplier:
+      env:
+        SUPPLIER_URL: "{{url}}"

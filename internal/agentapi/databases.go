@@ -9,7 +9,7 @@ type SQLRequest struct {
 	URL    string `json:"url"` // postgres://, mysql:// or crate://user:pass@host:port/db
 	SQL    string `json:"sql"`
 	Query  bool   `json:"query"`
-	Script bool   `json:"script,omitempty"` // many statements, separated by semicolons; not for MySQL
+	Script bool   `json:"script,omitempty"` // many statements, separated by semicolons; MySQL always takes them
 }
 
 // SQLResult holds the rows of a query (column -> value) or the affected row count.

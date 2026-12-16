@@ -44,7 +44,7 @@ func joinJSON(text string, rest []source) (string, int) {
 	return buf.String(), n
 }
 
-var continuationRe = regexp.MustCompile(`^\s*(headers\s+\{|with\s+[\[{"$]|and\s+\{|without\s+\(|as\s+\$|outputs\s+to\s+\()`)
+var continuationRe = regexp.MustCompile(`^\s*(headers\s+\{|with\s+[\[{"$]|with\s+(?:raw|exactly)\s|and\s+\{|without\s+\(|as\s+\$|outputs\s+to\s+\()`)
 
 // firstWord returns where the first of the words starts, outside JSON and quoted strings, or -1.
 func firstWord(s string, words ...string) int {

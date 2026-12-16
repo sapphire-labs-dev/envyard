@@ -47,12 +47,16 @@ func Parse(file, content string) (*File, []Diagnostic) {
 	return p.f, distinct(p.diags)
 }
 
-// distinct leaves one of each: the rows of a table repeat the problems of their scenario.
+// distinct leaves one of each. What more than one row of a table has is of the whole scenario.
 func distinct(diags []Diagnostic) []Diagnostic {
 	var out []Diagnostic
 	for _, d := range diags {
-		if !slices.Contains(out, d) {
+		i := slices.IndexFunc(out, func(o Diagnostic) bool { return o.Line == d.Line && o.Warning == d.Warning && o.Msg == d.Msg })
+		switch {
+		case i < 0:
 			out = append(out, d)
+		case out[i].row != d.row:
+			out[i].row = 0
 		}
 	}
 	return out
@@ -77,11 +81,19 @@ type parser struct {
 }
 
 func (p *parser) errAt(line int, format string, a ...any) {
-	p.diags = append(p.diags, Diagnostic{File: p.f.Path, Line: line, Msg: fmt.Sprintf(format, a...)})
+	p.diags = append(p.diags, Diagnostic{File: p.f.Path, Line: line, row: p.row(), Msg: fmt.Sprintf(format, a...)})
 }
 
 func (p *parser) warnAt(line int, format string, a ...any) {
-	p.diags = append(p.diags, Diagnostic{File: p.f.Path, Line: line, Warning: true, Msg: fmt.Sprintf(format, a...)})
+	p.diags = append(p.diags, Diagnostic{File: p.f.Path, Line: line, row: p.row(), Warning: true, Msg: fmt.Sprintf(format, a...)})
+}
+
+// row is the one of the scenario that is being read.
+func (p *parser) row() int {
+	if p.cur == nil {
+		return 0
+	}
+	return p.cur.Row
 }
 
 func (p *parser) lines(lines []source) {
@@ -181,15 +193,20 @@ func (p *parser) instruction(line int, text string, next []source) int {
 		return more
 	}
 	asWritten := strings.TrimSpace(keyword + " " + instr)
-	negated := false
+	negated, still := false, false
 	if keyword == "Then" {
 		if after, ok := strings.CutPrefix(instr, "not "); ok {
 			negated, instr = true, strings.TrimSpace(after)
+		} else if after, ok := strings.CutPrefix(instr, "still "); ok {
+			still, instr = true, strings.TrimSpace(after)
 		}
 	}
 	st, err := parseInstruction(instr, role, line)
 	if err == nil {
 		err = fits(&st, keyword, negated, p.sec)
+	}
+	if err == nil && still {
+		err = lasts(&st)
 	}
 	if err != nil {
 		p.errAt(line, "%v", err)
@@ -198,6 +215,9 @@ func (p *parser) instruction(line int, text string, next []source) int {
 	}
 	if st.File != "" {
 		st.File = filepath.Join(filepath.Dir(p.f.Path), st.File)
+		if err := st.load(); err != nil {
+			p.errAt(line, "%v", err)
+		}
 	}
 	st.Text = asWritten
 	add(st)
@@ -232,6 +252,49 @@ func fits(st *Step, keyword string, negated bool, sec section) error {
 	if st.Negated = negated; negated {
 		st.Min, st.Max = 0, 0
 	}
+	return nil
+}
+
+// lasts makes a check one that has to be true until the flow is over.
+func lasts(st *Step) error {
+	switch st.Kind {
+	case RedisKey, SQLQuery, MongoQuery, HTTPPoll:
+	default:
+		return errors.New("'Then still' looks at what is there: a database, a Redis key or an HTTP GET; for calls and messages, use 'exactly 1 times'")
+	}
+	if st.As != "" {
+		return errors.New("'Then still' has nothing to keep in a variable")
+	}
+	st.Still = true
+	return nil
+}
+
+// maxFile is the biggest file that a line can have with 'from', but for S3.
+const maxFile = 5 << 20
+
+// load reads the JSON or the SQL of the file of a step. What goes to S3 is read when it is sent.
+func (st *Step) load() error {
+	if st.Kind == S3Input {
+		return nil
+	}
+	if info, err := os.Stat(st.File); err != nil || info.IsDir() {
+		return fmt.Errorf("file not found: %s", st.File)
+	} else if info.Size() > maxFile {
+		return fmt.Errorf("%s has %d MB: the limit is %d MB", st.File, info.Size()>>20, maxFile>>20)
+	}
+	b, err := os.ReadFile(st.File)
+	if err != nil {
+		return err
+	}
+	text := strings.TrimPrefix(string(b), "\ufeff")
+	if st.Script {
+		st.SQL = text
+		return nil
+	}
+	if st.Body, err = decodeJSON(text); err != nil {
+		return fmt.Errorf("%s is not JSON: %w", st.File, err)
+	}
+	st.HasBody = true
 	return nil
 }
 

@@ -49,11 +49,14 @@
     }
   }
 
-  // the scenarios that failed here, with the same options, on what is deployed if it still is
-  async function rerun() {
-    const scenarios = run.report.Flows.flatMap((f) => f.Cases.filter((c) => !c.OK).map((c) => `${c.File}:${c.Line}`));
+  // working copies (--local a=../a) are only known to the command line
+  const again = $derived(run && run.request.kind === 'test' && !live && !run.request.local?.some((l) => l.includes('=')));
+
+  // the scenarios that failed here, with the same options
+  const rerun = () => start({ scenarios: run.report.Flows.flatMap((f) => f.Cases.filter((c) => !c.OK).map((c) => `${c.File}:${c.Line}`)) });
+  async function start(options) {
     try {
-      const started = await post('api/runs', { ...run.request, scenarios, failed: false });
+      const started = await post('api/runs', { ...run.request, failed: false, ...options });
       onrerun ? onrerun(started.id) : (id = started.id);
     } catch (e) { error = e.message; }
   }
@@ -82,7 +85,7 @@
           <span class="dot {run.status}"></span>{status[run.status]}</span>
         {#if live}
           <button class="btn danger cancel" disabled={cancelling} onclick={cancel}>{cancelling ? 'Cancelling…' : 'Cancel'}</button>
-        {:else if run.request.kind === 'test' && run.failed && run.report && !run.request.local?.some((l) => l.includes('='))}
+        {:else if again && run.failed && run.report}
           <button class="btn cancel" onclick={rerun}>Run the failed ones again</button>
         {/if}
       </div>
@@ -105,7 +108,8 @@
       {#if tab === 'pipeline'}
         <Pipeline {flows} />
       {:else if tab === 'report' && run.report}
-        <div class="scroll full"><ReportView report={run.report} runId={run.id} /></div>
+        <div class="scroll full"><ReportView report={run.report} runId={run.id}
+          onrun={again ? (flow, c) => start({ flow, scenarios: [`${c.File}:${c.Line}`] }) : null} /></div>
       {:else}
         <pre class="log scroll full" bind:this={logEl}>{log || run.log || '(no output yet)'}</pre>
       {/if}

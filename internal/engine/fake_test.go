@@ -140,9 +140,12 @@ func (m *machine) Build(_ context.Context, out io.Writer, s *model.LoadedService
 func (m *machine) BuildRuntime(context.Context, string) (string, error) {
 	return "runtime:1", m.do("build runtime")
 }
-func (m *machine) EnsureRegistry(context.Context, int) error { return m.do("registry") }
-func (m *machine) RegistryHas(context.Context, string) bool  { return false }
+func (m *machine) EnsureRegistry(context.Context, int) error          { return m.do("registry") }
+func (m *machine) RegistryHas(context.Context, string) (string, bool) { return "", false }
 func (m *machine) Ask(_ context.Context, image string) (execx.ImageStatus, string) {
+	if m.missing[image] == execx.ImageFound {
+		return execx.ImageFound, m.ids["published "+image]
+	}
 	return m.missing[image], ""
 }
 func (m *machine) Logins([]string) (map[string]execx.Login, error) {

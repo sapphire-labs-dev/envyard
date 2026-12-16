@@ -1,0 +1,8 @@
+spring:
+  application:
+    name: alerts
+  kafka:
+    bootstrap-servers: localhost:9092
+    consumer:
+      group-id: alerts
+      auto-offset-reset: earliest

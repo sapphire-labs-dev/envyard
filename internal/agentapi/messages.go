@@ -34,7 +34,8 @@ type SchemaFile struct {
 type ProduceAction struct {
 	Topic   string            `json:"topic"`
 	Headers map[string]string `json:"headers,omitempty"` // see headerText
-	Value   json.RawMessage   `json:"value"`
+	Value   json.RawMessage   `json:"value,omitempty"`
+	Raw     []byte            `json:"raw,omitzero"` // the bytes to send, instead of Value and Schema
 	// Schema is what to encode Value with; nil: it is sent as JSON.
 	Schema *Schema `json:"schema,omitempty"`
 }

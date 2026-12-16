@@ -1,7 +1,7 @@
 <script>
   // Start an operation (test, up, down) and follow it.
   import RunDetail from './RunDetail.svelte';
-  import { post } from '../lib/api.js';
+  import { get, post } from '../lib/api.js';
 
   let { workspace, cluster, info = {}, current = $bindable(), onchange } = $props();
 
@@ -37,6 +37,20 @@
       if (k !== undefined) out[k.trim()] = v.trim();
     }
     return out;
+  }
+
+  // the versions of one service, to choose from
+  let picked = $state('');
+  let tags = $state(null);
+  $effect(() => {
+    const svc = picked;
+    tags = null;
+    if (svc) get(`api/tags?service=${encodeURIComponent(svc)}`).then((t) => { if (svc === picked) tags = t; }).catch((e) => (tags = { tags: [], problem: e.message }));
+  });
+  function choose(t) {
+    if (!t) return;
+    const others = tag.split(',').map((s) => s.trim()).filter((s) => s && !s.startsWith(`${picked}=`));
+    tag = [...others, `${picked}=${t}`].join(', ');
   }
 
   async function start() {
@@ -88,6 +102,19 @@
       <label class="field"><span class="label">Image tag</span>
         <input class="input" bind:value={tag} placeholder="payments=1.4.2" />
       </label>
+      {#if !info.user}<div class="pick">
+        <select class="input" bind:value={picked} aria-label="Service whose versions to list">
+          <option value="">List the versions of…</option>
+          {#each workspace.services.filter((s) => s.image) as s}<option value={s.name}>{s.name}</option>{/each}
+        </select>
+        {#if picked}
+          <select class="input" disabled={!tags?.tags.length} onchange={(e) => choose(e.target.value)} aria-label="Version">
+            <option value="">{!tags ? 'Looking…' : tags.tags.length ? 'Choose a version…' : 'None found'}</option>
+            {#each tags?.tags || [] as t}<option>{t}</option>{/each}
+          </select>
+          {#if tags?.problem}<span class="hint">{tags.problem}</span>{/if}
+        {/if}
+      </div>{/if}
     {/if}
 
     {#if kind === 'test' || kind === 'up'}
@@ -131,6 +158,7 @@
   .form { border-right: 1px solid var(--line); padding: 22px 24px; display: flex; flex-direction: column; gap: 20px; }
   .sub { color: var(--muted); margin: 2px 0 0; font-size: 13px; }
   .field { display: flex; flex-direction: column; gap: 7px; }
+  .pick { display: flex; flex-direction: column; gap: 7px; margin-top: -10px; }
   .hint { font-size: 12px; color: var(--faint); }
   .seg { display: grid; grid-template-columns: repeat(3, 1fr); border: 1px solid var(--line); border-radius: 9px; padding: 3px; }
   .seg button { background: none; border: 0; height: 28px; border-radius: 6px; color: var(--muted); font-size: 12.5px; font-weight: 500; }

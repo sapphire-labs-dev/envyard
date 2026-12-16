@@ -1,0 +1,37 @@
+openapi: 3.0.3
+info: { title: pricing, version: 0.0.1 }
+paths:
+  /quotes:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sku, quantity]
+              properties:
+                sku: { type: string }
+                quantity: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: the quote
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sku, total, available]
+                properties:
+                  sku: { type: string }
+                  total: { type: number }
+                  available: { type: boolean }
+        "400": { description: a field is missing, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "404": { description: there is no price, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "502": { description: the supplier is wrong, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+components:
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }

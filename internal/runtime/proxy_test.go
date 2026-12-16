@@ -255,3 +255,27 @@ func TestProxyRecordsCompressedBodies(t *testing.T) {
 		t.Errorf("%+v", p.records)
 	}
 }
+
+// What is not text is recorded in base64: JSON would lose its bytes.
+func TestProxyKeepsBytes(t *testing.T) {
+	bin := "\x00\xff\x01"
+	p, url := front(t, func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, bin) })
+	p.stubs = []agentapi.Stub{{Method: "POST", Path: "/raw", Status: 200, Raw: []byte(bin), Headers: map[string]string{"Content-Type": "application/x-protobuf"}}}
+	for _, path := range []string{"/real", "/raw"} {
+		resp, err := http.Post(url+path, "application/octet-stream", strings.NewReader(bin))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b, _ := io.ReadAll(resp.Body); string(b) != bin {
+			t.Errorf("%s answered %q", path, b)
+		}
+	}
+	for _, r := range p.records {
+		if r.RequestBody != "base64:AP8B" || r.ResponseBody != "base64:AP8B" {
+			t.Errorf("record = %+v", r)
+		}
+	}
+	if got := truncate([]byte(strings.Repeat("a", maxBody-1) + "é")); len(got) != maxBody-1 {
+		t.Errorf("a cut character: %d bytes, %q", len(got), got[:20])
+	}
+}

@@ -316,6 +316,7 @@ func (c *AgentClient) Seeded(databases []string) (map[string][]string, error) {
 }
 
 // Reset cleans databases, Redis and Kafka consumer lag.
-func (c *AgentClient) Reset(req agentapi.ResetRequest) error {
-	return c.doFor(agentapi.ResetTimeout*2+callTimeout, http.MethodPost, "/reset", req, nil)
+func (c *AgentClient) Reset(req agentapi.ResetRequest) (res agentapi.ResetResult, err error) {
+	err = c.doFor(agentapi.ResetMessagesTimeout+agentapi.ResetTimeout+callTimeout, http.MethodPost, "/reset", req, &res)
+	return res, err
 }

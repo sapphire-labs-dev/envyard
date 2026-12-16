@@ -164,17 +164,21 @@ func (a *Agent) handleReset(w http.ResponseWriter, r *http.Request) {
 	}
 	a.resetMu.Lock()
 	defer a.resetMu.Unlock()
-	for _, steps := range [][]resetStep{a.resetMessages(req), a.resetData(req)} {
-		ctx, cancel := context.WithTimeout(r.Context(), agentapi.ResetTimeout)
+	var out agentapi.ResetResult
+	for _, part := range []struct {
+		steps   []resetStep
+		timeout time.Duration
+	}{{a.resetMessages(req, &out), agentapi.ResetMessagesTimeout}, {a.resetData(req), agentapi.ResetTimeout}} {
+		ctx, cancel := context.WithTimeout(r.Context(), part.timeout)
 		defer cancel()
-		for _, s := range steps {
+		for _, s := range part.steps {
 			if err := s.run(ctx); err != nil {
 				fail(w, http.StatusBadGateway, fmt.Errorf("reset %s: %w", s.name, err))
 				return
 			}
 		}
 	}
-	w.WriteHeader(http.StatusNoContent)
+	writeJSON(w, http.StatusOK, out)
 }
 
 type resetStep struct {
@@ -184,7 +188,7 @@ type resetStep struct {
 
 // resetMessages comes before resetData: a service that still has messages to read writes to its database. The queues
 // are emptied again in the end, since what is read from Kafka may send messages to them.
-func (a *Agent) resetMessages(req agentapi.ResetRequest) []resetStep {
+func (a *Agent) resetMessages(req agentapi.ResetRequest, out *agentapi.ResetResult) []resetStep {
 	var queues []resetStep
 	if len(req.RabbitMQ) > 0 {
 		queues = append(queues, resetStep{"rabbitmq", func(context.Context) error { return a.rabbitPurge(req.RabbitMQ) }})
@@ -195,7 +199,7 @@ func (a *Agent) resetMessages(req agentapi.ResetRequest) []resetStep {
 	if !req.Kafka || len(a.Kafka) == 0 {
 		return queues
 	}
-	return slices.Concat(queues, []resetStep{{"kafka", a.waitNoLag}}, queues)
+	return slices.Concat(queues, []resetStep{{"kafka", func(ctx context.Context) error { return a.waitNoLag(ctx, out) }}}, queues)
 }
 
 func (a *Agent) resetData(req agentapi.ResetRequest) []resetStep {
@@ -248,7 +252,8 @@ func truncateAll(ctx context.Context, url string, keep []string) error {
 
 // waitNoLag waits until every consumer group has consumed everything it is going to (see lagTracker): messages
 // of the previous scenario must not leak into the next one. Groups are kept (deleting them would fail while services are connected).
-func (a *Agent) waitNoLag(ctx context.Context) error {
+func (a *Agent) waitNoLag(ctx context.Context, out *agentapi.ResetResult) error {
+	start := time.Now()
 	cl, err := a.client()
 	if err != nil {
 		return err
@@ -273,12 +278,15 @@ func (a *Agent) waitNoLag(ctx context.Context) error {
 		}
 		waited = true
 		behind := a.lag.behind(parts, time.Now())
+		out.WaitedMS = time.Since(start).Milliseconds()
 		if len(behind) == 0 {
 			return nil
 		}
+		out.Behind = behind
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("consumer groups still behind: %s", strings.Join(behind, ", "))
+			return fmt.Errorf("after %s, these consumer groups did not commit every message: %s (Kafka Streams does it every 30 s "+
+				"by default: see commit.interval.ms)", agentapi.ResetMessagesTimeout, strings.Join(behind, ", "))
 		case <-time.After(300 * time.Millisecond):
 		}
 	}

@@ -36,6 +36,7 @@ type fakeAgent struct {
 
 	redis    func(agentapi.RedisRequest) agentapi.RedisResult
 	activity func() agentapi.Activity
+	waited   agentapi.ResetResult
 }
 
 func (f *fakeAgent) Redis(req agentapi.RedisRequest) (agentapi.RedisResult, error) {
@@ -104,9 +105,9 @@ func (f *fakeAgent) Objects(bucket, key string) ([]agentapi.Object, error) {
 	}
 	return out, nil
 }
-func (f *fakeAgent) Reset(req agentapi.ResetRequest) error {
+func (f *fakeAgent) Reset(req agentapi.ResetRequest) (agentapi.ResetResult, error) {
 	f.calls = append(f.calls, fmt.Sprintf("reset pg=%d redis=%s kafka=%v", len(req.Databases), req.Redis, req.Kafka))
-	return nil
+	return f.waited, nil
 }
 
 func (f *fakeAgent) HTTP(a agentapi.HTTPAction) (agentapi.HTTPResult, error) {
@@ -157,7 +158,12 @@ func run(t *testing.T, agent *fakeAgent, src string) (Result, string) {
 	return runWith(t, agent, src, nil)
 }
 
-func runWith(t *testing.T, agent *fakeAgent, src string, setup func(*Runner)) (Result, string) {
+func runOn(t *testing.T, agent Agent, src string) (Result, string) {
+	t.Helper()
+	return runWith(t, agent, src, nil)
+}
+
+func runWith(t *testing.T, agent Agent, src string, setup func(*Runner)) (Result, string) {
 	t.Helper()
 	lw := mustLoad(t)
 	f, diags := flowyard.Parse("t.flowyard", src)
@@ -700,5 +706,23 @@ Scenario: bad
 	if v := strings.Join(verdicts, "|"); v != "rabbitmq orders (orders/order.created) verified|rabbitmq shipping (reply) unverified|"+
 		"sqs envyard (labels) trigger|sqs shipping (labels) verified|sqs ? (labels) verified" {
 		t.Errorf("events = %s", v)
+	}
+}
+
+// The message shown is the one that is nearly right, not the first one.
+func TestClosestMessage(t *testing.T) {
+	a := happyAgent()
+	a.messages["payment-processed"] = []agentapi.Message{
+		{Value: `{"kind":"other","lines":[1,2,3]}`},
+		{Value: `{"order":{"id":7,"amount":250},"lines":[1]}`},
+	}
+	_, out := run(t, a, `@flow('checkout')
+
+Scenario: a
+  When [HTTP] GET /orders inputs [gateway]
+  Then [payments] [KAFKA_MESSAGE] outputs to (payment-processed) with { "order": { "id": 7, "amount": 251 }, "lines": [1] }
+`)
+	if !strings.Contains(out, "$.order.amount: expected 251, got 250") || strings.Contains(out, "missing field") {
+		t.Error(out)
 	}
 }

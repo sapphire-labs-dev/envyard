@@ -319,3 +319,35 @@ func TestQueuesInThePlan(t *testing.T) {
 		}
 	}
 }
+
+// A calls B and B calls C. If the scenarios only look at A and C, B is a mock, and C waits for nothing.
+func TestAMockInTheMiddleWarns(t *testing.T) {
+	lw := loadAcme(t)
+	src := plan.Source{Flow: "x", Participants: []string{"gateway", "payments"}}
+	warned := func(o plan.Options) string {
+		p, err := plan.Make(lw, src, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(p.Warnings, "\n")
+	}
+	if got := warned(plan.Options{}); !strings.Contains(got, "orders is a mock, so it never calls payments") || !strings.Contains(got, "--with orders") {
+		t.Errorf("warnings = %s", got)
+	}
+	if got := warned(plan.Options{With: []string{"orders"}}); strings.Contains(got, "is a mock") {
+		t.Errorf("warnings = %s", got)
+	}
+}
+
+func TestWhatIsDeployedNeedsNoPublishedImage(t *testing.T) {
+	lw := &model.LoadedWorkspace{Workspace: &model.Workspace{}, Services: map[string]*model.LoadedService{
+		"a": {Name: "a", Manifest: &model.Service{Name: "a", Port: 8080, Image: &model.Image{Build: &model.Build{Type: "jib"}}}}}}
+	src := plan.Source{Flow: "x", Participants: []string{"a"}}
+	if _, err := plan.Make(lw, src, plan.Options{}); err == nil {
+		t.Error("to deploy it, it has to be built")
+	}
+	p, err := plan.Make(lw, src, plan.Options{Deployed: true})
+	if err != nil || len(p.Local()) != 1 {
+		t.Errorf("%v, %+v", err, p)
+	}
+}

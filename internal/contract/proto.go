@@ -3,6 +3,7 @@ package contract
 import (
 	"bytes"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/bufbuild/protocompile/ast"
@@ -11,12 +12,21 @@ import (
 	"github.com/getkin/kin-openapi/openapi3"
 	"google.golang.org/protobuf/reflect/protoreflect"
 
+	"github.com/sapphire-labs-dev/envyard/internal/model"
 	"github.com/sapphire-labs-dev/envyard/internal/protomsg"
 )
 
 // LoadProto loads a message of a .proto file (the first one if the name is empty) as a schema for Validate, in the
 // JSON of package protomsg. No field is required: that is how Protobuf works.
 func LoadProto(src Source, message string) (*openapi3.Schema, error) {
+	md, err := protoMessage(src, message)
+	if err != nil {
+		return nil, err
+	}
+	return fromProto(md, map[protoreflect.FullName]*openapi3.Schema{}), nil
+}
+
+func protoMessage(src Source, message string) (protoreflect.MessageDescriptor, error) {
 	files, err := ProtoFiles(src)
 	if err != nil {
 		return nil, err
@@ -34,7 +44,46 @@ func LoadProto(src Source, message string) (*openapi3.Schema, error) {
 	if err != nil {
 		return nil, fmt.Errorf("Protobuf %s of [%s]: %v", src, src.svc.Name, err)
 	}
-	return fromProto(md, map[protoreflect.FullName]*openapi3.Schema{}), nil
+	return md, nil
+}
+
+// ProtoEndpoint is what the manifest of a service says of a request, if its bodies are Protobuf.
+func ProtoEndpoint(s *model.LoadedService, method, path string) *model.ProtoEndpoint {
+	if s == nil || s.Manifest.Provides.HTTP == nil {
+		return nil
+	}
+	path, _, _ = strings.Cut(path, "?")
+	parts := strings.Split(path, "/")
+	for _, e := range s.Manifest.Provides.HTTP.Protobuf {
+		m, template, _ := strings.Cut(e.Operation, " ")
+		want := strings.Split(strings.TrimSpace(template), "/")
+		if m == method && slices.EqualFunc(want, parts, func(w, p string) bool { return w == p || strings.HasPrefix(w, "{") && p != "" }) {
+			return &e
+		}
+	}
+	return nil
+}
+
+// ProtoEncode turns the JSON of a scenario into a message of a .proto file.
+func ProtoEncode(src Source, message string, v any) ([]byte, error) {
+	md, err := protoMessage(src, message)
+	if err != nil {
+		return nil, err
+	}
+	b, err := protomsg.EncodeRaw(md, v)
+	if err != nil {
+		return nil, fmt.Errorf("it is not a %s of %s: %w", md.Name(), src, err)
+	}
+	return b, nil
+}
+
+// ProtoDecode is the opposite of ProtoEncode.
+func ProtoDecode(src Source, message string, data []byte) (any, error) {
+	md, err := protoMessage(src, message)
+	if err != nil {
+		return nil, err
+	}
+	return protomsg.DecodeRaw(md, data)
 }
 
 // ProtoFile is a .proto file and the names of those it imports, without google/protobuf/*: everybody has them.

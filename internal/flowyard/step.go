@@ -1,9 +1,11 @@
 package flowyard
 
 import (
+	"encoding/base64"
 	"fmt"
 	"regexp"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/sapphire-labs-dev/envyard/internal/infra"
@@ -78,8 +80,12 @@ type Step struct {
 	Document   string
 	Bucket     string // S3
 	Key        string // S3: in an output, * is any text
-	File       string // S3Input: the content, instead of Body
+	File       string // S3Input: the content, instead of Body. Of the others, what it has is in Body or SQL already
+	Script     bool   // SQLExec: the statements of a file
 	Negated    bool   // Then not ...
+	Still      bool   // Then still ...: it has to be so until the flow is over
+	Invalid    bool   // an action that breaks the contract on purpose
+	Raw        bool   // Body is a text with the bytes to send, as they are (see RawBytes)
 	// Min and Max are how many times it has to happen; Max < 0: there is no limit.
 	Min, Max int
 	HasBody  bool
@@ -151,6 +157,15 @@ type Reply struct {
 	Body    any
 }
 
+// RawBytes are those that a Raw step sends: its text or, after "base64:", what it encodes.
+func (st Step) RawBytes() ([]byte, error) {
+	text, _ := st.Body.(string)
+	if encoded, ok := strings.CutPrefix(text, "base64:"); ok {
+		return base64.StdEncoding.DecodeString(encoded)
+	}
+	return []byte(text), nil
+}
+
 // Vars are the variables ($name) that the step uses or captures, without those of the reply.
 func (st Step) Vars() []string {
 	names := slices.Concat(varsOf(st.Headers, st.Body), st.filterVars(), st.Uses)
@@ -214,6 +229,7 @@ type Scenario struct {
 	Fixed   bool
 	Reset   bool     // @reset: clean databases, Redis and Kafka lag before the scenario
 	Depends []string // scenarios of the file that have to pass before
+	Errors  []string // what is wrong with it: it cannot run
 }
 
 // Steps are all the lines of the scenario, in order.
@@ -251,6 +267,7 @@ type File struct {
 	BeforeFlow     []Step
 	BeforeScenario []Step
 	Scenarios      []Scenario
+	Errors         []string // what is wrong outside of the scenarios: none of them can run
 }
 
 // Diagnostic is an error or warning at a file position.
@@ -259,6 +276,8 @@ type Diagnostic struct {
 	Line    int
 	Warning bool
 	Msg     string
+
+	row int // line of the row of Examples that has it; 0: none
 }
 
 // String formats the diagnostic like a compiler message: file:line: level: message.

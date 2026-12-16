@@ -33,6 +33,7 @@ type HTTPAction struct {
 	Path    string            `json:"path"`
 	Headers map[string]string `json:"headers,omitempty"`
 	Body    json.RawMessage   `json:"body,omitempty"`
+	Raw     []byte            `json:"raw,omitzero"` // the bytes to send, instead of Body
 	// TimeoutMS is how long to wait for the response; 0 means DefaultHTTPTimeout.
 	TimeoutMS int64 `json:"timeoutMs,omitempty"`
 }
@@ -55,6 +56,14 @@ type HTTPResult struct {
 	Body    string            `json:"body"`
 }
 
+// Content is what goes out: the raw bytes, when there are some, or the JSON.
+func Content(body json.RawMessage, raw []byte) []byte {
+	if raw != nil {
+		return raw
+	}
+	return body
+}
+
 // Stub makes a proxy answer a request itself instead of forwarding it (Mock lines of a scenario).
 type Stub struct {
 	Method  string            `json:"method"`
@@ -62,6 +71,7 @@ type Stub struct {
 	Status  int               `json:"status"`
 	Headers map[string]string `json:"headers,omitempty"`
 	Body    json.RawMessage   `json:"body,omitempty"`
+	Raw     []byte            `json:"raw,omitzero"` // the bytes to answer, instead of Body
 }
 
 // StubsRequest replaces the stubs of a service's proxy (an empty list removes them).

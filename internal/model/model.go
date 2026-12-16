@@ -220,14 +220,39 @@ type Resources struct {
 
 // Provides lists the contracts a service offers: its HTTP API and the messages it publishes.
 type Provides struct {
-	HTTP   *HTTP   `yaml:"http"`
-	Consul string  `yaml:"consul"` // its name in Consul; default: the name of the service
-	Events []Event `yaml:"events"`
+	HTTP   *HTTP       `yaml:"http"`
+	Consul ConsulEntry `yaml:"consul"` // how others find it in Consul
+	Events []Event     `yaml:"events"`
 }
 
-// HTTP points at the OpenAPI document of a service.
+// ConsulEntry is the entry of a service in Consul. It may be written as just its name.
+type ConsulEntry struct {
+	Name string   `yaml:"name"` // default: the name of the service
+	Tags []string `yaml:"tags"`
+}
+
+// UnmarshalYAML reads a name or {name, tags}.
+func (c *ConsulEntry) UnmarshalYAML(read func(any) error) error {
+	if read(&c.Name) == nil {
+		return nil
+	}
+	type plain ConsulEntry
+	return read((*plain)(c))
+}
+
+// HTTP has the contract of the endpoints of a service: its OpenAPI document and, for the bodies that are not JSON, their
+// Protobuf messages.
 type HTTP struct {
-	OpenAPI string `yaml:"openapi"`
+	OpenAPI  string          `yaml:"openapi"`
+	Protobuf []ProtoEndpoint `yaml:"protobuf"`
+}
+
+// ProtoEndpoint is an operation whose bodies are Protobuf. In scenarios they are JSON.
+type ProtoEndpoint struct {
+	Operation string `yaml:"operation"` // "GET /products/{id}"
+	Proto     string `yaml:"proto"`     // a .proto file
+	Request   string `yaml:"request"`   // the message of the request; "": it is not Protobuf
+	Response  string `yaml:"response"`  // and the one of the responses below 400
 }
 
 // Brokers: the capabilities that carry messages.
@@ -360,7 +385,7 @@ func (s *Service) OpenAPIPath() string {
 
 // ConsulName is how other services find this one in Consul.
 func (s *LoadedService) ConsulName() string {
-	if n := s.Manifest.Provides.Consul; n != "" {
+	if n := s.Manifest.Provides.Consul.Name; n != "" {
 		return n
 	}
 	return s.Name
@@ -368,7 +393,7 @@ func (s *LoadedService) ConsulName() string {
 
 // Mockable reports whether a mock can be generated for this service.
 func (s *Service) Mockable() bool {
-	return s.External() || s.Mock.WireMock != "" || s.OpenAPIPath() != ""
+	return s.External() || s.Mock.WireMock != "" || s.OpenAPIPath() != "" || (s.Provides.HTTP != nil && len(s.Provides.HTTP.Protobuf) > 0)
 }
 
 // Reads tells whether a service consumes what goes to an address. For a RabbitMQ exchange it is not known: the queue says.

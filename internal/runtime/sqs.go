@@ -124,7 +124,7 @@ func (a *Agent) handleQueues(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *Agent) sqsSend(ctx context.Context, act agentapi.ProduceAction) error {
-	req := sqsSendRequest{QueueURL: a.SQS + "/000000000000/" + act.Topic, sqsMessage: sqsMessage{MessageBody: string(act.Value)}}
+	req := sqsSendRequest{QueueURL: a.SQS + "/000000000000/" + act.Topic, sqsMessage: sqsMessage{MessageBody: string(agentapi.Content(act.Value, act.Raw))}}
 	if strings.HasSuffix(act.Topic, ".fifo") {
 		req.GroupID, req.DeduplicationID = agentapi.AgentName, fmt.Sprint(agentapi.AgentName, "-", time.Now().UnixNano())
 	}

@@ -14,6 +14,7 @@ import (
 
 // loadImages makes every image the flow needs available on the cluster; it returns the runtime image.
 func (j *job) loadImages(ctx context.Context, opt DeployOptions) (string, error) {
+	j.ids = map[string]string{}
 	if err := j.checkPublished(ctx); err != nil {
 		return "", err
 	}
@@ -37,6 +38,7 @@ func (j *job) loadImages(ctx context.Context, opt DeployOptions) (string, error)
 	}
 	for _, s := range j.p.Local() {
 		load = append(load, s.Image)
+		j.ids[s.Name] = j.images().ImageID(ctx, s.Image)
 	}
 	return j.runtime, j.alone(func() error { return j.cl.LoadImages(ctx, load...) })
 }
@@ -53,6 +55,7 @@ func (j *job) checkPublished(ctx context.Context) error {
 	}
 	type answer struct {
 		mirrored bool
+		digest   string
 		status   execx.ImageStatus
 		text     string
 	}
@@ -60,7 +63,10 @@ func (j *job) checkPublished(ctx context.Context) error {
 	var wg sync.WaitGroup
 	for i, s := range services {
 		wg.Go(func() {
-			if answers[i].mirrored = local && j.images().RegistryHas(ctx, s.Image); !answers[i].mirrored {
+			if local {
+				answers[i].digest, answers[i].mirrored = j.images().RegistryHas(ctx, s.Image)
+			}
+			if !answers[i].mirrored {
 				answers[i].status, answers[i].text = j.images().Ask(ctx, s.Image)
 			}
 		})
@@ -72,6 +78,11 @@ func (j *job) checkPublished(ctx context.Context) error {
 
 	var missing, refused []string
 	for i, s := range services {
+		if a := answers[i]; a.status == execx.ImageFound && !a.mirrored {
+			j.ids[s.Name] = a.text
+		} else {
+			j.ids[s.Name] = a.digest
+		}
 		host := execx.ImageHosts([]string{s.Image})[0]
 		switch a := answers[i]; {
 		case a.mirrored:

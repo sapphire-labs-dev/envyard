@@ -216,13 +216,14 @@ func Load(lw *model.LoadedWorkspace, paths []string, pathName func(string) strin
 			name = pathName(p)
 		}
 		f, diags := ParseFile(name)
-		if f != nil && !hasErrors(diags) && (len(flows) == 0 || slices.Contains(flows, f.Flow)) {
+		if f != nil && (len(flows) == 0 || slices.Contains(flows, f.Flow)) {
 			diags = append(diags, Check(lw, f)...)
 		}
 		c.Diagnostics = append(c.Diagnostics, diags...)
 		if f == nil || f.Flow == "" {
 			continue
 		}
+		f.blame(diags)
 		fl, ok := c.Flows[f.Flow]
 		if !ok {
 			fl = &Flow{Name: f.Flow}
@@ -334,7 +335,69 @@ func (fl *Flow) Only(sel Selection) *Flow {
 	return out
 }
 
-// Get returns a flow that has no errors, or a user-facing error listing them.
+// blame gives each error to the scenarios that it is in or, when it is in none, to the file.
+func (f *File) blame(diags []Diagnostic) {
+	start := func(s *Scenario) int { // its tags are above it
+		line := s.Line
+		for _, t := range s.Tags {
+			line = min(line, t.Line)
+		}
+		return line
+	}
+	for _, d := range diags {
+		if d.Warning {
+			continue
+		}
+		in, row := 0, d.row // line of the scenario that has the error, and its row of the table
+		for i := range f.Scenarios {
+			s := &f.Scenarios[i]
+			if start(s) <= d.Line {
+				in = max(in, s.Line)
+			}
+			if s.Row > 0 && s.Row == d.Line {
+				row = s.Row
+			}
+		}
+		if in == 0 {
+			f.Errors = append(f.Errors, d.String())
+			continue
+		}
+		for i := range f.Scenarios {
+			if s := &f.Scenarios[i]; s.Line == in && (row == 0 || s.Row == row) {
+				s.Errors = append(s.Errors, d.String())
+			}
+		}
+	}
+}
+
+// Broken is a scenario that cannot run because of what is written in its file.
+type Broken struct {
+	File     *File
+	Scenario *Scenario // nil: the file has none
+	Errors   []string
+}
+
+// Broken are the scenarios of a flow with errors.
+func (c *Catalog) Broken(name string) []Broken {
+	fl := c.Flows[name]
+	if fl == nil {
+		return nil
+	}
+	var out []Broken
+	for _, f := range fl.Files {
+		if len(f.Scenarios) == 0 && len(f.Errors) > 0 {
+			out = append(out, Broken{f, nil, f.Errors})
+		}
+		for i := range f.Scenarios {
+			if s := &f.Scenarios[i]; len(f.Errors)+len(s.Errors) > 0 {
+				out = append(out, Broken{f, s, slices.Concat(f.Errors, s.Errors)})
+			}
+		}
+	}
+	return out
+}
+
+// Get returns a flow without the scenarios that have errors, or a user-facing error when none is left.
 func (c *Catalog) Get(name string) (*Flow, error) {
 	fl, ok := c.Flows[name]
 	if !ok {
@@ -345,7 +408,19 @@ func (c *Catalog) Get(name string) (*Flow, error) {
 		return nil, model.Errorf("flow '%s' not found in %d %s file(s). Available: %s",
 			name, len(c.Files), Extension, avail)
 	}
-	if errs := c.Errors(name); len(errs) > 0 {
+	if len(c.Broken(name)) == 0 {
+		return fl, nil
+	}
+	out := &Flow{Name: fl.Name}
+	for _, f := range fl.Files {
+		sound := *f
+		sound.Scenarios = slices.DeleteFunc(slices.Clone(f.Scenarios), func(s Scenario) bool { return len(f.Errors)+len(s.Errors) > 0 })
+		if len(sound.Scenarios) > 0 {
+			out.Files = append(out.Files, &sound)
+		}
+	}
+	if len(out.Files) == 0 {
+		errs := c.Errors(name)
 		lines := make([]string, len(errs))
 		for i, d := range errs {
 			lines[i] = "  " + d.String()
@@ -353,7 +428,7 @@ func (c *Catalog) Get(name string) (*Flow, error) {
 		return nil, model.Errorf("flow '%s' has %d error(s); fix them first (envyard check):\n%s",
 			name, len(errs), strings.Join(lines, "\n"))
 	}
-	return fl, nil
+	return out, nil
 }
 
 func hasErrors(diags []Diagnostic) bool {

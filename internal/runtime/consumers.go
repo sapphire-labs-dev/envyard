@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -11,6 +13,8 @@ import (
 
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 
 	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 )
@@ -107,11 +111,7 @@ func (a *Agent) handleConsumers(w http.ResponseWriter, r *http.Request) {
 	defer cl.Close()
 	adm := kadm.NewClient(cl)
 
-	var names []string
-	for _, c := range req.Consumers {
-		names = append(names, c.Topic)
-	}
-	topics, err := adm.ListTopics(ctx, names...)
+	topics, err := adm.ListTopics(ctx, topicsOf(req.Consumers)...)
 	if err != nil {
 		fail(w, http.StatusBadGateway, err)
 		return
@@ -125,7 +125,53 @@ func (a *Agent) handleConsumers(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadGateway, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, agentapi.ConsumersResult{Pending: pendingConsumers(req.Consumers, pods, groupsOf(described), partitions)})
+	groups := groupsOf(described)
+	for name, ids := range gone(groups, pods) {
+		leave(ctx, cl, name, ids)
+	}
+	writeJSON(w, http.StatusOK, agentapi.ConsumersResult{Pending: pendingConsumers(req.Consumers, pods, groups, partitions)})
+}
+
+// gone are the members of each group whose pod is not there any more. Kafka Streams does not say that it leaves, so its
+// partitions would stay with the old pod until the session ends, 45 s later.
+func gone(groups []group, pods []pod) map[string][]string {
+	here := map[string]bool{}
+	for _, p := range pods {
+		here[p.ip] = true
+	}
+	out := map[string][]string{}
+	for _, g := range groups {
+		for _, m := range g.members {
+			if ip := net.ParseIP(m.ip); ip != nil && !ip.IsLoopback() && !here[m.ip] {
+				out[g.name] = append(out[g.name], m.id)
+			}
+		}
+	}
+	return out
+}
+
+// leave takes members out of a group. If Kafka does not accept it, their session ends by itself.
+func leave(ctx context.Context, cl *kgo.Client, group string, ids []string) {
+	req := kmsg.NewPtrLeaveGroupRequest()
+	req.Group = group
+	for _, id := range ids {
+		m := kmsg.NewLeaveGroupRequestMember()
+		m.MemberID = id
+		req.Members = append(req.Members, m)
+	}
+	if _, err := req.RequestWith(ctx, cl); err != nil {
+		log.Printf("cannot take %d member(s) out of the group %s: %v", len(ids), group, err)
+	}
+}
+
+// topicsOf are the topics of some consumers, once each: the client takes a repeated one for a topic that Kafka left out.
+func topicsOf(consumers []agentapi.Consumer) []string {
+	var out []string
+	for _, c := range consumers {
+		out = append(out, c.Topic)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // group is a consumer group, as far as readiness goes.
@@ -136,6 +182,7 @@ type group struct {
 }
 
 type member struct {
+	id       string
 	ip       string
 	assigned map[string][]int32
 }
@@ -148,7 +195,7 @@ func groupsOf(described kadm.DescribedGroups) []group {
 		}
 		v := group{name: g.Group, stable: g.State == "Stable"}
 		for _, m := range g.Members {
-			mv := member{ip: strings.TrimPrefix(m.ClientHost, "/"), assigned: map[string][]int32{}}
+			mv := member{id: m.MemberID, ip: strings.TrimPrefix(m.ClientHost, "/"), assigned: map[string][]int32{}}
 			if as, ok := m.Assigned.AsConsumer(); ok {
 				for _, t := range as.Topics {
 					mv.assigned[t.Topic] = t.Partitions

@@ -125,7 +125,7 @@ func (p *parser) vars(st *Step, known []string) []string {
 			p.errAt(st.Line, "$%s is not captured by a Then above: a filter only uses variables", v)
 		}
 	}
-	if st.Role == Expectation && !st.Negated {
+	if st.Role == Expectation && !st.Negated && !st.Still {
 		if st.As != "" {
 			in = append(in, st.As)
 		}
@@ -134,8 +134,8 @@ func (p *parser) vars(st *Step, known []string) []string {
 	for _, v := range in {
 		switch {
 		case has(v):
-		case st.Negated:
-			p.errAt(st.Line, "$%s is not captured by a Then above: 'Then not' only compares", v)
+		case st.Negated || st.Still:
+			p.errAt(st.Line, "$%s is not captured by a Then above: 'Then not' and 'Then still' only compare", v)
 		default:
 			p.errAt(st.Line, "$%s has no value here: variables are captured by the checks above", v)
 		}

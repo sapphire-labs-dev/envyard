@@ -24,6 +24,7 @@ func Check(lw *model.LoadedWorkspace, f *File) []Diagnostic {
 		c.step(st, nil)
 	}
 	for _, s := range f.Scenarios {
+		c.row = s.Row
 		for _, stage := range s.Stages {
 			for _, st := range stage.Setup {
 				c.step(st, nil)
@@ -44,14 +45,16 @@ type checker struct {
 	lw    *model.LoadedWorkspace
 	f     *File
 	diags []Diagnostic
+	row   int      // of the scenario
+	real  []string // the services of the file that run for real
 }
 
 func (c *checker) err(line int, format string, a ...any) {
-	c.diags = append(c.diags, Diagnostic{File: c.f.Path, Line: line, Msg: fmt.Sprintf(format, a...)})
+	c.diags = append(c.diags, Diagnostic{File: c.f.Path, Line: line, row: c.row, Msg: fmt.Sprintf(format, a...)})
 }
 
 func (c *checker) warn(line int, format string, a ...any) {
-	c.diags = append(c.diags, Diagnostic{File: c.f.Path, Line: line, Warning: true, Msg: fmt.Sprintf(format, a...)})
+	c.diags = append(c.diags, Diagnostic{File: c.f.Path, Line: line, row: c.row, Warning: true, Msg: fmt.Sprintf(format, a...)})
 }
 
 // service resolves a name in the catalog, reporting unknown ones.
@@ -83,10 +86,7 @@ func (c *checker) step(st Step, when *Step) {
 	case MessageOutput:
 		c.messageOutput(st)
 	case MessageInput:
-		if st.From != "" && st.Body == nil {
-			return
-		}
-		c.message(st.Line, model.Address{Broker: st.Broker, Name: st.Topic}, st.Body, mode(st))
+		c.messageInput(st)
 	case HTTPMock:
 		c.httpMock(st)
 	case KafkaMock:
@@ -126,6 +126,9 @@ func (c *checker) httpMock(st Step) {
 	if s == nil || !c.hasHTTP(st.Line, s) {
 		return
 	}
+	if c.proto(st, s, st.Method, st.Path, answer(st.Status), mode(st)) {
+		return
+	}
 	op := c.operation(st.Line, s, st.Method, st.Path)
 	if op == nil {
 		return
@@ -136,7 +139,7 @@ func (c *checker) httpMock(st Step) {
 			st.Method, op.Template, st.Service, st.Status, strings.Join(op.Statuses(), ", "))
 		return
 	}
-	if st.HasBody {
+	if st.HasBody && !st.Raw {
 		// the stub is what callers receive: it must be a complete, valid response
 		for _, e := range contract.Validate(schema, jsonmatch.Blank(st.Body), mode(st)) {
 			c.err(st.Line, "mocked response does not match the contract of [%s] %s %s (%d): %s",
@@ -146,7 +149,7 @@ func (c *checker) httpMock(st Step) {
 }
 
 func (c *checker) sql(st Step) {
-	if strings.TrimSpace(st.SQL) == "" {
+	if strings.TrimSpace(st.SQL) == "" && st.File == "" {
 		c.err(st.Line, "the SQL is empty")
 	}
 	c.database(st, st.Language, "rows")
@@ -205,7 +208,8 @@ func (c *checker) database(st Step, lang infra.Language, what string) {
 			strings.Join(infra.Databases(lang), " or "))
 	}
 	if st.HasBody {
-		switch st.Body.(type) {
+		body, _ := jsonmatch.Inside(st.Body)
+		switch body.(type) {
 		case []any, map[string]any:
 		default:
 			c.err(st.Line, "the expected result of a query is a list of %s [ {...} ] or one of them {...}", what)
@@ -239,8 +243,61 @@ func (c *checker) httpRequest(st Step) {
 	if target == nil || !c.hasHTTP(st.Line, target) {
 		return
 	}
+	if st.Invalid {
+		c.breaks(st.Line, func() { c.request(st, target) })
+		return
+	}
+	c.request(st, target)
+}
+
+// breaks is for a line that does not follow the contract on purpose. One that does says something that is not true.
+func (c *checker) breaks(line int, check func()) {
+	before := len(c.diags)
+	check()
+	found := hasErrors(c.diags[before:])
+	c.diags = c.diags[:before]
+	if !found {
+		c.warn(line, "it says 'invalid', but nothing in it breaks the contract")
+	}
+}
+
+// answer picks the message of a response. Those of errors are not Protobuf.
+func answer(status int) func(*model.ProtoEndpoint) string {
+	return func(e *model.ProtoEndpoint) string {
+		if status >= 400 {
+			return ""
+		}
+		return e.Response
+	}
+}
+
+// proto checks the body of a line when the manifest says that it is Protobuf, and returns whether it does.
+func (c *checker) proto(st Step, s *model.LoadedService, method, path string, pick func(*model.ProtoEndpoint) string, m contract.Mode) bool {
+	e := contract.ProtoEndpoint(s, method, path)
+	if e == nil || pick(e) == "" {
+		return false
+	}
+	if !st.HasBody || st.Raw || st.Body == nil {
+		return true
+	}
+	schema, err := contract.LoadProto(contract.Of(s, e.Proto), pick(e))
+	if err != nil {
+		c.err(st.Line, "%v", err)
+		return true
+	}
+	for _, p := range contract.Validate(schema, jsonmatch.Blank(st.Body), m) {
+		c.err(st.Line, "the body does not match %s, which is what [%s] says of %s: %s", pick(e), s.Name, e.Operation, p)
+	}
+	return true
+}
+
+// request compares a request with the contract of who gets it.
+func (c *checker) request(st Step, target *model.LoadedService) {
+	if c.proto(st, target, st.Method, st.Path, func(e *model.ProtoEndpoint) string { return e.Request }, mode(st)) {
+		return
+	}
 	op := c.operation(st.Line, target, st.Method, st.Path)
-	if op == nil {
+	if op == nil || st.Raw {
 		return
 	}
 	schema, declared, required := op.RequestSchema()
@@ -273,13 +330,20 @@ func (c *checker) httpResponds(st Step, w *Step) {
 	if target == nil {
 		return // already reported on the When
 	}
+	if c.proto(st, target, w.Method, w.Path, answer(st.Status), contract.Partial) {
+		return
+	}
 	op := c.operation(-1, target, w.Method, w.Path) // errors already reported on the When line
 	if op == nil {
 		return
 	}
 	schema, found := op.ResponseSchema(st.Status)
 	if !found {
-		c.err(st.Line, "%s %s of [%s] does not declare status %d (declared: %s)",
+		say := c.err
+		if w.Invalid || w.Raw { // frameworks refuse what is wrong by themselves, and few contracts say how
+			say = c.warn
+		}
+		say(st.Line, "%s %s of [%s] does not declare status %d (declared: %s)",
 			w.Method, op.Template, w.Target, st.Status, strings.Join(op.Statuses(), ", "))
 		return
 	}
@@ -302,7 +366,11 @@ func (c *checker) httpPoll(st Step) {
 	if !c.hasService(st) {
 		return
 	}
-	op := c.operation(-1, c.lw.Services[st.Service], st.Method, st.Path)
+	s := c.lw.Services[st.Service]
+	if c.proto(st, s, st.Method, st.Path, answer(st.Status), contract.Partial) {
+		return
+	}
+	op := c.operation(-1, s, st.Method, st.Path)
 	if op == nil {
 		return
 	}
@@ -350,7 +418,7 @@ func (c *checker) restart(st Step) {
 func (c *checker) operation(line int, s *model.LoadedService, method, path string) *contract.Operation {
 	spec := s.Manifest.OpenAPIPath()
 	if spec == "" {
-		if line >= 0 {
+		if line >= 0 && contract.ProtoEndpoint(s, method, path) == nil {
 			c.warn(line, "[%s] has no provides.http.openapi; %s %s cannot be validated", s.Name, method, path)
 		}
 		return nil
@@ -393,9 +461,48 @@ func (c *checker) messageOutput(st Step) {
 			st.Service, what, st.Topic, orNone(names))
 		return
 	}
+	if others := c.alsoPublish(st); len(others) > 0 {
+		c.warn(st.Line, "[%s] also publishes to (%s), and Kafka does not say who sent a message: this line is also true for one of [%s] "+
+			"with the same content", strings.Join(others, "], ["), st.Topic, strings.Join(others, "], ["))
+	}
 	if st.HasBody {
 		c.validateAny(st.Line, st.Topic, st.Body, pub, evs, contract.Partial)
 	}
+}
+
+// alsoPublish are the other services of the flow that declare the topic of a line.
+func (c *checker) alsoPublish(st Step) []string {
+	if st.Broker != model.Kafka { // the others say who sent each message
+		return nil
+	}
+	if c.real == nil {
+		c.real = (&Flow{Files: []*File{c.f}}).Participants()
+	}
+	var out []string
+	for _, name := range c.real {
+		if s := c.lw.Services[name]; s != nil && name != st.Service &&
+			len(s.Manifest.Publishes(model.Address{Broker: st.Broker, Name: st.Topic})) > 0 {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+func (c *checker) messageInput(st Step) {
+	to := model.Address{Broker: st.Broker, Name: st.Topic}
+	if st.Raw || (st.From != "" && st.Body == nil) {
+		return
+	}
+	if !st.Invalid {
+		c.message(st.Line, to, st.Body, mode(st))
+		return
+	}
+	if s, evs := c.lw.Publisher(to); s != nil && slices.ContainsFunc(evs, func(e model.Event) bool { return e.Avro != "" || e.Proto != "" }) {
+		c.err(st.Line, "the messages of (%s) are Avro or Protobuf, and what does not follow their schema cannot be written in it: "+
+			"say the bytes with raw \"...\" or raw \"base64:...\"", st.Topic)
+		return
+	}
+	c.breaks(st.Line, func() { c.message(st.Line, to, st.Body, mode(st)) })
 }
 
 func (c *checker) kafkaMock(st Step) {

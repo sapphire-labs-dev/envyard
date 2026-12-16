@@ -23,6 +23,10 @@ func (fl *Flow) Secrets() []string {
 	for _, f := range fl.Files {
 		for _, st := range f.steps() {
 			texts = append(texts, st.Text)
+			if st.File != "" { // the text has only its name
+				b, _ := json.Marshal(st.Body)
+				texts = append(texts, st.SQL, string(b))
+			}
 		}
 	}
 	return secret.Names(texts...)

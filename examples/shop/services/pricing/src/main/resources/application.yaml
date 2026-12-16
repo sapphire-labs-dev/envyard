@@ -1,0 +1,16 @@
+spring:
+  application:
+    name: pricing
+  data:
+    redis:
+      host: localhost
+  kafka:
+    bootstrap-servers: localhost:9092
+    streams:
+      application-id: pricing
+      properties:
+        default.key.serde: org.apache.kafka.common.serialization.Serdes$StringSerde
+        default.value.serde: org.apache.kafka.common.serialization.Serdes$StringSerde
+        auto.offset.reset: earliest
+supplier:
+  base-url: ${SUPPLIER_URL:http://localhost:8090}

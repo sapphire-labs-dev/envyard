@@ -50,7 +50,7 @@ func (consul) AgentEnv(f Flow) map[string]string {
 	found := []agentapi.ConsulService{}
 	for _, s := range f.Services {
 		if !s.Manifest.Worker {
-			found = append(found, agentapi.ConsulService{Service: s.Name, Port: s.Manifest.Port, Name: s.ConsulName()})
+			found = append(found, agentapi.ConsulService{Service: s.Name, Port: s.Manifest.Port, Name: s.ConsulName(), Tags: s.Manifest.Provides.Consul.Tags})
 		}
 	}
 	b, _ := json.Marshal(found)

@@ -25,7 +25,7 @@ func (r *Runner) scenario(ctx context.Context, f *flowyard.File, s *flowyard.Sce
 			c.Steps = append(c.Steps, StepResult{Line: st.Line, Text: st.Text, Role: RoleOf(*st), Skipped: true})
 		}
 	}()
-	if err := r.arrange(ctx, f, s, vars); err != nil {
+	if err := r.arrange(ctx, f, s, vars, c); err != nil {
 		c.Failures = []string{err.Error()}
 		return
 	}
@@ -62,19 +62,23 @@ func (r *Runner) scenario(ctx context.Context, f *flowyard.File, s *flowyard.Sce
 	}
 }
 
-// watched are the topics and buckets that the scenarios of a flow look at.
-type watched struct{ topics, buckets []string }
+// watched are the topics and buckets that the scenarios of a flow look at, and the other topics of its services.
+type watched struct{ topics, others, buckets []string }
 
 // arrange leaves the environment as every scenario of the file expects it.
-func (r *Runner) arrange(ctx context.Context, f *flowyard.File, s *flowyard.Scenario, vars jsonmatch.Vars) error {
+func (r *Runner) arrange(ctx context.Context, f *flowyard.File, s *flowyard.Scenario, vars jsonmatch.Vars, c *Case) error {
 	if r.Restore != nil {
 		if err := r.Restore(ctx); err != nil {
 			return fmt.Errorf("restoring what another scenario restarted: %w", err)
 		}
 	}
 	if s.Reset || r.ResetAll {
-		if err := r.Agent.Reset(r.Reset); err != nil {
+		res, err := r.Agent.Reset(r.Reset)
+		if err != nil {
 			return fmt.Errorf("reset: %w", err)
+		}
+		if res.Waited() > slow {
+			c.note("%s", waited(res))
 		}
 	}
 	before := slices.Concat(f.BeforeFlow, f.BeforeScenario)
@@ -123,8 +127,8 @@ func (r *Runner) mark(seen watched) error {
 	if err := r.Agent.Clear(r.Recorded); err != nil {
 		return err
 	}
-	if len(seen.topics) > 0 {
-		if err := r.Agent.Mark(seen.topics); err != nil {
+	if topics := slices.Concat(seen.topics, seen.others); len(topics) > 0 {
+		if err := r.Agent.Mark(topics); err != nil {
 			return err
 		}
 	}
@@ -182,12 +186,12 @@ func newTrial(r *Runner, s *flowyard.Scenario, stage *flowyard.Stage, c *Case, v
 	t := &trial{r: r, s: s, stage: stage, c: c, vars: vars, owner: map[string]int{},
 		state: make([]state, n), msg: make([]string, n), seen: make([]string, n), ended: make([]time.Time, n), from: make([]float64, n)}
 	for i, st := range stage.Thens {
-		if st.Min == 0 {
+		if st.Min == 0 || st.Still {
 			t.state[i] = holding
 		} else {
 			t.msg[i] = "not checked"
 		}
-		if st.Negated {
+		if st.Negated || st.Still {
 			continue
 		}
 		for _, v := range st.Vars() {
@@ -274,6 +278,9 @@ const idle = 600 * time.Millisecond
 // nothing more to do, as far as it can be seen from outside.
 func (t *trial) settled() bool {
 	if now := time.Now(); now.After(t.start.Add(min(t.s.Settle, t.s.Timeout))) {
+		if !t.s.Fixed && t.activity.Busy {
+			t.c.note("it watched for all of the %s: %s", t.s.Settle, t.activity.Why)
+		}
 		return true
 	}
 	if t.s.Fixed || len(t.r.Brokers) > 0 { // what waits in a queue is not seen
@@ -328,6 +335,11 @@ func (t *trial) judge(i int, got found) {
 	case st.Max >= 0 && got.n > st.Max:
 		t.state[i], t.msg[i] = broken, tooMany(st, got)
 		t.r.progress(t.c, st.Line, "then", Failed, t.msg[i])
+	case st.Still && got.n < st.Min:
+		t.state[i], t.msg[i] = broken, "it has to be there until the end, and it is not: "+got.why
+		t.r.progress(t.c, st.Line, "then", Failed, t.msg[i])
+	case st.Still:
+		t.state[i], t.msg[i] = holding, ""
 	case got.n < st.Min:
 		t.state[i], t.msg[i] = waiting, got.why
 		if got.n > 0 {

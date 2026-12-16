@@ -39,7 +39,7 @@ type Agent interface {
 	Redis(agentapi.RedisRequest) (agentapi.RedisResult, error)
 	Fault(service string, f agentapi.Fault) error
 	Activity(agentapi.ActivityRequest) (agentapi.Activity, error)
-	Reset(agentapi.ResetRequest) error
+	Reset(agentapi.ResetRequest) (agentapi.ResetResult, error)
 }
 
 // Runner runs the scenarios of one flow.
@@ -115,6 +115,14 @@ type Case struct {
 	Steps            []StepResult // its lines, in file order
 	Events           []Event      // what happened after each trigger, in time order
 	Logs             []Log        // when it failed: of the services that took part, while it ran
+	Notes            []string     // where its time went, when that is not in its lines
+}
+
+// slow is what is worth a note.
+const slow = 2 * time.Second
+
+func (c *Case) note(format string, a ...any) {
+	c.Notes = append(c.Notes, fmt.Sprintf(format, a...))
 }
 
 // Log is what a service wrote, with the time of each line.
@@ -175,10 +183,10 @@ func (r *Runner) RunFlow(ctx context.Context, fl *flowyard.Flow) Result {
 	}
 	r.stubbed, r.faulty = map[string]bool{}, map[string]bool{}
 	var res Result
-	seen := watched{fl.Topics(model.Kafka), fl.Buckets()}
+	seen := watched{fl.Topics(model.Kafka), r.otherTopics(fl.Topics(model.Kafka)), fl.Buckets()}
 	var rawErr error
 	if len(seen.topics) > 0 {
-		rawErr = r.rawTopics(seen.topics)
+		rawErr = r.rawTopics(slices.Concat(seen.topics, seen.others))
 	}
 	for _, f := range fl.Files {
 		if len(f.Scenarios) == 0 {
@@ -187,7 +195,10 @@ func (r *Runner) RunFlow(ctx context.Context, fl *flowyard.Flow) Result {
 		fmt.Fprintf(r.Out, "\n%s\n", f.Path)
 		hookErr, vars := rawErr, jsonmatch.Vars{}
 		if hookErr == nil && f.ResetFlow {
-			hookErr = r.Agent.Reset(r.ResetFlow)
+			var was agentapi.ResetResult
+			if was, hookErr = r.Agent.Reset(r.ResetFlow); was.Waited() > slow {
+				fmt.Fprintf(r.Out, "  %s\n", waited(was))
+			}
 		}
 		if hookErr == nil {
 			hookErr = r.installStubs(f.BeforeFlow, vars)
@@ -222,6 +233,7 @@ func (r *Runner) RunFlow(ctx context.Context, fl *flowyard.Flow) Result {
 			if len(c.Failures) > 0 && len(c.Steps) > 0 {
 				c.Logs = r.logsOf(ctx, s, &c)
 			}
+			r.putBack(ctx, s, &c)
 			errs := c.Failures
 			passed[s.Name] = len(errs) == 0
 			for _, st := range c.Steps {
@@ -240,6 +252,9 @@ func (r *Runner) RunFlow(ctx context.Context, fl *flowyard.Flow) Result {
 				fmt.Fprintf(r.Out, "  PASS  %s\n", s.Name)
 				res.Passed++
 			}
+			for _, n := range c.Notes {
+				fmt.Fprintf(r.Out, "        %s\n", n)
+			}
 		}
 	}
 	r.RemoveStubs(r.Agent)
@@ -249,6 +264,44 @@ func (r *Runner) RunFlow(ctx context.Context, fl *flowyard.Flow) Result {
 		}
 	}
 	return res
+}
+
+// waited says what a reset waited for.
+func waited(res agentapi.ResetResult) string {
+	out := fmt.Sprintf("the reset waited %s until every message was read: %s", res.Waited().Round(100*time.Millisecond), strings.Join(res.Behind, ", "))
+	if res.Waited() > 10*time.Second {
+		out += ". If it uses Kafka Streams, a shorter commit.interval.ms makes it faster"
+	}
+	return out
+}
+
+// putBack undoes what the Restart lines of a scenario changed. It is not in its time, and neither in the one of the next.
+// If it fails, the next scenario tries again and says so.
+func (r *Runner) putBack(ctx context.Context, s *flowyard.Scenario, c *Case) {
+	if r.Restore == nil || !slices.ContainsFunc(s.Steps(), func(st *flowyard.Step) bool { return st.Kind == flowyard.Restart }) {
+		return
+	}
+	start := time.Now()
+	if err := r.Restore(ctx); err == nil && time.Since(start) > slow {
+		c.note("then it took %s to give back what Restart changed", time.Since(start).Round(100*time.Millisecond))
+	}
+}
+
+// otherTopics are those that the services of the flow publish to and no scenario names. They are only for the diagram.
+func (r *Runner) otherTopics(named []string) []string {
+	var out []string
+	for _, name := range slices.Concat(r.Recorded, r.Workers) {
+		svc := r.LW.Services[name]
+		if svc == nil {
+			continue
+		}
+		for _, e := range svc.Manifest.Provides.Events {
+			if a := e.Address(); r.Kafka && a.Broker == model.Kafka && !slices.Contains(named, a.Name) && !slices.Contains(out, a.Name) {
+				out = append(out, a.Name)
+			}
+		}
+	}
+	return out
 }
 
 // logsOf is what the services that took part in a scenario wrote while it ran: those of its lines, those that called or

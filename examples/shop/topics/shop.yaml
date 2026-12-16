@@ -1,0 +1,23 @@
+asyncapi: 2.6.0
+info: { title: what others publish, version: 0.0.1 }
+channels:
+  product-changed:
+    subscribe:
+      message:
+        payload:
+          type: object
+          required: [type, sku]
+          properties:
+            type: { type: string, enum: [PRICE, PHOTO] }
+            sku: { type: string }
+            price: { type: number }
+            description: { type: string }
+  order-placed:
+    subscribe:
+      message:
+        payload:
+          type: object
+          required: [orderId, skus]
+          properties:
+            orderId: { type: string }
+            skus: { type: array, items: { type: string } }

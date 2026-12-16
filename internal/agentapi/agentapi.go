@@ -38,5 +38,19 @@ type ReachRequest struct {
 	Addresses []string `json:"addresses"`
 }
 
-// ResetTimeout is for the messages that wait, and then again for all the rest.
-const ResetTimeout = 30 * time.Second
+// ResetResult says what a reset waited for.
+type ResetResult struct {
+	WaitedMS int64    `json:"waitedMs,omitempty"`
+	Behind   []string `json:"behind,omitempty"` // the last consumer groups that had messages to read
+}
+
+// Waited is how long it took until every message was read.
+func (r ResetResult) Waited() time.Duration { return time.Duration(r.WaitedMS) * time.Millisecond }
+
+const (
+	// ResetMessagesTimeout is for the messages that wait. It is longer than the 30 s that Kafka Streams takes, by
+	// default, to say what it read.
+	ResetMessagesTimeout = 45 * time.Second
+	// ResetTimeout is for all the rest.
+	ResetTimeout = 30 * time.Second
+)

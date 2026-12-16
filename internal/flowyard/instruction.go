@@ -39,14 +39,15 @@ var forms = []form{
 	{regexp.MustCompile(`(?s)^(?:` + svc + `\s+)?\[REDIS\]\s+(no\s+)?key\s+` + sqlString + `((?:\s+never)?\s+expires.*?)?(?:\s+with\s+(.*))?$`), readRedisKey},
 	{regexp.MustCompile(`(?s)^` + svc + `\s+\[METRICS\]\s+([A-Za-z_:][A-Za-z0-9_:.]*)\s*(\{[^}]*\})?\s+(increases\s+by|does\s+not\s+change|is\s+at\s+least|is\s+at\s+most|is)(?:\s+(\S+))?$`), readMetrics},
 	{regexp.MustCompile(`(?s)^` + svc + `\s+\[HTTP\]\s+([A-Za-z]+)\s+(\S+)\s+responds\s+(\d{3})(?:\s+matching\s+` + sqlString + `)?(?:\s+with\s+(.*))?$`), readHTTPPoll},
+	{regexp.MustCompile(`^\[(SQL|CRATE)\]\s+executes\s+from\s+"([^"\n]+)"\s+on\s+` + svc + `$`), readSQLFile},
 	{regexp.MustCompile(`(?s)^\[(SQL|CRATE)\]\s+executes\s+` + sqlString + `\s+on\s+` + svc + `$`), readSQLExec},
 	{regexp.MustCompile(`(?s)^` + svc + `\s+\[(SQL|CRATE)\]\s+query\s+` + sqlString + `(?:\s+with\s+(.*))?$`), readSQLQuery},
 	{regexp.MustCompile(`(?s)^\[MONGO\]\s+executes\s+(\{.*\})\s+on\s+` + svc + `$`), readMongoExec},
 	{mongoQuery, readMongoQuery},
 	{regexp.MustCompile(`(?s)^` + svc + `\s+\[HTTP\]\s+responds\s+(\d{3})(?:\s+with\s+(.*))?$`), readHTTPResponds},
-	{regexp.MustCompile(`(?s)^(?:` + svc + `\s+)?\[HTTP\]\s+([A-Za-z]+)\s+(\S+)\s+inputs\s+` + svc + `(?:\s+with\s+(.*))?$`), readHTTPRequest},
+	{regexp.MustCompile(`(?s)^(?:` + svc + `\s+)?\[HTTP\]\s+([A-Za-z]+)\s+(\S+)\s+inputs\s+(invalid\s+)?` + svc + `(?:\s+with\s+(.*))?$`), readHTTPRequest},
 	{regexp.MustCompile(`(?s)^(?:` + svc + `\s+)?\[S3\]\s+(inputs|outputs)\s+to\s+\(\s*([^/()\s]+)/([^()]+)\)(?:\s+with\s+(.*))?$`), readS3},
-	{regexp.MustCompile(`(?s)^(?:` + svc + `\s+)?\[(KAFKA_MESSAGE|RABBITMQ|SQS)\]\s+(inputs|outputs)\s+to\s+\(([^)]+)\)(?:\s+with\s+(.*))?$`), readMessage},
+	{regexp.MustCompile(`(?s)^(?:` + svc + `\s+)?\[(KAFKA_MESSAGE|RABBITMQ|SQS)\]\s+(inputs|outputs)\s+(invalid\s+)?to\s+\(([^)]+)\)(?:\s+with\s+(.*))?$`), readMessage},
 }
 
 // mongoQuery is for what comes before "with": the filter may have that word in it.
@@ -91,7 +92,7 @@ func parseInstruction(text string, role Role, line int) (Step, error) {
 	if m := asVar.FindStringSubmatch(text); m != nil && role == Expectation {
 		st.As, text = m[1], strings.TrimSuffix(text, m[0])
 	}
-	if m := fromFile.FindStringSubmatch(text); m != nil && strings.Contains(text, "[S3]") {
+	if m := fromFile.FindStringSubmatch(text); m != nil {
 		st.File, text = m[1], strings.TrimSuffix(text, m[0])
 	}
 	head, headers, with, err := cutTail(text)
@@ -103,6 +104,9 @@ func parseInstruction(text string, role Role, line int) (Step, error) {
 			return st, errors.New("database instructions have no headers")
 		}
 		st.Headers = headers
+		if m := fromFile.FindStringSubmatch(head); m != nil && st.File == "" { // in any order
+			st.File, head = m[1], strings.TrimSuffix(head, m[0])
+		}
 	}
 	what, err := readTimes(&st, head)
 	if err != nil {
@@ -134,7 +138,7 @@ func parseInstruction(text string, role Role, line int) (Step, error) {
 				return st, err
 			}
 		}
-		return st, nil
+		return st, checkFile(st)
 	}
 	return st, errors.New("cannot understand instruction: " + short(text) +
 		" (expected [HTTP] ... inputs [svc], [svc] [HTTP] responds NNN, [KAFKA_MESSAGE] inputs|outputs to (topic), " +
@@ -145,6 +149,28 @@ func parseInstruction(text string, role Role, line int) (Step, error) {
 		"[REDIS] executes \"...\", [REDIS] key \"...\", [svc] [METRICS] name increases by N, [svc] [HTTP] GET /path responds NNN, " +
 		"Fault [svc] responds NNN|delays 3s|is unreachable|ends, Restart [svc] with env {...})")
 }
+
+// takesJSON are the instructions whose JSON may be in a file.
+var takesJSON = []Kind{HTTPRequest, HTTPResponds, HTTPPoll, HTTPMock, MessageInput, MessageOutput, SQLQuery, MongoQuery, RedisExec, RedisKey}
+
+// checkFile says whether the file of a step, if it has one, can be there.
+func checkFile(st Step) error {
+	switch {
+	case st.File == "" || st.Kind == S3Input:
+		return nil
+	case strings.HasPrefix(filepath.ToSlash(st.File), "/") || filepath.IsAbs(st.File):
+		return errFileIsRelative
+	case st.Script:
+		return nil
+	case !slices.Contains(takesJSON, st.Kind):
+		return errors.New("this instruction has no 'from'")
+	case st.HasBody:
+		return errors.New("'with' or 'from', not both")
+	}
+	return nil
+}
+
+var errFileIsRelative = errors.New("the file of 'from' is relative to the folder of the .flowyard file")
 
 // readRequest reads the method and path of an HTTP instruction.
 func readRequest(st *Step, method, path string) error {
@@ -177,7 +203,7 @@ func readHTTPResponds(st *Step, m []string) (string, error) {
 }
 
 func readHTTPRequest(st *Step, m []string) (string, error) {
-	st.Kind, st.Service, st.Target = HTTPRequest, m[0], m[3]
+	st.Kind, st.Service, st.Invalid, st.Target = HTTPRequest, m[0], m[3] != "", m[4]
 	if err := readRequest(st, m[1], m[2]); err != nil {
 		return "", err
 	}
@@ -187,7 +213,10 @@ func readHTTPRequest(st *Step, m []string) (string, error) {
 	if st.Role == Expectation && st.Service == "" {
 		return "", errors.New("a Then HTTP check needs the caller: Then [caller] [HTTP] METHOD /path inputs [target]")
 	}
-	return m[4], nil
+	if st.Role == Expectation && st.Invalid {
+		return "", errInvalidCheck
+	}
+	return m[5], nil
 }
 
 func readSQLExec(st *Step, m []string) (_ string, err error) {
@@ -197,6 +226,14 @@ func readSQLExec(st *Step, m []string) (_ string, err error) {
 	}
 	if st.Role == Expectation {
 		return "", fmt.Errorf("'executes' is an action; to check the database use: Then [svc] [%s] query \"SELECT ...\" with [...]", st.Language)
+	}
+	return "", nil
+}
+
+func readSQLFile(st *Step, m []string) (string, error) {
+	st.Kind, st.Language, st.File, st.Script, st.Service = SQLExec, infra.Language(m[0]), m[1], true, m[2]
+	if st.Role == Expectation {
+		return "", errors.New("'executes' is an action: it goes in a hook, a Given or a When")
 	}
 	return "", nil
 }
@@ -259,7 +296,7 @@ func readS3(st *Step, m []string) (string, error) {
 	case st.Service != "":
 		return "", fmt.Errorf("an action is performed by Envyard; drop the service [%s]", st.Service)
 	case st.File != "" && (path.IsAbs(filepath.ToSlash(st.File)) || filepath.IsAbs(st.File)):
-		return "", errors.New("the file of 'from' is relative to the folder of the .flowyard file")
+		return "", errFileIsRelative
 	case st.File != "" && !empty:
 		return "", errors.New("an S3 object has one content: 'with' or 'from', not both")
 	case st.File == "" && empty:
@@ -271,8 +308,8 @@ func readS3(st *Step, m []string) (string, error) {
 }
 
 func readMessage(st *Step, m []string) (string, error) {
-	st.Service, st.Broker, st.Topic = m[0], brokers[m[1]], strings.TrimSpace(m[3])
-	tag, body := "["+m[1]+"]", m[4]
+	st.Service, st.Broker, st.Invalid, st.Topic = m[0], brokers[m[1]], m[3] != "", strings.TrimSpace(m[4])
+	tag, body := "["+m[1]+"]", m[5]
 	if m[2] == "inputs" {
 		st.Kind = MessageInput
 		switch {
@@ -280,7 +317,7 @@ func readMessage(st *Step, m []string) (string, error) {
 			return "", fmt.Errorf("a Then message check uses 'outputs': Then [svc] %s outputs to (%s) with {...}", tag, st.Topic)
 		case st.Service != "":
 			return "", fmt.Errorf("an action is performed by Envyard; drop the publisher [%s]", st.Service)
-		case strings.TrimSpace(body) == "":
+		case strings.TrimSpace(body) == "" && st.File == "":
 			return "", errors.New("publishing a message needs 'with {...}'")
 		}
 	} else {
@@ -290,6 +327,8 @@ func readMessage(st *Step, m []string) (string, error) {
 			return "", fmt.Errorf("'outputs' is a check: use it with Then (to publish, use %s inputs to (%s))", tag, st.Topic)
 		case st.Service == "":
 			return "", fmt.Errorf("a message check needs the publisher: Then [svc] %s outputs to (%s)", tag, st.Topic)
+		case st.Invalid:
+			return "", errInvalidCheck
 		}
 	}
 	if strings.Contains(st.Topic, "*") && (st.Kind == MessageInput || st.Broker != model.RabbitMQ) {
@@ -297,6 +336,8 @@ func readMessage(st *Step, m []string) (string, error) {
 	}
 	return body, nil
 }
+
+var errInvalidCheck = errors.New("'invalid' is for what Envyard sends: a check is about what a service does")
 
 var errMockInThen = errors.New("Mock sets up a stub: write it before the When, without Then")
 

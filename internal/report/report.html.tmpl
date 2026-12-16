@@ -107,6 +107,7 @@
       <span class="muted">{{base .File}}:{{.Line}} · {{.Duration}}</span>
     </summary>
     <div class="body">
+      {{range .Notes}}<p class="muted">{{.}}</p>{{end}}
       {{if and .Failures (not .Steps)}}<ul class="fail">{{range .Failures}}<li>{{.}}</li>{{end}}</ul>{{end}}
       {{if .Steps}}
       <div class="steps">
@@ -132,6 +133,7 @@
       {{range .Events}}
       <details class="ev" id="{{.ID}}">
         <summary><span class="{{.Verdict}}">{{.N}}. {{.Title}}</span>{{if .Status}} → {{.Status}}{{end}}{{if .Stubbed}}<span class="tag">mock</span>{{end}}{{if .Lines}}<span class="muted"> · line {{.Lines}}</span>{{end}}</summary>
+        {{if .Where}}<div class="muted">{{.Where}}</div>{{end}}
         {{if .Error}}<pre class="bad">{{.Error}}</pre>{{end}}
         {{if .Request}}<div class="muted">{{if .Status}}request{{else}}message{{end}}</div><pre>{{.Request}}</pre>{{end}}
         {{if .Response}}<div class="muted">response</div><pre>{{.Response}}</pre>{{end}}

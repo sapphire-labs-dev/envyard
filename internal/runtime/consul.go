@@ -157,7 +157,11 @@ func (a *Agent) handleConsul(w http.ResponseWriter, r *http.Request) {
 	err := a.consulReset(ctx, req.KV)
 	for _, s := range a.ConsulServices {
 		if err == nil {
-			b, _ := json.Marshal(map[string]any{"ID": consulID(s), "Name": s.Name, "Address": s.Service, "Port": s.Port})
+			entry := map[string]any{"ID": consulID(s), "Name": s.Name, "Address": s.Service, "Port": s.Port}
+			if len(s.Tags) > 0 {
+				entry["Tags"] = s.Tags
+			}
+			b, _ := json.Marshal(entry)
 			err = a.consulDo(ctx, http.MethodPut, "/v1/agent/service/register", b, nil)
 		}
 	}

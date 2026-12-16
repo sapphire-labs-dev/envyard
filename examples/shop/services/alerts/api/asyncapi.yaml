@@ -1,0 +1,11 @@
+asyncapi: 2.6.0
+info: { title: alerts events, version: 0.0.1 }
+channels:
+  price-alert:
+    subscribe:
+      message:
+        payload:
+          type: object
+          required: [sku]
+          properties:
+            sku: { type: string }

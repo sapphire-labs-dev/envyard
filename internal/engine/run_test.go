@@ -196,3 +196,34 @@ func TestFlowsTogether(t *testing.T) {
 		t.Errorf("modes = %v", modes)
 	}
 }
+
+// A pod is replaced when its tag has another image, built here or published, and only then.
+func TestPodsFollowTheirImages(t *testing.T) {
+	for name, opt := range map[string]TestOptions{"built": local, "published": {}} {
+		t.Run(name, func(t *testing.T) {
+			e, m, lw, cat, out := setUp(t)
+			m.ids["published ghcr.io/x/b:latest"] = "id of b"
+			stamp := func() string {
+				m.applied = ""
+				if _, _, err := e.Test(t.Context(), lw, cat, []string{"fb"}, opt); err != nil {
+					t.Fatal(err, out)
+				}
+				_, after, _ := strings.Cut(m.applied, "envyard.io/image: ")
+				id, _, _ := strings.Cut(after, "\n")
+				return id
+			}
+			if a, b := stamp(), stamp(); a != "id of b" || a != b {
+				t.Errorf("the same image: %q, then %q", a, b)
+			}
+			m.ids["published ghcr.io/x/b:latest"], m.ids["ghcr.io/x/b:envyard-dev"] = "another", "another"
+			if got := stamp(); got != "another" {
+				t.Errorf("another image: %q", got)
+			}
+			delete(m.ids, "published ghcr.io/x/b:latest")
+			delete(m.ids, "ghcr.io/x/b:envyard-dev")
+			if a := stamp(); a == "" || a == "another" {
+				t.Errorf("unknown: %q", a)
+			}
+		})
+	}
+}

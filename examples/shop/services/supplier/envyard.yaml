@@ -1,0 +1,9 @@
+apiVersion: envyard.io/v1alpha1
+kind: External
+name: supplier
+port: 8080
+
+provides:
+  http:
+    protobuf: # its answers are Protobuf; the scenarios write them in JSON
+      - { operation: "GET /stock/{sku}", proto: stock.proto, response: Stock }

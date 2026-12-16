@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/sapphire-labs-dev/envyard/internal/model"
@@ -58,6 +59,22 @@ func (d Docker) Build(ctx context.Context, out io.Writer, s *model.LoadedService
 		return runLine(ctx, out, s.Dir, strings.ReplaceAll(b.Command, "{{image}}", image))
 	}
 	return model.Errorf("%s: unknown build type %s", s.Name, b.Type)
+}
+
+// Ports are those that an image says it has, when Docker has the image.
+func (d Docker) Ports(ctx context.Context, image string) []int {
+	out, ok := Capture(ctx, "docker", "image", "inspect", "-f", "{{range $p, $_ := .Config.ExposedPorts}}{{$p}} {{end}}", image)
+	if !ok {
+		return nil
+	}
+	var ports []int
+	for _, p := range strings.Fields(out) {
+		p, _, _ = strings.Cut(p, "/")
+		if n, err := strconv.Atoi(p); err == nil {
+			ports = append(ports, n)
+		}
+	}
+	return ports
 }
 
 // ImageID is the id of an image in Docker, or "" if it is not there.

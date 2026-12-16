@@ -196,7 +196,7 @@ func amqpText(v any) string {
 
 // rabbitPublishing turns the headers of a scenario into properties, for the names that are one, and headers.
 func rabbitPublishing(act agentapi.ProduceAction) amqp.Publishing {
-	p := amqp.Publishing{ContentType: "application/json", DeliveryMode: amqp.Persistent, Body: act.Value, Headers: amqp.Table{}}
+	p := amqp.Publishing{ContentType: "application/json", DeliveryMode: amqp.Persistent, Body: agentapi.Content(act.Value, act.Raw), Headers: amqp.Table{}}
 	props := map[string]*string{"content-type": &p.ContentType, "content-encoding": &p.ContentEncoding,
 		"correlation-id": &p.CorrelationId, "reply-to": &p.ReplyTo, "expiration": &p.Expiration,
 		"message-id": &p.MessageId, "type": &p.Type, "app-id": &p.AppId}

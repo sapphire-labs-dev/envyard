@@ -32,7 +32,10 @@ func (r *Runner) installStubs(steps []flowyard.Step, vars jsonmatch.Vars) error 
 		case flowyard.HTTPMock:
 			stub := agentapi.Stub{Method: st.Method, Path: st.Path, Status: st.Status, Headers: st.Headers}
 			if st.HasBody {
-				stub.Body, _ = json.Marshal(st.Body)
+				stub.Body, stub.Raw = bodyOf(st)
+				if err := r.encode(st.Service, st.Method, st.Path, st.Status, &stub.Body, &stub.Raw, &stub.Headers); err != nil {
+					return fmt.Errorf("line %d: %w", st.Line, err)
+				}
 			}
 			stubs[st.Service] = append(stubs[st.Service], stub)
 		case flowyard.Fault:
@@ -81,6 +84,16 @@ func (r *Runner) installStubs(steps []flowyard.Step, vars jsonmatch.Vars) error 
 	return nil
 }
 
+// bodyOf is what a step sends: JSON or, when it is raw, its bytes.
+func bodyOf(st flowyard.Step) (body json.RawMessage, raw []byte) {
+	if st.Raw {
+		raw, _ = st.RawBytes() // the parser made sure that they can be read
+		return nil, append([]byte{}, raw...)
+	}
+	body, _ = json.Marshal(st.Body)
+	return body, nil
+}
+
 func keep(set map[string]bool, name string, in bool) {
 	if in {
 		set[name] = true
@@ -106,9 +119,9 @@ func withFault(f agentapi.Fault, st flowyard.Step) agentapi.Fault {
 	case st.Unreachable:
 		f.Unreachable, f.Status = true, 0
 	default:
-		f.Unreachable, f.Status, f.Headers, f.Body = false, st.Status, st.Headers, nil
+		f.Unreachable, f.Status, f.Headers, f.Body, f.Raw = false, st.Status, st.Headers, nil, nil
 		if st.HasBody {
-			f.Body, _ = json.Marshal(st.Body)
+			f.Body, f.Raw = bodyOf(st)
 		}
 	}
 	return f
@@ -166,15 +179,25 @@ func (r *Runner) act(st flowyard.Step, timeout time.Duration, vars jsonmatch.Var
 		a := agentapi.HTTPAction{Service: st.Target, Port: svc.Manifest.Port, Method: st.Method, Path: st.Path, Headers: st.Headers,
 			TimeoutMS: max(timeout, agentapi.DefaultHTTPTimeout).Milliseconds()}
 		if st.HasBody {
-			b, _ := json.Marshal(st.Body)
-			a.Body = b
+			a.Body, a.Raw = bodyOf(st)
+			if err := r.encode(st.Target, st.Method, st.Path, 0, &a.Body, &a.Raw, &a.Headers); err != nil {
+				return nil, err
+			}
+		}
+		if e := contract.ProtoEndpoint(svc, st.Method, st.Path); e != nil && e.Response != "" {
+			setDefault(&a.Headers, "Accept", protobufType+", application/json")
 		}
 		res, err := r.Agent.HTTP(a)
+		r.readResponse(st.Target, st.Method, st.Path, &res)
 		return &res, err
 	case flowyard.MessageInput:
-		b, _ := json.Marshal(st.Body)
-		if st.Broker != model.Kafka {
-			return nil, r.Agent.Send(st.Broker, agentapi.ProduceAction{Topic: st.Topic, Headers: st.Headers, Value: b})
+		b, raw := bodyOf(st)
+		if st.Broker != model.Kafka || raw != nil {
+			a := agentapi.ProduceAction{Topic: st.Topic, Headers: st.Headers, Value: b, Raw: raw}
+			if st.Broker == model.Kafka {
+				return nil, r.Agent.Produce(a)
+			}
+			return nil, r.Agent.Send(st.Broker, a)
 		}
 		schema, err := r.schema(st.Topic)
 		if err != nil {
@@ -203,7 +226,7 @@ func (r *Runner) act(st flowyard.Step, timeout time.Duration, vars jsonmatch.Var
 		if err != nil {
 			return nil, err
 		}
-		_, err = r.Agent.SQL(agentapi.SQLRequest{URL: url, SQL: st.SQL})
+		_, err = r.Agent.SQL(agentapi.SQLRequest{URL: url, SQL: st.SQL, Script: st.Script})
 		return nil, err
 	}
 	return nil, fmt.Errorf("line %d: not an action", st.Line)

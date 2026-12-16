@@ -61,6 +61,15 @@ envyard test --local all            # builds the services, deploys each flow and
 envyard ui                          # the same from the browser
 ```
 
+**3. Use it with your services:**
+
+```bash
+envyard init                        # creates envyard-workspace.yaml; --from docker-compose.yml converts one
+envyard add service ../orders       # writes its envyard.yaml from its files (Spring Boot: port, databases, topics, calls...)
+```
+
+What it could not find is a `TODO` in the file. See [Starting a workspace](docs/reference.md#starting-a-workspace).
+
 `envyard --help` lists every command; `envyard <command> --help` shows its options and examples.
 
 ## 1. Validate scenarios (`check`)
@@ -159,6 +168,19 @@ Scenario: the supplier fails, and comes back
   Then [catalog] [METRICS] catalog_cache_total{result="miss"} increases by 1
 ```
 
+It can say that nothing else may be there, that something has to stay, or break a contract on purpose:
+
+```
+Scenario: an order has the prices of its products, and no others
+  When [KAFKA_MESSAGE] inputs to (order-placed) with { "orderId": "1", "skus": ["TABLE"] }
+  Then [pricing] [KAFKA_MESSAGE] outputs to (order-priced) with { "prices": { "$exactly": { "TABLE": 120 } } }
+  Then still [REDIS] key "price:LAMP"
+
+Scenario: a corrupt message changes nothing
+  When [KAFKA_MESSAGE] inputs to (product-changed) with raw "not even JSON"
+  Then not [pricing] [KAFKA_MESSAGE] outputs to (order-priced)
+```
+
 It can also send and check `headers {...}`, follow an id along the flow with a variable, and stand in for the
 services that would answer a message:
 
@@ -235,8 +257,10 @@ envyard ui          # opens http://localhost:7070
 - **Map** of the workspace architecture; pick a flow to see what runs for real, what is mocked and what is left out.
 - **Run** test/up/down with the same options as the CLI, following a **live pipeline**. A run can be
   cancelled, as with Ctrl+C in the terminal.
-- **History** of runs with the report (sequence diagrams) and the log.
+- **Scenarios**: every one as it is written, with its last results and a button to run only it.
+- **History** of runs with the report (sequence diagrams), the last messages of what failed and the logs, by step.
 - **Insights**: flaky and slower scenarios, failures by cause and contract coverage.
+- **Cluster**: the pods, how many times they restarted and why. Ctrl+K searches scenarios, flows and services.
 
 To share one machine among several teams, and to run from the CI, there is `envyard server`: one cluster, with a login, a
 queue and a namespace for each team. See the [reference](docs/reference.md#a-server-for-several-teams).
@@ -247,7 +271,8 @@ The app is embedded in the binary. To work on it: `cd ui && npm install && npm r
 
 ## 7. Adopting it in your project
 
-1. **In each service repository**, create an `envyard.yaml`:
+1. **In each service repository**, there is an `envyard.yaml`. `envyard add service <folder>` writes the first version; this is
+   what is in it:
 
    ```yaml
    apiVersion: envyard.io/v1alpha1
@@ -304,6 +329,7 @@ cmd/envyard-runtime  in-cluster binary: recording proxy and agent
 internal/agentapi    what the CLI and the agent say to each other
 internal/engine      orchestration (deploy, test) shared by the CLI and the UI
 internal/ui          server of `envyard ui` (embedded app)
+internal/scaffold    `envyard init` and `envyard add service`: what the files of a service say of it
 internal/server      `envyard server`: teams, login, memory, and the client of `envyard submit`
 internal/history     the runs, and what they say: flaky scenarios, causes, bug reports
 internal/coverage    contracts against scenarios and runs
@@ -326,6 +352,7 @@ examples/reviews     HTTP service with MongoDB and S3 (Node.js)
 examples/shipping    RabbitMQ and SQS (Node.js, Spring and Python)
 examples/sensors     Consul (configuration and discovery) and CrateDB beside Postgres (Spring and Python)
 examples/catalog     Redis, metrics, faults, restarts, a table of cases, a topic and an API of somebody else (Go)
+examples/shop        Kafka Streams, exact objects, corrupt messages, invalid requests and Protobuf over HTTP (Spring)
 examples/fleet       Consul (keys from a file), CrateDB, MongoDB and Kafka together (Vert.x)
 ```
 

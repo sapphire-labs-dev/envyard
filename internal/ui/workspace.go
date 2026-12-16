@@ -71,9 +71,11 @@ type fileView struct {
 }
 
 type scenarioView struct {
-	Name  string     `json:"name"`
-	Line  int        `json:"line"`
-	Steps []stepView `json:"steps"`
+	Name   string     `json:"name"`
+	Line   int        `json:"line"`
+	Row    int        `json:"row"` // of its table of Examples; 0: none
+	Steps  []stepView `json:"steps"`
+	Errors []string   `json:"errors"`
 }
 
 type stepView struct {
@@ -163,7 +165,7 @@ func viewOfService(lw *model.LoadedWorkspace, r *routes, s *model.LoadedService)
 func viewOfFile(f *flowyard.File, path string) fileView {
 	fv := fileView{Path: path, Scenarios: []scenarioView{}}
 	for _, s := range f.Scenarios {
-		sv := scenarioView{Name: s.Name, Line: s.Line, Steps: []stepView{}}
+		sv := scenarioView{Name: s.Name, Line: s.Line, Row: s.Row, Steps: []stepView{}, Errors: nonNil(slices.Concat(f.Errors, s.Errors))}
 		for _, st := range s.Steps() {
 			sv.Steps = append(sv.Steps, stepView{Line: st.Line, Role: runner.RoleOf(*st), Text: st.Text})
 		}

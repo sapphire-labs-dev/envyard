@@ -42,7 +42,8 @@ type Docker interface {
 	BuildRuntime(ctx context.Context, version string) (image string, err error)
 	ImageID(ctx context.Context, image string) string
 	EnsureRegistry(ctx context.Context, port int) error
-	RegistryHas(ctx context.Context, image string) bool
-	Ask(ctx context.Context, image string) (execx.ImageStatus, string)
+	RegistryHas(ctx context.Context, image string) (digest string, ok bool)
+	// Ask says whether an image is in its registry: with its digest if it is, or else with why not.
+	Ask(ctx context.Context, image string) (status execx.ImageStatus, text string)
 	Logins(hosts []string) (map[string]execx.Login, error)
 }

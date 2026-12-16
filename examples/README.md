@@ -12,6 +12,7 @@ All of them need Docker, kind and kubectl. "Maven" means that the example also n
 | `ledger` | Avro and Protobuf messages, with and without a Schema Registry, and MySQL (Go, Spring and Python) | Maven |
 | `shipping` | RabbitMQ and SQS (Node.js, Spring and Python) | Maven |
 | `sensors` | Consul and CrateDB beside Postgres (Spring and Python) | Maven |
+| `shop` | Two services reading one topic, one with Kafka Streams; exact objects, corrupt messages, requests that are wrong on purpose, what has to stay, and Protobuf over HTTP | Maven |
 | `fleet` | Consul, CrateDB, MongoDB and Kafka together (Vert.x) | Maven |
 
 Start with `request-reply`:

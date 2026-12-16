@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kadm"
@@ -30,16 +31,20 @@ func (a *Agent) handleActivity(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		out.Seen += p.Seen
-		out.Busy = out.Busy || p.Open > 0
+		if p.Open > 0 {
+			out.Busy, out.Why = true, svc+" did not answer a request yet"
+		}
 	}
 	if req.Kafka && len(a.Kafka) > 0 {
-		busy, seen, err := a.kafkaActivity(ctx)
+		group, seen, err := a.kafkaActivity(ctx)
 		if err != nil {
 			fail(w, http.StatusBadGateway, err)
 			return
 		}
 		out.Seen += seen
-		out.Busy = out.Busy || busy
+		if group != "" {
+			out.Busy, out.Why = true, "the consumer group "+group+" did not commit every message yet"
+		}
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -57,16 +62,16 @@ func (a *Agent) proxyActivity(ctx context.Context, svc string) (p agentapi.Proxy
 	return p, nil
 }
 
-func (a *Agent) kafkaActivity(ctx context.Context) (busy bool, seen int64, err error) {
+func (a *Agent) kafkaActivity(ctx context.Context) (group string, seen int64, err error) {
 	cl, err := a.client()
 	if err != nil {
-		return false, 0, err
+		return "", 0, err
 	}
 	defer cl.Close()
 	adm := kadm.NewClient(cl)
 	ends, err := adm.ListEndOffsets(ctx)
 	if err != nil {
-		return false, 0, err
+		return "", 0, err
 	}
 	ends.Each(func(o kadm.ListedOffset) {
 		if o.Topic != "__consumer_offsets" && o.Err == nil {
@@ -75,14 +80,18 @@ func (a *Agent) kafkaActivity(ctx context.Context) (busy bool, seen int64, err e
 	})
 	groups, err := adm.ListGroups(ctx)
 	if err != nil {
-		return false, 0, err
+		return "", 0, err
 	}
 	lags, err := adm.Lag(ctx, groups.Groups()...)
 	if err != nil {
-		return false, 0, err
+		return "", 0, err
 	}
-	for _, p := range lagParts(lags) {
-		busy = busy || (p.members && p.commit >= 0 && p.lag > 0)
+	behind := slices.DeleteFunc(lagParts(lags), func(p lagPart) bool { return !p.members || p.commit < 0 || p.lag <= 0 })
+	if behind, err = a.withMessages(ctx, behind); err != nil { // a transaction leaves lag without messages, for good
+		return "", 0, err
 	}
-	return busy, seen, nil
+	if i := slices.IndexFunc(behind, func(p lagPart) bool { return p.lag > 0 }); i >= 0 {
+		group = behind[i].group
+	}
+	return group, seen, nil
 }

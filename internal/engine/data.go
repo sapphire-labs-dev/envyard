@@ -84,5 +84,6 @@ func (j *job) clean(agent *runner.AgentClient, r *runner.Runner, keepData bool) 
 		return nil
 	}
 	j.say("cleaning what other runs left (--keep-data keeps it)")
-	return agent.Reset(r.ResetFlow)
+	_, err = agent.Reset(r.ResetFlow)
+	return err
 }

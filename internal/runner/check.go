@@ -78,21 +78,22 @@ func checkResponse(st flowyard.Step, resp *agentapi.HTTPResult, vars jsonmatch.V
 }
 
 func (r *Runner) checkRequest(st flowyard.Step, vars jsonmatch.Vars) (got found, err error) {
-	recs, err := r.Agent.Records(st.Target)
+	recs, err := r.records(st.Target)
 	if err != nil {
 		return got, err
 	}
-	var near []string
+	var near []miss
 	for _, rec := range recs {
 		if rec.Method != st.Method || !samePath(st.Path, rec.Path) {
 			continue
 		}
 		if rec.Caller != st.Service {
-			near = append(near, fmt.Sprintf("%s %s came from [%s], not [%s]", rec.Method, rec.Path, callerName(rec), st.Service))
+			near = append(near, miss{fmt.Sprintf("%s %s came from [%s], not [%s]", rec.Method, rec.Path, callerName(rec), st.Service),
+				1 + distance(st, rec.RequestHeaders, rec.RequestBody, vars)})
 			continue
 		}
 		if rec.RequestCut && st.HasBody {
-			near = append(near, fmt.Sprintf("%s %s has a body over 1 MB, which cannot be compared; check it without 'with'", rec.Method, rec.Path))
+			near = append(near, miss{fmt.Sprintf("%s %s has a body over 1 MB, which cannot be compared; check it without 'with'", rec.Method, rec.Path), farOff})
 			continue
 		}
 		d, captured := diff(st, rec.RequestHeaders, rec.RequestBody, "request", vars)
@@ -100,11 +101,11 @@ func (r *Runner) checkRequest(st flowyard.Step, vars jsonmatch.Vars) (got found,
 			got.add(st, captured, text(rec.RequestBody))
 			continue
 		}
-		near = append(near, d)
+		near = append(near, miss{d, distance(st, rec.RequestHeaders, rec.RequestBody, vars)})
 	}
 	got.why = fmt.Sprintf("[%s] did not call [%s] with %s %s", st.Service, st.Target, st.Method, st.Path)
 	if len(near) > 0 {
-		got.why += "; closest:\n" + strings.Join(near, "\n")
+		got.why += "; " + closest(near, 3)
 	} else {
 		got.why += "; " + seen(recs)
 	}
@@ -116,17 +117,17 @@ func (r *Runner) checkMessage(st flowyard.Step, vars jsonmatch.Vars) (got found,
 	if err != nil {
 		return got, err
 	}
-	var near []string
+	var near []miss
 	for _, m := range msgs {
 		if m.Mocked || m.From == agentapi.AgentName {
 			continue // Envyard published it, not the service
 		}
 		if m.From != "" && m.From != st.Service {
-			near = append(near, fmt.Sprintf("a message came from [%s], not [%s]", m.From, st.Service))
+			near = append(near, miss{fmt.Sprintf("a message came from [%s], not [%s]", m.From, st.Service), 1 + distance(st, m.Headers, m.Value, vars)})
 			continue
 		}
 		if m.Error != "" && st.HasBody {
-			near = append(near, "a message that cannot be read: "+m.Error)
+			near = append(near, miss{"a message that cannot be read: " + m.Error, farOff})
 			continue
 		}
 		d, captured := diff(st, m.Headers, m.Value, "message", vars)
@@ -134,13 +135,13 @@ func (r *Runner) checkMessage(st flowyard.Step, vars jsonmatch.Vars) (got found,
 			got.add(st, captured, text(m.Value))
 			continue
 		}
-		near = append(near, d)
+		near = append(near, miss{d, distance(st, m.Headers, m.Value, vars)})
 	}
 	msg := fmt.Sprintf("no matching message on (%s)", st.Topic)
 	if len(near) == 0 {
 		got.why = msg + "; nothing was published after the trigger"
 	} else {
-		got.why = fmt.Sprintf("%s; %d message(s) seen, closest:\n%s", msg, len(near), near[0])
+		got.why = fmt.Sprintf("%s; %d message(s) seen, %s", msg, len(near), closest(near, 1))
 	}
 	return got, nil
 }
@@ -150,13 +151,13 @@ func (r *Runner) checkObject(st flowyard.Step, vars jsonmatch.Vars) (got found, 
 	if err != nil {
 		return got, err
 	}
-	var near []string
+	var near []miss
 	for _, o := range objects {
 		if o.Mine {
 			continue // Envyard wrote it, not the service
 		}
 		if o.Error != "" && st.HasBody {
-			near = append(near, o.Key+" cannot be compared: "+o.Error)
+			near = append(near, miss{o.Key + " cannot be compared: " + o.Error, farOff})
 			continue
 		}
 		d, captured := objectDiff(st, o.Headers, o.Body, vars)
@@ -164,13 +165,13 @@ func (r *Runner) checkObject(st flowyard.Step, vars jsonmatch.Vars) (got found, 
 			got.add(st, captured, text(o.Body))
 			continue
 		}
-		near = append(near, o.Key+" "+d)
+		near = append(near, miss{o.Key + " " + d, distance(st, o.Headers, o.Body, vars)})
 	}
 	msg := fmt.Sprintf("no matching object on (%s/%s)", st.Bucket, st.Key)
 	if len(near) == 0 {
 		got.why = msg + "; nothing was written there after the trigger"
 	} else {
-		got.why = fmt.Sprintf("%s; %d object(s) seen, closest:\n%s", msg, len(near), near[0])
+		got.why = fmt.Sprintf("%s; %d object(s) seen, %s", msg, len(near), closest(near, 1))
 	}
 	return got, nil
 }
@@ -225,7 +226,8 @@ func rowsDiff[T any](st flowyard.Step, rows []T, what string, vars jsonmatch.Var
 		got.add(st, nil, actual)
 		return got
 	}
-	if _, one := st.Body.(map[string]any); one {
+	body, _ := jsonmatch.Inside(st.Body)
+	if _, one := body.(map[string]any); one {
 		for _, row := range actual.([]any) {
 			if d, captured := jsonmatch.MatchVars(st.Body, row, vars); len(d) == 0 {
 				got.add(st, captured, row)
@@ -250,6 +252,38 @@ func diff(st flowyard.Step, headers map[string]string, body, what string, vars j
 		return fmt.Sprintf("%s differs: %s (got %s)", what, strings.Join(d, "; "), short(body)), nil
 	}
 	return "", captured
+}
+
+// miss is something that happened and is not what a check describes: why, and how far it is from being it.
+type miss struct {
+	why string
+	off int
+}
+
+// farOff is for what cannot be read.
+const farOff = 1 << 20
+
+// closest shows the misses with the fewest differences, up to a number of them.
+func closest(all []miss, most int) string {
+	slices.SortStableFunc(all, func(a, b miss) int { return a.off - b.off })
+	lines := []string{"closest:"}
+	for _, m := range all[:min(len(all), most)] {
+		lines = append(lines, m.why)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// distance is how many of the values that a step expects are not in a request, message or object.
+func distance(st flowyard.Step, headers map[string]string, body string, vars jsonmatch.Vars) int {
+	wrong, _ := jsonmatch.MatchMessage(st.Headers, false, nil, headers, "", "", st.Kind != flowyard.MessageOutput, vars)
+	if !st.HasBody {
+		return len(wrong)
+	}
+	actual, err := jsonmatch.Decode(body)
+	if err != nil {
+		actual = body
+	}
+	return len(wrong) + jsonmatch.Distance(st.Body, actual, vars)
 }
 
 // objectDiff is diff for S3 objects. When the step expects text, the content is compared as text.

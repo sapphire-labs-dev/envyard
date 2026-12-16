@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"maps"
@@ -47,7 +48,7 @@ func (j *job) deploy(ctx context.Context, opt DeployOptions) (string, error) {
 		{StageCluster, func() error { return j.alone(func() error { return j.useCluster(ctx) }) }},
 		{StageImages, func() (err error) { runtimeImage, err = j.loadImages(ctx, opt); return err }},
 		{StageNamespace, func() (err error) {
-			objs, err = render.Render(j.lw, j.p, render.Options{BuildID: buildID, RuntimeImage: runtimeImage, NoNodePort: j.Shared != nil})
+			objs, err = render.Render(j.lw, j.p, render.Options{Images: j.stamps(buildID), RuntimeImage: runtimeImage, NoNodePort: j.Shared != nil})
 			if err != nil {
 				return err
 			}
@@ -71,6 +72,15 @@ func (j *job) deploy(ctx context.Context, opt DeployOptions) (string, error) {
 		}
 	}
 	return resources, nil
+}
+
+// stamps say which image each service runs, for its pod. One that is not known is taken for a new one.
+func (j *job) stamps(unknown string) map[string]string {
+	out := map[string]string{}
+	for service, id := range j.ids {
+		out[service] = cmp.Or(id, unknown)
+	}
+	return out
 }
 
 // clusterError is a cluster that does not come up: no flow can run.

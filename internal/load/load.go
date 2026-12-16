@@ -168,6 +168,19 @@ func serviceDir(ctx context.Context, lw *model.LoadedWorkspace, name string, ref
 	return "", "", "", false, model.Errorf("services.%s: 'path' or 'repo' is required", name)
 }
 
+// NameIn is the name in the manifest of a folder; ok is false when it has no manifest.
+func NameIn(dir string) (name string, ok bool) {
+	var m struct {
+		Name string `yaml:"name"`
+	}
+	data, err := os.ReadFile(filepath.Join(dir, ServiceManifest))
+	if err != nil {
+		return "", false
+	}
+	_ = yaml.Unmarshal(data, &m) // who loads it says what is wrong
+	return m.Name, true
+}
+
 func readYAML(file string, out any, kinds ...string) error {
 	data, err := os.ReadFile(file)
 	if err != nil {

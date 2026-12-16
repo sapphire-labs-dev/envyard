@@ -122,6 +122,9 @@ func (f *planFlags) makePlan(ctx context.Context, args []string) (*model.LoadedW
 		if err != nil {
 			return nil, nil, err
 		}
+		if n := len(cat.Broken(name)); n > 0 {
+			fmt.Fprintf(os.Stderr, "warning: %d scenario(s) of '%s' have errors and are left out (run 'envyard check')\n", n, name)
+		}
 		flows = append(flows, fl)
 	}
 	if len(flows) == 0 {

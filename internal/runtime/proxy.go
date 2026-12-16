@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 )
@@ -128,7 +129,7 @@ func (p *Proxy) Handler() http.Handler {
 			return
 		}
 		if st, ok := p.stubFor(r); ok {
-			p.answer(w, rec, st.Status, st.Headers, st.Body)
+			p.answer(w, rec, st.Status, st.Headers, agentapi.Content(st.Body, st.Raw))
 			return
 		}
 		rp.ServeHTTP(w, r.WithContext(contextWith(r, rec)))
@@ -137,7 +138,7 @@ func (p *Proxy) Handler() http.Handler {
 
 // answer is for what does not get to the service.
 func (p *Proxy) answer(w http.ResponseWriter, rec *agentapi.Record, status int, headers map[string]string, body []byte) {
-	rec.Status, rec.ResponseBody, rec.Stubbed = status, string(body), true
+	rec.Status, rec.ResponseBody, rec.Stubbed = status, truncate(body), true
 	p.add(*rec)
 	if len(body) > 0 {
 		w.Header().Set("Content-Type", "application/json")
@@ -176,7 +177,7 @@ func (p *Proxy) fails(w http.ResponseWriter, r *http.Request, rec *agentapi.Reco
 		panic(http.ErrAbortHandler)
 	}
 	if f.Status > 0 {
-		p.answer(w, rec, f.Status, f.Headers, f.Body)
+		p.answer(w, rec, f.Status, f.Headers, agentapi.Content(f.Body, f.Raw))
 		return true
 	}
 	return false
@@ -347,8 +348,14 @@ func readable(body []byte, h http.Header) []byte {
 func truncate(b []byte) string {
 	if len(b) > maxBody {
 		b = b[:maxBody]
+		for range utf8.UTFMax { // not in the middle of a character
+			if r, n := utf8.DecodeLastRune(b); r != utf8.RuneError || n != 1 {
+				break
+			}
+			b = b[:len(b)-1]
+		}
 	}
-	return string(b)
+	return headerText(b)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

@@ -11,6 +11,7 @@ type Fault struct {
 	Status  int               `json:"status,omitempty"`
 	Headers map[string]string `json:"headers,omitempty"`
 	Body    json.RawMessage   `json:"body,omitempty"`
+	Raw     []byte            `json:"raw,omitzero"` // the bytes to answer, instead of Body
 }
 
 // FaultRequest replaces the fault of a service's proxy.
@@ -52,8 +53,9 @@ type ActivityRequest struct {
 // Activity says whether there is something going on now and how much happened until now: if Seen is the same later, nothing
 // else did.
 type Activity struct {
-	Busy bool  `json:"busy"`
-	Seen int64 `json:"seen"`
+	Busy bool   `json:"busy"`
+	Seen int64  `json:"seen"`
+	Why  string `json:"why,omitempty"` // when it is busy
 }
 
 // ProxyActivity is the part of a proxy.

@@ -1,0 +1,27 @@
+apiVersion: envyard.io/v1alpha1
+kind: Service
+name: alerts
+
+image:
+  # repository: ghcr.io/acme/alerts  # its published image, for who does not build it
+  build: { type: jib }  # pom.xml. Envyard brings jib: the project does not need to have it
+
+worker: true  # no web starter: it has no HTTP port
+resources: { memory: 768Mi }
+
+env:
+  JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=75 -XX:+UseSerialGC -XX:TieredStopAtLevel=1"
+
+provides:
+  events:
+    - topic: price-alert  # AlertsApplication.java:31
+      asyncapi: api/asyncapi.yaml
+
+consumes:
+  - topic: product-changed  # AlertsApplication.java:26
+
+requires:
+  infra:
+    kafka:  # a dependency of the project
+      env:
+        SPRING_KAFKA_BOOTSTRAPSERVERS: "{{bootstrapServers}}"

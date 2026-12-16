@@ -2,12 +2,15 @@ package execx
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 
@@ -221,15 +224,25 @@ const (
 // Ask looks for an image in its own registry, with the docker logins of this machine. It does not pull it.
 // The text is the answer of the registry when the status is ImageUnknown.
 func (Docker) Ask(ctx context.Context, image string) (ImageStatus, string) {
-	if _, ok := Capture(ctx, "docker", "buildx", "imagetools", "inspect", image); ok {
-		return ImageFound, ""
+	if out, ok := Capture(ctx, "docker", "buildx", "imagetools", "inspect", image); ok {
+		return ImageFound, digestOf(out)
 	}
 	// why it failed is not worth reading: with Podman, or without buildx, it says nothing about the image
 	out, ok := Capture(ctx, "docker", "manifest", "inspect", image)
 	if ok {
-		return ImageFound, ""
+		return ImageFound, digestOf(out)
 	}
 	return imageStatus(out), strings.TrimSpace(out)
+}
+
+var digestLine = regexp.MustCompile(`(?m)^Digest:\s+(sha256:[0-9a-f]{64})\s*$`)
+
+// digestOf identifies an image by what a registry says of it: its digest or, when it is not there, a hash of the text.
+func digestOf(description string) string {
+	if m := digestLine.FindStringSubmatch(description); m != nil {
+		return m[1]
+	}
+	return fmt.Sprintf("text:%x", sha256.Sum256([]byte(description)))
 }
 
 func imageStatus(answer string) ImageStatus {

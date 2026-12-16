@@ -13,6 +13,8 @@ type ConsulService struct {
 	Service string `json:"service"` // its host in the cluster, which is its proxy
 	Port    int    `json:"port"`
 	Name    string `json:"name"` // in Consul
+
+	Tags []string `json:"tags,omitempty"`
 }
 
 // ConsulRequest has the keys of Consul when a flow starts, with their values.

@@ -39,3 +39,21 @@ func TestPendingConsumers(t *testing.T) {
 		t.Errorf("pending = %v", got)
 	}
 }
+
+// Kafka answers a topic once, and its client takes the missing answers for an error.
+func TestTopicsOfConsumersAreAskedOnce(t *testing.T) {
+	got := topicsOf([]agentapi.Consumer{{Service: "b", Topic: "z"}, {Service: "c", Topic: "z"}, {Service: "c", Topic: "a"}})
+	if strings.Join(got, ",") != "a,z" {
+		t.Errorf("topics = %v", got)
+	}
+}
+
+func TestMembersOfPodsThatAreGone(t *testing.T) {
+	pods := []pod{{ip: "10.0.0.1", service: "a"}, {ip: "10.0.0.2", service: "b", stopping: true}}
+	groups := []group{{name: "g", members: []member{{id: "old", ip: "10.0.0.9"}, {id: "new", ip: "10.0.0.1"}, {id: "stopping", ip: "10.0.0.2"}}},
+		{name: "unknown", members: []member{{id: "x", ip: ""}, {id: "y", ip: "127.0.0.1"}}}}
+	got := gone(groups, pods)
+	if len(got) != 1 || len(got["g"]) != 1 || got["g"][0] != "old" {
+		t.Errorf("got %v", got)
+	}
+}

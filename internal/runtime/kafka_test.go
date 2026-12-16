@@ -84,7 +84,7 @@ func TestTransactions(t *testing.T) {
 	must(g.CommitRecords(ctx, read.Records()...))
 	wait, stop := context.WithTimeout(ctx, 20*time.Second)
 	defer stop()
-	if err := a.waitNoLag(wait); err != nil {
+	if err := a.waitNoLag(wait, &agentapi.ResetResult{}); err != nil {
 		t.Errorf("the reset waits for what nobody can read: %v", err)
 	}
 
@@ -99,7 +99,7 @@ func TestResetStartsWithTheMessages(t *testing.T) {
 	a := NewAgent("ns", []string{"kafka:9092"})
 	req := agentapi.ResetRequest{Databases: []string{"postgres://x"}, Redis: "redis:6379", Kafka: true, SQS: true}
 	var got []string
-	for _, s := range append(a.resetMessages(req), a.resetData(req)...) {
+	for _, s := range append(a.resetMessages(req, &agentapi.ResetResult{}), a.resetData(req)...) {
 		got = append(got, s.name)
 	}
 	want := []string{"sqs", "kafka", "sqs", "postgres", "redis"}

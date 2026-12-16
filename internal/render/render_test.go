@@ -66,7 +66,7 @@ func TestOrdersOnlyRendersMocksBehindRealServiceNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	objs, err := render.Render(lw, p, render.Options{BuildID: "123"})
+	objs, err := render.Render(lw, p, render.Options{Images: map[string]string{"orders": "sha256:123", "gateway": "sha256:123"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +75,7 @@ func TestOrdersOnlyRendersMocksBehindRealServiceNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, s := range []string{"kind: Namespace", `CREATE DATABASE "orders"`, "redpanda", "wiremock/wiremock",
-		"stoplight/prism", "create-payment.json", `envyard.io/build-id: "123"`} {
+		"stoplight/prism", "create-payment.json", "envyard.io/image: sha256:123", "type: Recreate"} {
 		if !strings.Contains(y, s) {
 			t.Errorf("yaml missing %q", s)
 		}
@@ -151,7 +151,7 @@ func TestWorkerRunsWithoutPortProbeOrProxy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	objs, err := render.Render(lw, p, render.Options{BuildID: "1", RuntimeImage: "runtime"})
+	objs, err := render.Render(lw, p, render.Options{RuntimeImage: "runtime"})
 	if err != nil {
 		t.Fatal(err)
 	}

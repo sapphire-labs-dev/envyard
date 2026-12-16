@@ -3,8 +3,11 @@
   import RunView from './views/RunView.svelte';
   import HistoryView from './views/HistoryView.svelte';
   import InsightsView from './views/InsightsView.svelte';
+  import ScenariosView from './views/ScenariosView.svelte';
+  import ClusterView from './views/ClusterView.svelte';
+  import Search from './views/Search.svelte';
   import Icon from './lib/Icon.svelte';
-  import { get } from './lib/api.js';
+  import { get, post } from './lib/api.js';
 
   let workspace = $state(null);
   let error = $state('');
@@ -32,8 +35,38 @@
 
   function changed() { version++; loadCluster(); }
 
-  const views = [['map', 'Map', 'map'], ['run', 'Run', 'play'], ['history', 'History', 'clock'], ['insights', 'Insights', 'chart']];
+  const views = [['map', 'Map', 'map'], ['scenarios', 'Scenarios', 'list'], ['run', 'Run', 'play'], ['history', 'History', 'clock'],
+    ['insights', 'Insights', 'chart'], ['cluster', 'Cluster', 'cluster']];
+
+  let searching = $state(false);
+  let focus = $state('');
+  let flow = $state(params.get('flow') || '');
+  function shortcut(e) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); searching = !!workspace && !searching; }
+  }
+  function go(item) {
+    searching = false; focus = item.focus || '';
+    if (item.flow) flow = item.flow;
+    view = item.view;
+  }
+
+  // starts a run from a page that is not the one of the runs, and shows it
+  let failed = $state('');
+  async function start(request) {
+    failed = '';
+    try {
+      // as that flow ran the last time: what was built here, which versions. A working copy (a=../a) is only of that command
+      const last = (await get('api/runs')).find((r) => r.request.kind === 'test' && (r.request.flow === request.flow || !r.request.flow))?.request;
+      const { local = [], tags, refs, with: more, mock } = last || {};
+      const run = await post('api/runs', { local: (local || []).filter((l) => !l.includes('=')), tags, refs, with: more, mock, ...request });
+      current = run.id; view = 'run';
+      changed();
+    } catch (e) { failed = e.message; }
+  }
 </script>
+
+<svelte:window onkeydown={shortcut} />
+{#if searching}<Search {workspace} pages={views} ongo={go} onclose={() => (searching = false)} />{/if}
 
 <div class="app">
   <aside class="sidebar">
@@ -55,6 +88,7 @@
           {#if id === 'run' && cluster?.busy}<span class="dot running"></span>{/if}
         </button>
       {/each}
+      <button onclick={() => (searching = true)} disabled={!workspace}><Icon name="search" /> Search <span class="faint small">Ctrl K</span></button>
     </nav>
 
     <div class="grow"></div>
@@ -90,7 +124,12 @@
     {:else if !workspace}
       <div class="center muted">Loading the workspace…</div>
     {:else if view === 'map'}
-      <MapView {workspace} initialFlow={params.get('flow') || ''} />
+      {#key flow}<MapView {workspace} initialFlow={flow} />{/key}
+    {:else if view === 'scenarios'}
+      {#if failed}<p class="bad" style="padding: 10px 28px; margin: 0">{failed}</p>{/if}
+      <ScenariosView {workspace} {version} {focus} onrun={start} onopen={(id) => { selected = id; view = 'history'; }} />
+    {:else if view === 'cluster'}
+      <ClusterView {cluster} />
     {:else if view === 'run'}
       <RunView {workspace} {cluster} {info} bind:current onchange={changed} />
     {:else if view === 'insights'}

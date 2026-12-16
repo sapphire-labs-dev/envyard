@@ -171,15 +171,26 @@ func Files(name, role string, files map[string][]byte) (configMap, volume Object
 	return configMap, Object{"name": "files", "configMap": Object{"name": name, "items": items}}
 }
 
-// Resources requests half the memory limit: more pods fit on a laptop, runaway JVMs are capped.
+// Resources requests half the memory limit and next to no CPU, whatever its limit: more pods fit on a laptop, where only
+// one or two of them work at a time, and runaway JVMs are capped.
 func Resources(memory, cpu string) Object {
 	req := Object{"memory": halfOf(memory), "cpu": "50m"}
 	lim := Object{"memory": memory}
 	if cpu != "" {
-		req["cpu"] = cpu
 		lim["cpu"] = cpu
+		if m := quantity.FindStringSubmatch(cpu); m != nil && m[2] == "m" {
+			if n, _ := strconv.Atoi(m[1]); n < 50 { // a request cannot be over the limit
+				req["cpu"] = cpu
+			}
+		}
 	}
 	return Object{"requests": req, "limits": lim}
+}
+
+// Recreate makes a Deployment stop its pod before it starts the new one. With one replica, Kubernetes would otherwise keep
+// the old one until the new one is ready, and wait forever when the two do not fit.
+func Recreate(deployment Object) {
+	deployment["spec"].(Object)["strategy"] = Object{"type": "Recreate"}
 }
 
 var quantity = regexp.MustCompile(`^(\d+)([A-Za-z]*)$`)

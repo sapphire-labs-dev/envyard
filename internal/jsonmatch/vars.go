@@ -34,6 +34,13 @@ func MatchVars(expected, actual any, vars Vars) ([]string, Vars) {
 	return m.result()
 }
 
+// Distance is how many of the expected values an actual one does not have: 0 when it matches.
+func Distance(expected, actual any, vars Vars) int {
+	m := newMatcher(vars)
+	m.match(expected, actual, "$")
+	return m.off
+}
+
 // MatchMessage matches headers and then the body, which is not compared when hasBody is false. Header names
 // ignore case with foldNames (HTTP does, Kafka does not). What names the body in the differences.
 func MatchMessage(headers map[string]string, hasBody bool, body any, actualHeaders map[string]string,
@@ -168,8 +175,52 @@ func FillText(text string, vars Vars) string {
 	})
 }
 
-// Blank replaces variables with the wildcard: what is known about them before running.
-func Blank(v any) any { return replace(v, func(string) any { return Wildcard }) }
+// Blank replaces variables with the wildcard: what is known about them before running. What is inside of an Exactly goes
+// in its place.
+func Blank(v any) any {
+	return unwrap(replace(v, func(string) any { return Wildcard }))
+}
+
+func unwrap(v any) any {
+	v, _ = Inside(v)
+	switch t := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(t))
+		for k, e := range t {
+			out[k] = unwrap(e)
+		}
+		return out
+	case []any:
+		out := make([]any, len(t))
+		for i, e := range t {
+			out[i] = unwrap(e)
+		}
+		return out
+	}
+	return v
+}
+
+// HasExactly says whether there is an Exactly somewhere in a value.
+func HasExactly(v any) bool {
+	if _, ok := Inside(v); ok {
+		return true
+	}
+	switch t := v.(type) {
+	case map[string]any:
+		for _, e := range t {
+			if HasExactly(e) {
+				return true
+			}
+		}
+	case []any:
+		for _, e := range t {
+			if HasExactly(e) {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 func replace(v any, with func(name string) any) any {
 	if name, ok := Var(v); ok {

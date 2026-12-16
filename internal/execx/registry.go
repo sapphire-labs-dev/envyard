@@ -81,8 +81,8 @@ func (Docker) RegistryRunning(ctx context.Context) bool {
 	return ok && strings.TrimSpace(state) == "true"
 }
 
-// RegistryHas tells whether the local registry has the image.
-func (d Docker) RegistryHas(ctx context.Context, image string) bool {
+// RegistryHas tells whether the local registry has the image, and its digest.
+func (d Docker) RegistryHas(ctx context.Context, image string) (digest string, ok bool) {
 	_, path, tag := SplitImage(image)
 	req, _ := http.NewRequestWithContext(ctx, http.MethodHead, fmt.Sprintf("http://%s/v2/%s/manifests/%s", d.RegistryHost(ctx), path, tag), nil)
 	req.Header.Set("Accept", strings.Join([]string{
@@ -91,10 +91,10 @@ func (d Docker) RegistryHas(ctx context.Context, image string) bool {
 	}, ", "))
 	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
 	if err != nil {
-		return false
+		return "", false
 	}
 	resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	return resp.Header.Get("Docker-Content-Digest"), resp.StatusCode == http.StatusOK
 }
 
 // UseRegistry connects the local registry to the cluster network and makes every node pull the given

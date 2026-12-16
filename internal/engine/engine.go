@@ -40,6 +40,7 @@ type Engine struct {
 	hiding  *secret.Writer // Out without them
 
 	runtime string          // image of the proxies and the agent, once built
+	clock   clock           // of the run
 	built   map[string]bool // local images built in this run: `test` deploys flow after flow and must not rebuild
 }
 
@@ -52,6 +53,8 @@ type job struct {
 
 	fresh   bool // the namespace is new: there is nothing from other runs
 	changed bool // a scenario changed the variables of some service
+
+	ids map[string]string // service -> the image behind its tag; "" when it is not known
 }
 
 func (e *Engine) job(lw *model.LoadedWorkspace, p *plan.Plan) *job {
@@ -105,8 +108,17 @@ func (e *Engine) emit(ev Event) {
 
 // stage prints the CLI header and tells the UI that the stage started.
 func (e *Engine) stage(flow, name string, n int) {
+	e.clock.phase(name)
 	fmt.Fprintf(e.out(), "\n==> %d/5 %s\n", n, name)
 	e.emit(Event{Type: "stage", Flow: flow, Stage: name, Status: runner.Running})
+}
+
+// sayTime ends the run.
+func (e *Engine) sayTime() {
+	e.clock.phase("")
+	if t := e.clock.String(); t != "" {
+		fmt.Fprintf(e.out(), "\n%s\n", t)
+	}
 }
 
 func (e *Engine) done(flow, name string, err error) {
@@ -150,6 +162,8 @@ func (e *Engine) Up(ctx context.Context, lw *model.LoadedWorkspace, p *plan.Plan
 	if e.secrets, err = e.readSecrets(envSecrets(lw, p)); err != nil {
 		return "", err
 	}
+	e.clock = clock{}
+	defer e.sayTime()
 	j := e.job(lw, p)
 	file, err := j.deploy(ctx, opt)
 	if err == nil {

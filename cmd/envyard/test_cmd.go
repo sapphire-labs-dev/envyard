@@ -141,8 +141,11 @@ func flowsThatRun(lw *model.LoadedWorkspace, cat *flowyard.Catalog, names []stri
 	}
 	var out []string
 	for _, name := range names {
-		fl := cat.Flows[name]
-		if fl == nil {
+		fl, err := cat.Get(name)
+		if err != nil { // who runs it says what is wrong
+			if cat.Flows[name] != nil {
+				out = append(out, name)
+			}
 			continue
 		}
 		if p, err := engine.PlanFor(lw, fl, opt); err != nil || p.Real(service) { // who runs it says what is wrong

@@ -3,6 +3,7 @@ package runner
 import (
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
@@ -49,10 +50,14 @@ type Event struct {
 	Request  string
 	Response string
 	Topic    string
-	Stubbed  bool // answered (or, for a message, published) by a Mock line
-	Error    string
-	Verdict  Verdict
-	Lines    []int // .flowyard lines that describe it
+	// Partition, Offset and Key are where a Kafka message is.
+	Partition int32
+	Offset    int64
+	Key       string
+	Stubbed   bool // answered (or, for a message, published) by a Mock line
+	Error     string
+	Verdict   Verdict
+	Lines     []int // .flowyard lines that describe it
 }
 
 // Envyard is how the agent appears as a caller.
@@ -63,7 +68,7 @@ const Envyard = "envyard"
 func (r *Runner) trace(s *flowyard.Stage, seen watched, vars jsonmatch.Vars) []Event {
 	var evs []Event
 	for _, svc := range r.Recorded {
-		recs, err := r.Agent.Records(svc)
+		recs, err := r.records(svc)
 		if err != nil {
 			continue
 		}
@@ -80,18 +85,19 @@ func (r *Runner) trace(s *flowyard.Stage, seen watched, vars jsonmatch.Vars) []E
 				Stubbed: rec.Stubbed, Error: rec.Error})
 		}
 	}
-	for _, t := range seen.topics {
+	for _, t := range slices.Concat(seen.topics, seen.others) {
 		msgs, err := r.Agent.Messages(t)
 		if err != nil {
 			continue
 		}
 		for _, m := range msgs {
-			from := r.publisher(s, t)
+			from := r.publisher(s, t, m, vars)
 			if m.Mocked {
 				from = Envyard
 			}
 			evs = append(evs, Event{Time: m.Time, Kind: "kafka", From: from, To: "(" + t + ")",
-				Topic: t, Headers: m.Headers, Request: m.Value, Error: m.Error, Stubbed: m.Mocked})
+				Topic: t, Partition: m.Partition, Offset: m.Offset, Key: m.Key,
+				Headers: m.Headers, Request: m.Value, Error: m.Error, Stubbed: m.Mocked})
 		}
 	}
 	for _, b := range r.Brokers {
@@ -157,18 +163,35 @@ func (r *Runner) trace(s *flowyard.Stage, seen watched, vars jsonmatch.Vars) []E
 	return evs
 }
 
-// publisher returns who publishes a Kafka topic, which Kafka does not tell: the service a Then names, else whoever declares it in the catalog.
-func (r *Runner) publisher(s *flowyard.Stage, topic string) string {
-	for _, st := range s.Thens {
-		if st.Kind == flowyard.MessageOutput && st.Broker == model.Kafka && st.Topic == topic {
-			return st.Service
+// publisher returns who sent a Kafka message, which Kafka does not tell: the service of the Then that describes it, else
+// those of the flow that may have done it.
+func (r *Runner) publisher(s *flowyard.Stage, topic string, m agentapi.Message, vars jsonmatch.Vars) string {
+	var may, did []string
+	add := func(to *[]string, name string) {
+		if !slices.Contains(*to, name) {
+			*to = append(*to, name)
 		}
 	}
 	for _, name := range r.LW.Names() {
 		if len(r.LW.Services[name].Manifest.Publishes(model.Address{Broker: model.Kafka, Name: topic})) > 0 &&
 			(slices.Contains(r.Recorded, name) || slices.Contains(r.Workers, name)) {
-			return name
+			add(&may, name)
 		}
+	}
+	for _, st := range s.Thens {
+		if st.Kind != flowyard.MessageOutput || st.Broker != model.Kafka || !model.Matches(st.Topic, topic) {
+			continue
+		}
+		add(&may, st.Service)
+		if d, _ := diff(st.Fill(vars), m.Headers, m.Value, "", vars); d == "" {
+			add(&did, st.Service)
+		}
+	}
+	switch {
+	case len(did) > 0:
+		return strings.Join(did, " or ")
+	case len(may) > 0:
+		return strings.Join(may, " or ")
 	}
 	return "?"
 }

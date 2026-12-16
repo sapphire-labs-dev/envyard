@@ -115,6 +115,7 @@ type Options struct {
 	ImageTag string            // overrides the versions of the workspace and its defaults.imageTag
 	LocalTag string            // of what is built here; default: LocalTag
 	Tags     map[string]string // per-service tag (e.g. payments=pr-42), wins over ImageTag
+	Deployed bool              // it is already there: one without a published image was built here
 }
 
 // Make slices the workspace (see docs/reference.md):
@@ -140,6 +141,7 @@ func Make(lw *model.LoadedWorkspace, src Source, opt Options) (*Plan, error) {
 	if err := p.addMocks(lw); err != nil {
 		return nil, err
 	}
+	p.cutPaths(lw, real, opt.Mock)
 	p.expose(src.Entrypoint)
 	p.needInfra(lw, real, src.Uses)
 	p.consumers(lw, real, map[string][]string{model.Kafka: concat(src.Sent[model.Kafka], src.MockedTo), model.SQS: src.Sent[model.SQS]})
@@ -192,7 +194,8 @@ func (p *Plan) addReal(lw *model.LoadedWorkspace, real []string, opt Options) er
 	}
 	for _, s := range real {
 		mode := Image
-		if slices.Contains(local, s) {
+		image := lw.MustService(s).Manifest.Image
+		if slices.Contains(local, s) || opt.Deployed && (image == nil || image.Repository == "") {
 			mode = Local
 		}
 		tag := cmp.Or(opt.Tags[s], opt.ImageTag, lw.Workspace.Services[s].Version, lw.Workspace.Defaults.ImageTag)
@@ -241,6 +244,27 @@ func (p *Plan) addMocks(lw *model.LoadedWorkspace) error {
 		p.Services[i].CalledBy = calledBy[p.Services[i].Name]
 	}
 	return nil
+}
+
+// cutPaths warns about the mocks in the middle: they do not call the services after them, which run for real.
+func (p *Plan) cutPaths(lw *model.LoadedWorkspace, real, asked []string) {
+	for _, s := range p.Services {
+		if !s.Mode.IsMock() || slices.Contains(asked, s.Name) {
+			continue
+		}
+		var after []string
+		for _, d := range model.SortedKeys(lw.MustService(s.Name).Manifest.Requires.Services) {
+			calls := func(other string) bool { _, ok := lw.MustService(other).Manifest.Requires.Services[d]; return ok }
+			if slices.Contains(real, d) && d != s.Name && !slices.ContainsFunc(real, calls) {
+				after = append(after, d)
+			}
+		}
+		if len(after) > 0 {
+			p.Warnings = append(p.Warnings, fmt.Sprintf("%s is a mock, so it never calls %s, and nothing else in the flow does. To run it for real, "+
+				"check its call in a scenario (Then [%s] [HTTP] ... inputs [%s]) or add --with %s",
+				s.Name, strings.Join(after, " or "), s.Name, after[0], s.Name))
+		}
+	}
 }
 
 // expose makes the entrypoint reachable from the host, when it is part of the plan.

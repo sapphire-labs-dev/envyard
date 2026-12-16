@@ -36,6 +36,8 @@ type TestOptions struct {
 func (e *Engine) Test(ctx context.Context, lw *model.LoadedWorkspace, cat *flowyard.Catalog, flows []string, opt TestOptions) (runner.Result, map[string]map[string]string, error) {
 	total := runner.Result{}
 	modes := map[string]map[string]string{}
+	e.clock = clock{}
+	defer e.sayTime()
 	release, err := e.lock(ctx, lw)
 	if err != nil {
 		return total, modes, err
@@ -50,9 +52,9 @@ func (e *Engine) Test(ctx context.Context, lw *model.LoadedWorkspace, cat *flowy
 		if err != nil && cat.Flows[name] == nil {
 			return total, modes, err
 		}
+		total.Add(e.broken(name, cat.Broken(name), opt.Only))
 		switch {
-		case err != nil:
-			total.Add(e.notRun(opt.of(cat.Flows[name]), err))
+		case err != nil || opt.of(fl).Scenarios() == 0:
 		case opt.Together:
 			all = append(all, fl)
 		default:
@@ -127,6 +129,7 @@ func (o TestOptions) of(fl *flowyard.Flow) *flowyard.Flow {
 // environment plans what the flows need and deploys it, unless it is there.
 func (e *Engine) environment(ctx context.Context, lw *model.LoadedWorkspace, flows []*flowyard.Flow, opt TestOptions,
 	modes map[string]map[string]string) (*job, error) {
+	opt.Plan.Deployed = opt.SkipDeploy
 	p, err := PlanTogether(lw, flows, opt.Plan)
 	if err != nil {
 		return nil, err
@@ -185,9 +188,31 @@ func (e *Engine) notRun(fl *flowyard.Flow, err error) runner.Result {
 	return res
 }
 
+// broken counts as failed the chosen scenarios that have errors. The others of the flow run without them.
+func (e *Engine) broken(flow string, list []flowyard.Broken, only flowyard.Selection) runner.Result {
+	var res runner.Result
+	for _, b := range list {
+		c := runner.Case{Flow: flow, File: b.File.Path, Name: "(no scenario)"}
+		if b.Scenario != nil {
+			if only != nil && !only(b.File, b.Scenario) {
+				continue
+			}
+			c.Name, c.Line = b.Scenario.Name, b.Scenario.Line
+		}
+		c.Failures = []string{"it did not run, because of what is written in it (envyard check):\n" + strings.Join(b.Errors, "\n")}
+		fmt.Fprintf(e.out(), "\n  FAIL  %s\n        - %s\n", c.Name, strings.ReplaceAll(c.Failures[0], "\n", "\n          "))
+		res.Failed++
+		res.Cases = append(res.Cases, c)
+		e.emit(Event{Type: "progress", Flow: flow, Progress: &runner.Progress{Flow: flow, File: c.File, Scenario: c.Name,
+			Role: "scenario", Status: runner.Failed, Msg: c.Failures[0]}})
+	}
+	return res
+}
+
 // run runs the scenarios of a flow that is deployed.
 func (j *job) run(ctx context.Context, fl *flowyard.Flow, opt TestOptions) (runner.Result, error) {
 	fmt.Fprintf(j.out(), "\n==> running flow '%s'\n", fl.Name)
+	j.clock.phase("connect")
 	agent, stop, err := j.agent(ctx)
 	if err != nil {
 		return runner.Result{}, err
@@ -196,6 +221,7 @@ func (j *job) run(ctx context.Context, fl *flowyard.Flow, opt TestOptions) (runn
 	if err := agent.Reach(addresses(j.lw, j.p)); err != nil {
 		return runner.Result{}, err
 	}
+	j.clock.phase("consumers")
 	if err := j.consumers(ctx, agent); err != nil {
 		return runner.Result{}, err
 	}
@@ -209,10 +235,13 @@ func (j *job) run(ctx context.Context, fl *flowyard.Flow, opt TestOptions) (runn
 			return runner.Result{}, err
 		}
 	}
+	j.clock.phase("clean")
 	if err := j.clean(agent, r, opt.KeepData); err != nil {
 		return runner.Result{}, err
 	}
+	j.clock.phase("scenarios")
 	res := r.RunFlow(ctx, fl.WithSecrets(j.secrets))
+	j.clock.phase("results")
 	res.Versions = map[string]map[string]runner.Version{fl.Name: j.versions(ctx)}
 	for i := range res.Cases {
 		res.Cases[i].Hide(j.secrets.Hide)

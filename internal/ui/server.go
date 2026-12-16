@@ -116,6 +116,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/workspace", s.workspace)
 	mux.HandleFunc("GET /api/plan", s.plan)
 	mux.HandleFunc("GET /api/cluster", s.cluster)
+	mux.HandleFunc("GET /api/pods", s.pods)
+	mux.HandleFunc("GET /api/tags", s.tags)
 	mux.HandleFunc("GET /api/runs", s.listRuns)
 	mux.HandleFunc("POST /api/runs", s.startRun)
 	mux.HandleFunc("GET /api/runs/{id}", s.getRun)
@@ -251,6 +253,53 @@ func (s *Server) cluster(w http.ResponseWriter, r *http.Request) {
 		out["busy"], out["queued"] = s.queue[0].run.ID, len(s.queue)-1
 	}
 	s.mu.Unlock()
+	writeJSON(w, out)
+}
+
+// pods are those of the environment. It is only to look at: nothing here changes the cluster.
+func (s *Server) pods(w http.ResponseWriter, r *http.Request) {
+	lw, err := load.File(s.cfg.WorkspaceFile)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	if t := s.cfg.Team; t != nil {
+		t.Prepare(lw)
+	}
+	cl := execx.ClusterOf(lw.Workspace.Cluster, nil)
+	if exists, err := cl.Exists(r.Context()); err != nil || !exists {
+		writeJSON(w, []execx.Pod{})
+		return
+	}
+	pods, err := cl.Pods(r.Context())
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, pods)
+}
+
+// tags are the versions of the image of a service. A team does not see them: this machine would ask with its own logins.
+func (s *Server) tags(w http.ResponseWriter, r *http.Request) {
+	out := map[string]any{"tags": []string{}, "problem": ""}
+	if s.cfg.Team != nil {
+		writeJSON(w, out)
+		return
+	}
+	lw, _, _, err := s.loadAll(r.Context(), load.Options{Refs: refsFrom(r)})
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err)
+		return
+	}
+	svc, err := lw.Service(r.URL.Query().Get("service"))
+	if err != nil {
+		writeError(w, http.StatusNotFound, err)
+		return
+	}
+	if img := svc.Manifest.Image; img != nil && img.Repository != "" {
+		tags, problem := (execx.Docker{}).Tags(r.Context(), img.Repository)
+		out["tags"], out["problem"] = nonNil(tags), problem
+	}
 	writeJSON(w, out)
 }
 
@@ -548,9 +597,6 @@ func (s *Server) operate(ctx context.Context, run *history.Run) (err error) {
 		return err
 	}
 
-	if bad := cat.Errors(req.Flow); len(bad) > 0 {
-		return model.Errorf("the scenarios have %d error(s); fix them first (see Check)", len(bad))
-	}
 	flows := cat.Names()
 	if req.Flow != "" {
 		flows = []string{req.Flow}

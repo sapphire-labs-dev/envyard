@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
 	"github.com/sapphire-labs-dev/envyard/internal/runner"
 )
 
@@ -74,6 +75,7 @@ type CaseView struct {
 	Steps    []runner.StepResult
 	Diagram  template.HTML
 	Events   []EventView
+	Notes    []string
 }
 
 // EventView is one arrow of the diagram, with the request and response it carried.
@@ -88,6 +90,11 @@ type EventView struct {
 	Error    string
 	Request  string
 	Response string
+
+	Kind  string
+	Topic string // of a message
+	Where string // of a Kafka message: its partition, offset and key
+	From  string
 }
 
 // Write renders the report to path.
@@ -108,7 +115,7 @@ func Build(res runner.Result, meta Meta) View {
 		cv := CaseView{
 			ID: fmt.Sprintf("s%d", i+1), Name: c.Name, File: c.File, Line: c.Line, OK: len(c.Failures) == 0,
 			Duration: c.Duration.Round(time.Millisecond).String(), MS: c.Duration.Milliseconds(),
-			Failures: c.Failures, Steps: c.Steps, Logs: c.Logs,
+			Failures: c.Failures, Steps: c.Steps, Logs: c.Logs, Notes: c.Notes,
 		}
 		if cv.OK {
 			f.Passed++
@@ -117,12 +124,18 @@ func Build(res runner.Result, meta Meta) View {
 		}
 		for n, e := range c.Events {
 			ev := EventView{ID: fmt.Sprintf("%s-e%d", cv.ID, n+1), N: n + 1, Verdict: string(e.Verdict),
-				Stubbed: e.Stubbed, Error: e.Error, Request: pretty(e.Request), Response: pretty(e.Response)}
+				Stubbed: e.Stubbed, Error: e.Error, Request: pretty(e.Request), Response: pretty(e.Response), Kind: e.Kind, Topic: e.Topic, From: e.From}
 			if e.Kind == "http" {
 				ev.Title = fmt.Sprintf("%s → %s  %s %s", e.From, e.To, e.Method, e.Path)
 				ev.Status = fmt.Sprint(e.Status)
 			} else {
 				ev.Title = fmt.Sprintf("%s → %s  message", e.From, e.To)
+				if e.Kind == "kafka" {
+					ev.Where = fmt.Sprintf("partition %d, offset %d", e.Partition, e.Offset)
+					if e.Key != "" {
+						ev.Where += ", key " + clip(e.Key, 80)
+					}
+				}
 			}
 			var lines []string
 			for _, l := range e.Lines {
@@ -165,11 +178,16 @@ func writeHTML(path string, v View) error {
 	return os.WriteFile(path, buf.Bytes(), 0o644)
 }
 
-// pretty indents JSON; anything else is returned as is.
+// pretty indents JSON and says how big what is not text is; anything else is returned as is.
 func pretty(s string) string {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return ""
+	}
+	if enc, ok := strings.CutPrefix(s, agentapi.BinaryPrefix); ok {
+		if b, err := base64.StdEncoding.DecodeString(enc); err == nil {
+			return fmt.Sprintf("binary, %d bytes\n%s", len(b), clip(s, 400))
+		}
 	}
 	var out bytes.Buffer
 	if json.Indent(&out, []byte(s), "", "  ") == nil {

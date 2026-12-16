@@ -30,9 +30,9 @@ const (
 
 // Options configure Render.
 type Options struct {
-	// BuildID, when set, is stamped on locally built pods so re-running `up` rolls them
-	// even though the image tag did not change.
-	BuildID string
+	// Images says which image each real service has behind its tag (an id or a digest). It is stamped on the pods, so that
+	// they are replaced when the tag has another image, and only then.
+	Images map[string]string
 	// RuntimeImage, when set, puts a recording proxy in front of every service (real or mock) and
 	// deploys the agent (needed by `envyard test`).
 	RuntimeImage string
@@ -267,8 +267,8 @@ func worker(lw *model.LoadedWorkspace, s *model.LoadedService, ps plan.Service, 
 // the logins the engine puts in the cluster; without the secret, the pull is anonymous.
 func serviceDeployment(lw *model.LoadedWorkspace, s *model.LoadedService, ps plan.Service, c k8s.Object, opt Options) ([]k8s.Object, error) {
 	notes := map[string]string{}
-	if ps.Mode == plan.Local && opt.BuildID != "" {
-		notes["envyard.io/build-id"] = opt.BuildID // a new local build rolls the pods
+	if id := opt.Images[s.Name]; id != "" {
+		notes["envyard.io/image"] = id
 	}
 	var out []k8s.Object
 	var volumes []any
@@ -292,6 +292,7 @@ func serviceDeployment(lw *model.LoadedWorkspace, s *model.LoadedService, ps pla
 		notes["envyard.io/files"] = fmt.Sprintf("%x", sum.Sum(nil)[:8]) // a pod that is up would keep the old ones
 	}
 	d := k8s.Deployment(s.Name, "service", s.Name, c, volumes, notes)
+	k8s.Recreate(d)
 	if ps.Mode == plan.Image {
 		pod := k8s.Pod(d)
 		pod["imagePullSecrets"] = []any{k8s.Object{"name": k8s.PullSecret}}

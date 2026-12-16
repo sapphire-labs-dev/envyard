@@ -1,0 +1,58 @@
+# Two services read the same topic: pricing, with Kafka Streams, and alerts, with a plain listener.
+@flow('shop')
+@timeout('20s')
+@reset
+
+Scenario: a price reaches the two services that read the topic
+  When [KAFKA_MESSAGE] inputs to (product-changed) with { "type": "PRICE", "sku": "SOFA", "price": 1500 }
+  Then [pricing] [REDIS] key "price:SOFA" with 1500
+  Then [alerts] [KAFKA_MESSAGE] outputs to (price-alert) exactly 1 times with { "sku": "SOFA" }
+
+Scenario: an order has the prices of its products, and no others
+  Given [KAFKA_MESSAGE] inputs to (product-changed) with { "type": "PRICE", "sku": "CHAIR", "price": 50, "description": "with arms" }
+  Given [KAFKA_MESSAGE] inputs to (product-changed) with { "type": "PRICE", "sku": "TABLE", "price": 120 }
+  Given [KAFKA_MESSAGE] inputs to (product-changed) with { "type": "PRICE", "sku": "LAMP", "price": 30, "description": "red" }
+  Wait until [REDIS] key "price:LAMP"
+  When [KAFKA_MESSAGE] inputs to (order-placed) with { "orderId": "1", "skus": ["TABLE"] }
+  Then [pricing] [KAFKA_MESSAGE] outputs to (order-priced) with {
+    "orderId": "1",
+    "prices": { "$exactly": { "TABLE": 120 } },
+    "descriptions": { "$exactly": {} }
+  }
+
+Scenario: a corrupt message does not stop those that come after it
+  When [KAFKA_MESSAGE] inputs to (product-changed) with { "type": "PRICE", "sku": "FIRST", "price": 1 }
+  Then [REDIS] key "price:FIRST"
+  When [KAFKA_MESSAGE] inputs to (product-changed) with raw "base64:AP/+gA=="
+  Then not [alerts] [KAFKA_MESSAGE] outputs to (price-alert)
+  When [KAFKA_MESSAGE] inputs to (product-changed) with { "type": "PRICE", "sku": "LAST", "price": 2 }
+  Then [REDIS] key "price:LAST" with 2
+  Then [REDIS] key "price:FIRST" with 1
+
+Scenario: a change of photo leaves the price as it is
+  Given [KAFKA_MESSAGE] inputs to (product-changed) with { "type": "PRICE", "sku": "RUG", "price": 80 }
+  Wait until [REDIS] key "price:RUG"
+  When [KAFKA_MESSAGE] inputs to (product-changed) with { "type": "PHOTO", "sku": "RUG" }
+  Then still [REDIS] key "price:RUG" with 80
+
+Scenario: a product that is in a file
+  When [KAFKA_MESSAGE] inputs to (product-changed) from "messages/keyboard.json"
+  Then [REDIS] key "price:KEYBOARD" with 79.9
+
+Scenario: a quote asks the supplier, which answers in Protobuf
+  Given [REDIS] executes "SET price:DESK 200"
+  Mock [supplier] [HTTP] GET /stock/DESK responds 200 with { "sku": "DESK", "available": 3 }
+  When [HTTP] POST /quotes inputs [pricing] with { "sku": "DESK", "quantity": 2 }
+  Then [pricing] [HTTP] GET /stock/DESK inputs [supplier]
+  Then [pricing] [HTTP] responds 200 with { "sku": "DESK", "total": 400, "available": true }
+
+Scenario: the supplier answers something that is not a stock
+  Given [REDIS] executes "SET price:DESK 200"
+  Mock [supplier] [HTTP] GET /stock/DESK responds 200 with raw "base64:Ev8="
+  When [HTTP] POST /quotes inputs [pricing] with { "sku": "DESK", "quantity": 2 }
+  Then [pricing] [HTTP] responds 502 with { "error": "*" }
+
+Scenario: a quote without the product is refused
+  When [HTTP] POST /quotes inputs invalid [pricing] with { "quantity": 2 }
+  Then [pricing] [HTTP] responds 400 with { "error": "*" }
+  Then not [pricing] [HTTP] GET /stock/* inputs [supplier]

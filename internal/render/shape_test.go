@@ -18,7 +18,7 @@ func TestShape(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		objs, err := render.Render(lw, p, render.Options{BuildID: buildID, RuntimeImage: "runtime:" + buildID})
+		objs, err := render.Render(lw, p, render.Options{Images: map[string]string{"orders": buildID}, RuntimeImage: "runtime:" + buildID})
 		if err != nil {
 			t.Fatal(err)
 		}

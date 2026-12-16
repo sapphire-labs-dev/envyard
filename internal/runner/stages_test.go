@@ -255,3 +255,53 @@ func TestChangesDoNotReachTheVariable(t *testing.T) {
 		t.Errorf("variable = %s", got)
 	}
 }
+
+// Then still is about what is there from the start to the end.
+func TestThenStill(t *testing.T) {
+	for name, c := range map[string]struct {
+		rows [][]map[string]any // of each look; the last one stays
+		want string
+	}{
+		"stays":    {[][]map[string]any{{{"n": 1}}}, ""},
+		"goes":     {[][]map[string]any{{{"n": 1}}, {}}, "it has to be there until the end"},
+		"is late":  {[][]map[string]any{{}, {{"n": 1}}}, "it has to be there until the end"},
+		"comes in": {[][]map[string]any{{{"n": 2}}}, "it has to be there until the end"},
+	} {
+		a := &looks{fakeAgent: happyAgent(), rows: c.rows}
+		res, out := runOn(t, a, "@flow('checkout')\n\nScenario: a\n  When [HTTP] GET /orders inputs [gateway]\n  Then still [orders] [SQL] query \"SELECT n\" with [{ \"n\": 1 }]\n")
+		if (c.want == "") != (res.Passed == 1) || !strings.Contains(out, c.want) {
+			t.Errorf("%s: want %q\n%s", name, c.want, out)
+		}
+	}
+}
+
+// looks answers each query with the next rows.
+type looks struct {
+	*fakeAgent
+	rows [][]map[string]any
+}
+
+func (l *looks) SQL(agentapi.SQLRequest) (agentapi.SQLResult, error) {
+	now := l.rows[0]
+	if len(l.rows) > 1 {
+		l.rows = l.rows[1:]
+	}
+	return agentapi.SQLResult{Rows: now}, nil
+}
+
+func TestExactObjects(t *testing.T) {
+	for body, want := range map[string]string{
+		`with { "items": { "A": 1 } }`:                 "",
+		`with exactly { "items": { "A": 1, "B": 2 } }`: "",
+		`with { "items": { "$exactly": { "A": 1 } } }`: "should not be there: 'B'",
+		`with exactly { "items": { "A": 1 } }`:         "$.items: 1 field(s) that should not be there: 'B'",
+		`with exactly {}`:                              "should not be there: 'items'",
+	} {
+		a := happyAgent()
+		a.messages["payment-processed"] = []agentapi.Message{{Value: `{"items":{"A":1,"B":2}}`}}
+		res, out := run(t, a, "@flow('checkout')\n\nScenario: a\n  When [HTTP] GET /orders inputs [gateway]\n  Then [payments] [KAFKA_MESSAGE] outputs to (payment-processed) "+body+"\n")
+		if (want == "") != (res.Passed == 1) || !strings.Contains(out, want) {
+			t.Errorf("%s: want %q\n%s", body, want, out)
+		}
+	}
+}

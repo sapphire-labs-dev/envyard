@@ -198,7 +198,8 @@ func (r *Runner) checkRedis(st flowyard.Step, vars jsonmatch.Vars) (found, error
 	var got found
 	var near []string
 	for _, k := range res.Keys {
-		value := loosen(st.Body, plain(k.Value))
+		want, exact := jsonmatch.Inside(st.Body)
+		value := loosen(want, plain(k.Value))
 		if problem := expiry(st.Expiry, k.TTLMS); problem != "" {
 			near = append(near, k.Name+" "+problem)
 			continue
@@ -206,9 +207,11 @@ func (r *Runner) checkRedis(st flowyard.Step, vars jsonmatch.Vars) (found, error
 		var captured jsonmatch.Vars
 		if st.HasBody {
 			var d []string
-			want := st.Body
 			if k.Type == "set" {
 				want = sorted(want)
+			}
+			if exact {
+				want = map[string]any{jsonmatch.Exactly: want}
 			}
 			if d, captured = jsonmatch.MatchVars(want, value, vars); len(d) > 0 {
 				near = append(near, fmt.Sprintf("%s differs: %s (got %s)", k.Name, strings.Join(d, "; "), short(jsonmatch.Text(value))))
@@ -263,6 +266,7 @@ func plain(v any) any {
 
 // loosen reads as JSON the texts that are compared with something else: Redis only has texts.
 func loosen(expected, actual any) any {
+	expected, _ = jsonmatch.Inside(expected)
 	switch t := actual.(type) {
 	case string:
 		if _, text := expected.(string); text || expected == nil {
@@ -308,8 +312,10 @@ func (r *Runner) poll(service string, port int, st flowyard.Step, accept string)
 	if svc, err := r.LW.Service(service); err == nil && !svc.Manifest.Worker {
 		host += "-real"
 	}
-	return r.Agent.HTTP(agentapi.HTTPAction{Service: host, Port: port, Method: st.Method, Path: st.Path, Headers: headers,
+	res, err := r.Agent.HTTP(agentapi.HTTPAction{Service: host, Port: port, Method: st.Method, Path: st.Path, Headers: headers,
 		TimeoutMS: (10 * time.Second).Milliseconds()})
+	r.readResponse(service, st.Method, st.Path, &res)
+	return res, err
 }
 
 func (r *Runner) checkEndpoint(st flowyard.Step, vars jsonmatch.Vars) (found, error) {

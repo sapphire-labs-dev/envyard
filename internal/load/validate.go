@@ -32,8 +32,8 @@ var (
 	clusterName = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{0,48}$`)
 )
 
-// checkName keeps a service from taking the name of something that Envyard puts in the cluster.
-func checkName(name string) error {
+// CheckName keeps a service from taking the name of something that Envyard puts in the cluster.
+func CheckName(name string) error {
 	if !serviceName.MatchString(name) {
 		return model.Errorf("invalid service name '%s' (up to 50 lowercase letters, digits and '-', starting with a letter)", name)
 	}
@@ -103,7 +103,7 @@ func (v *validation) errf(f string, a ...any) { v.Errors = append(v.Errors, fmt.
 func (v *validation) workspace() {
 	ws := v.lw.Workspace
 	for _, name := range model.SortedKeys(ws.Infra) {
-		if err := checkName(name); err != nil && !infraName(name) {
+		if err := CheckName(name); err != nil && !infraName(name) {
 			v.errf("infra: %v", strings.ReplaceAll(err.Error(), "service name", "name"))
 		}
 	}
@@ -148,7 +148,7 @@ func (c *serviceCheck) errf(f string, a ...any) { c.validation.errf(c.s.Name+": 
 
 func (c *serviceCheck) basics() {
 	m := c.m
-	if err := checkName(c.s.Name); err != nil {
+	if err := CheckName(c.s.Name); err != nil {
 		c.validation.errf("%v", err)
 	}
 	if !m.Worker && !isPort(m.Port) {
@@ -183,7 +183,7 @@ func (c *serviceCheck) basics() {
 // consulName checks the name that the others find the service by.
 func (c *serviceCheck) consulName() {
 	if c.m.Worker {
-		if c.m.Provides.Consul != "" {
+		if c.m.Provides.Consul.Name != "" || len(c.m.Provides.Consul.Tags) > 0 {
 			c.errf("provides.consul: a worker has no port to be found at")
 		}
 		return
@@ -317,6 +317,19 @@ func (c *serviceCheck) templates(where string, env map[string]string, outputs []
 func (c *serviceCheck) contracts() {
 	if f := c.m.OpenAPIPath(); f != "" {
 		c.contract("provides.http.openapi", f)
+	}
+	if h := c.m.Provides.HTTP; h != nil {
+		for _, e := range h.Protobuf {
+			where := fmt.Sprintf("provides.http.protobuf[%s]", e.Operation)
+			if method, path, ok := strings.Cut(e.Operation, " "); !ok || method != strings.ToUpper(method) || !strings.HasPrefix(path, "/") {
+				c.errf("%s: operation is the method and the path, like 'GET /products/{id}'", where)
+			}
+			if e.Proto == "" || (e.Request == "" && e.Response == "") {
+				c.errf("%s: it needs proto, and request or response with the name of the message", where)
+				continue
+			}
+			c.contract(where+".proto", e.Proto)
+		}
 	}
 	for _, e := range c.m.Provides.Events {
 		to := e.Address()

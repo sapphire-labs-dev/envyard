@@ -123,8 +123,8 @@ func (a *Agent) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	url := fmt.Sprintf("http://%s:%d%s", act.Service, act.Port, act.Path)
 	var body io.Reader
-	if len(act.Body) > 0 {
-		body = bytes.NewReader(act.Body)
+	if b := agentapi.Content(act.Body, act.Raw); len(b) > 0 {
+		body = bytes.NewReader(b)
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), act.Timeout())
 	defer cancel()
@@ -167,7 +167,7 @@ func (a *Agent) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadGateway, fmt.Errorf("%s %s: the response has more than %d MB", act.Method, url, maxResponse>>20))
 		return
 	}
-	writeJSON(w, http.StatusOK, agentapi.HTTPResult{Status: resp.StatusCode, Headers: flatten(resp.Header), Body: string(b)})
+	writeJSON(w, http.StatusOK, agentapi.HTTPResult{Status: resp.StatusCode, Headers: flatten(resp.Header), Body: headerText(b)})
 }
 
 func (a *Agent) client(opts ...kgo.Opt) (*kgo.Client, error) {
@@ -192,10 +192,12 @@ func (a *Agent) handleProduce(w http.ResponseWriter, r *http.Request) {
 	defer cl.Close()
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	value, err := a.encode(ctx, act.Topic, act.Schema, act.Value)
-	if err != nil {
-		fail(w, http.StatusBadRequest, fmt.Errorf("message for %s: %w", act.Topic, err))
-		return
+	value := act.Raw
+	if value == nil {
+		if value, err = a.encode(ctx, act.Topic, act.Schema, act.Value); err != nil {
+			fail(w, http.StatusBadRequest, fmt.Errorf("message for %s: %w", act.Topic, err))
+			return
+		}
 	}
 	if err := cl.ProduceSync(ctx, &kgo.Record{Topic: act.Topic, Headers: recordHeaders(act.Headers), Value: value}).FirstErr(); err != nil {
 		fail(w, http.StatusBadGateway, fmt.Errorf("produce to %s: %w", act.Topic, err))

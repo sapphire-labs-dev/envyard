@@ -1,5 +1,6 @@
 # Envyard reference
 
+- [Starting a workspace](#starting-a-workspace) (`envyard init`, `envyard add service`)
 - [Workspace manifest](#workspace-manifest) (`envyard-workspace.yaml`)
 - [Service manifest](#service-manifest) (`envyard.yaml`)
 - [The `.flowyard` format](#the-flowyard-format)
@@ -10,6 +11,34 @@
 - [How scenarios are observed](#how-scenarios-are-observed)
 - [History, bug reports and coverage](#history-bug-reports-and-coverage)
 - [A server for several teams](#a-server-for-several-teams)
+
+## Starting a workspace
+
+```bash
+envyard init                                  # an empty envyard-workspace.yaml
+envyard init --from docker-compose.yml        # or one made from a compose file
+envyard add service ../orders                 # writes its envyard.yaml and its line in the workspace
+envyard add service https://github.com/acme/payments.git --git-ref main
+envyard add service --image ghcr.io/acme/inventory:1.4.2 --port 8080
+envyard add service --external supplier-api.yaml --name supplier    # of somebody else: always a mock
+```
+
+What is written is a first version to read and correct. Each value has a comment with where it was found, and what was not
+found is a `TODO`. No file that exists is changed, except the list of services of the workspace.
+
+| In the folder of a service | `add service` finds |
+|---|---|
+| Spring Boot (`pom.xml` or `build.gradle`, and the `application` files of every profile) | name, build, port, health check, databases, brokers and Redis with their variables, the services that it calls (by the properties with an address) |
+| `@KafkaListener`, `@RabbitListener`, `@SqsListener`, `KafkaTemplate.send` and Kafka Streams | the topics and queues; those whose name is not a text, a constant or a property are listed with file and line |
+| OpenAPI, AsyncAPI and `.avsc` files | the contracts, and which topic each one is of |
+| a `Dockerfile`, in any other language | build and port. What it requires is written by hand |
+
+- `--name`, `--port`, `--health`, `--worker` and `--repository` say what you know better.
+- A git repository without an `envyard.yaml` cannot be changed from here: its manifest and copies of its contracts go to
+  `services/<name>` of the workspace, and it runs its published image.
+- From a compose file: databases, brokers and caches become infrastructure, the variables with their address or their
+  password become outputs, zookeeper and the tools with a UI are left out, and what was not converted (`volumes`,
+  `command`, scripts of the database...) is listed.
 
 ## Workspace manifest
 
@@ -143,8 +172,9 @@ you are changing; everything else comes from the other teams' CI.
   the real host.
 - Before deploying, Envyard checks that every published image exists and that you can read it, and otherwise says
   what to do (`docker login`, `--tag` or `--local`).
-- Published images are pulled on every rollout (tags like `main` and `pr-42` move); local builds are
-  loaded straight into the nodes.
+- Published images are pulled on every rollout, and a tag that moved (`main`, `pr-42`) starts the service again. Local
+  builds are loaded straight into the nodes, and restart only the services whose image changed.
+- A service has one pod, and the old one stops before the new one starts: the two do not have to fit.
 
 ### Private registries
 
@@ -253,7 +283,7 @@ health: /actuator/health                # HTTP readiness probe (optional; defaul
 # morePorts: [9090]                     # others that services call, e.g. gRPC (see Other ports)
 # worker: true                          # no HTTP port at all (see Workers); replaces all the ports and health
 # metrics: { path: /metrics, port: 9090 } # for [METRICS]; the default path is this one, and the default port the main one
-resources: { memory: 512Mi, cpu: 500m } # limits; requests are half of them
+resources: { memory: 512Mi, cpu: 500m } # limits; half of the memory and 50m of CPU are reserved
 
 env:                                    # static environment variables
   JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=75"
@@ -341,6 +371,23 @@ morePorts: [9090]     # other services reach it at <service>:9090
 - A mock has only `port`. A service that calls another one by gRPC needs the real one (`--with <service>`).
 - For the address, use `{{host}}` of `requires.services`: `PRICES_GRPC: "{{host}}:9090"`.
 
+### Protobuf over HTTP
+
+An endpoint whose bodies are Protobuf, with the file and the message of each one:
+
+```yaml
+provides:
+  http:
+    openapi: api/openapi.yaml           # optional, for the other endpoints
+    protobuf:
+      - { operation: "GET /stock/{sku}", proto: proto/stock.proto, response: Stock }
+      - { operation: "POST /stock", proto: proto/stock.proto, request: StockChange }
+```
+
+The scenarios write JSON, as in [Protobuf messages](#avro-and-protobuf-messages): `check` validates it, and Envyard encodes
+what it sends and what a `Mock` answers, and decodes what it sees. Answers of 400 or more are not taken for Protobuf.
+See [examples/shop](../examples/shop).
+
 ### Workers
 
 A service that only reads and writes messages may have no HTTP port. Say so with `worker: true`, instead of
@@ -357,8 +404,21 @@ Declaring what a service `consumes` (it needs `kafka` in `requires.infra`) makes
 - wait, before the scenarios, until the service is reading it. A service is ready for Kubernetes
   seconds before that, and one that starts at the latest offset would lose the first messages. After 2 minutes it
   goes on with a warning: a service that reads without a consumer group cannot be seen;
+- take out of the consumer groups the members whose pod is gone. Kafka Streams does not say that it leaves, and its
+  partitions would wait 45 s for it;
 - warn when planning if nothing in the flow publishes the topic: Kafka dependencies are not in
   `requires.services`, so the publisher has to be added (`--with`, or a `Then` about it).
+
+**Kafka Streams** commits what it read every 30 s, and a scenario cannot know before that that it has nothing more to do.
+Make it commit sooner, only here:
+
+```yaml
+env:
+  SPRING_KAFKA_STREAMS_PROPERTIES_COMMIT_INTERVAL_MS: "200"     # with @EnableKafkaStreams
+```
+
+Without it every `@reset` waits for the commit (up to 45 s), and each `Then not` watches for the whole `@settle`. Envyard says
+so under the scenario when it happens.
 
 ### Avro and Protobuf messages
 
@@ -496,6 +556,7 @@ requires:
 ```yaml
 provides:
   consul: devices-api                 # its name in Consul; default: the name of the service
+  # consul: { name: devices-api, tags: [v2, eu] }   # with the tags that others filter by
 requires:
   infra:
     consul:
@@ -572,7 +633,7 @@ hook      := ("Before Flow:" | "Before Scenario:") followed by indented actions,
 scenario  := [scenario tags] "Scenario:" name stage+ ["Examples:" table]
 stage     := (Mock | Fault | Restart | "Given" action | "Wait until" check)*
              "When" action
-             ("Then" ["not"] check)*
+             ("Then" ["not" | "still"] check)*
 comment   := "#" to the end of the line
 ```
 
@@ -630,6 +691,7 @@ Each row is a scenario of its own in the reports. If the name has no column in i
 | Instruction | Meaning |
 |---|---|
 | `[HTTP] <METHOD> <path> inputs [svc] with <json>` | Envyard sends this request to `svc` |
+| `[HTTP] <METHOD> <path> inputs invalid [svc] with <json>` | the same, with a request that breaks the contract [on purpose](#what-is-wrong-on-purpose). Also `[KAFKA_MESSAGE] inputs invalid to (<topic>)` |
 | `[KAFKA_MESSAGE] inputs to (<topic>) with <json>` | Envyard publishes this message to the topic |
 | `[RABBITMQ] inputs to (<exchange>/<routing key>) with <json>` | the same, to an exchange; `(<queue>)` goes straight to a queue. It fails if no queue receives the message |
 | `[SQS] inputs to (<queue>) with <json>` | Envyard sends this message to the queue |
@@ -637,6 +699,7 @@ Each row is a scenario of its own in the reports. If the name has no column in i
 | `[S3] inputs to (<bucket>/<key>) from "<file>"` | the same, with the content of a file of any type, up to 50 MB; the path is relative to the `.flowyard` file |
 | `[SQL] executes "<sql>" on [svc]` | Envyard runs the statement on the database of `svc` |
 | `[CRATE] executes "<sql>" on [svc]` | the same, on the CrateDB of `svc` |
+| `[SQL] executes from "<file>.sql" on [svc]` | the statements of a file; also with `[CRATE]` |
 | `[MONGO] executes <json> on [svc]` | Envyard runs the [command](https://www.mongodb.com/docs/manual/reference/command/) on the MongoDB database of `svc` |
 | `[REDIS] executes "<command>" [with <json or "text">]` | Envyard runs the command, written as in `redis-cli`; what comes after `with` is its last argument |
 
@@ -672,6 +735,7 @@ Each row is a scenario of its own in the reports. If the name has no column in i
 | `not [from] [HTTP] <METHOD> <path> inputs [to] [with <json>]` | `to` did **not** receive this from `from` |
 | `not [svc] [KAFKA_MESSAGE] outputs to (<topic>) [with <json>]` | `svc` did **not** publish this |
 | `not [svc] [S3] outputs to (<bucket>/<key>) [with <json or "text">]` | this object was **not** written after the trigger |
+| `still <check>` | it is true now and [stays true](#then-still) until the services have nothing more to do. For a Redis key, `[SQL]`, `[CRATE]`, `[MONGO]` and an HTTP `GET` |
 
 - Calls, messages and objects may say **how many times**, before `headers` and `with`: `exactly 2 times`, `at least 2 times`
   or `at most 1 time`. Without it, once is enough.
@@ -688,11 +752,45 @@ Each row is a scenario of its own in the reports. If the name has no column in i
 - MongoDB commands and filters are Extended JSON: `{ "$oid": "..." }`, `{ "$date": "2026-12-12T10:00:00Z" }`. The
   documents in the results are plain JSON: an ObjectId is its text, dates are RFC 3339, every number is a number.
   A filter may use a variable that a `Then` above captured: `{ "_id": { "$oid": "$id" } }`.
+- `from "<file>"` in place of `with <json>` reads the JSON from a file, in requests, messages, mocks and checks. The path is
+  relative to the `.flowyard` file.
 - `with <json>` is optional for requests without a body (e.g. `GET`).
 - JSON may span several lines: reading goes on until the brackets close. `headers {`, `with {` and
   `outputs to (` may also start a new line.
 - Method and path are always written in the line. The contract is used to validate them, not to
   infer them.
+
+### What is wrong on purpose
+
+`check` takes what breaks a contract for a mistake. To see what a service does with it, say that it is meant:
+
+```
+Scenario: a quote without the product is refused
+  When [HTTP] POST /quotes inputs invalid [pricing] with { "quantity": 2 }
+  Then [pricing] [HTTP] responds 400
+
+Scenario: a corrupt message does not stop the next one
+  Given [KAFKA_MESSAGE] inputs to (product-changed) with raw "base64:AP/+gA=="
+  When [KAFKA_MESSAGE] inputs to (product-changed) with { "type": "PRICE", "sku": "SOFA", "price": 2 }
+  Then [REDIS] key "price:SOFA" with 2
+```
+
+- `invalid` only takes away the validation of that line, and `check` warns when the line breaks nothing.
+- `with raw "<text>"` or `with raw "base64:..."` is the content as it is, without JSON or a schema: in requests, in messages
+  and in what `Mock` and `Fault` answer.
+
+### Then still
+
+A `Then` passes the first time that it is true, so it cannot tell that something was **not** taken away: it passes before
+the service did anything. `Then still` looks until the services have nothing more to do, like `Then not`, and fails the first
+time that it is not true:
+
+```
+Scenario: a change of photo leaves the price as it is
+  Given [REDIS] executes "SET price:RUG 80"
+  When [KAFKA_MESSAGE] inputs to (product-changed) with { "type": "PHOTO", "sku": "RUG" }
+  Then still [REDIS] key "price:RUG" with 80
+```
 
 ### Headers
 
@@ -757,6 +855,15 @@ Mock on (order-requested) with { "correlationId": "$id" } outputs to (order-resu
 - `"*"` accepts any value (the field must exist).
 - Numbers compare by value (`39.80` equals `39.8`).
 - Arrays must have the same length; elements are compared one by one, each one partially.
+- `with exactly {...}` accepts no other field, at any depth. For one object inside, `{ "$exactly": {...} }`; `{}` accepts any
+  object, and `{ "$exactly": {} }` only an empty one:
+
+```
+Then [pricing] [KAFKA_MESSAGE] outputs to (order-priced) with {
+  "orderId": "1",
+  "prices": { "$exactly": { "TABLE": 120 } }
+}
+```
 
 ### Execution and timing
 
@@ -794,6 +901,8 @@ Mock on (order-requested) with { "correlationId": "$id" } outputs to (order-resu
 
 With `--together`, a service that one flow mocks and another runs for real is real for both: `plan --together` warns about
 it, and a scenario that counts on the mock may fail. It also needs the memory for all the services at once.
+
+Every `up` and `test` ends with where its time went: `time: 35.8s (cluster 0.2s, images 21.5s, ... scenarios 7.2s)`.
 
 ### When something does not start
 
@@ -841,15 +950,16 @@ deleted. One that was there stays, and the next run goes on from it. A second Ct
   - S3: deletes every object. Buckets stay;
   - Redis: `FLUSHALL`;
   - RabbitMQ and SQS: empties the queues (in RabbitMQ, those in `consumes`);
-  - Kafka: waits until **every consumer group has no lag**, so messages of the previous scenario do
-    not leak into the next one. Topics and groups are kept. Lag that nobody is consuming does not block the
+  - Kafka: waits, up to 45s, until **every consumer group has no lag**, so messages of the previous scenario do
+    not leak into the next one. When it takes long, the scenario says which group it waited for. Topics and groups are kept. Lag that nobody is consuming does not block the
     reset: groups without members, and partitions where a group never committed (a consumer that starts at
     the latest offset), are given up after 6s without progress.
 
 ## How a flow is planned
 
 A flow is every `.flowyard` file with the same `@flow` (by default, found under the workspace
-folder). A flow with `check` errors is not used.
+folder). A scenario with a `check` error does not run and counts as failed; the others of its flow run. An error outside the
+scenarios (tags, hooks) leaves out the whole file.
 
 ```
 participants = targets and callers of HTTP instructions (hooks included)
@@ -958,7 +1068,9 @@ logs of the services while they ran.
 | `envyard bug ["scenario"]` | a failed scenario as a bug report in Markdown: how to repeat it, the lines, the error, the last exchanges, the versions |
 | `envyard coverage [--service orders]` | for each answer in the OpenAPI and each message of a service, whether a scenario has a line for it (declared) and whether it happened in the last runs (observed) |
 
-The UI has the same in *Insights* and in each run. A run in which the environment itself failed does not count as a failure
+The UI has the same in *Insights* and in each run; a failed scenario also shows the last messages that were seen, and its logs
+by `When`. The pages *Scenarios* and *Cluster* have every scenario with its last results, to run any of them, and the pods with
+why they do not start. Ctrl+K searches. A run in which the environment itself failed does not count as a failure
 of its scenarios.
 
 Failures have one of these causes: `infra`, `test`, `assertion` or `unknown`. The workspace can name its own, with regular

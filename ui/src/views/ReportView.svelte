@@ -2,7 +2,7 @@
   // A finished test run: per scenario, its lines and the sequence diagram of what really happened.
   import Icon from '../lib/Icon.svelte';
   import { get } from '../lib/api.js';
-  let { report, runId } = $props();
+  let { report, runId, onrun = null } = $props();
   let open = $state({});
 
   // arrows in the diagram link to their event: open it instead of navigating
@@ -20,6 +20,25 @@
     await navigator.clipboard.writeText(markdown);
     copied = c.ID;
     setTimeout(() => (copied = ''), 2000);
+  }
+  // the last messages that were seen, when something about them may be why it failed
+  const messages = (c) => (c.OK ? [] : (c.Events || []).filter((e) => e.Topic).slice(-5));
+
+  // The log of a service by stage: from a When to the next one. Each line starts with its time.
+  let stage = $state({});
+  const whens = (c) => c.Steps.filter((s) => s.Role === 'when' && !s.Skipped);
+  function part(c, text) {
+    const all = whens(c);
+    const n = stage[c.ID];
+    if (n === undefined || !all[n]) return text;
+    const from = n ? new Date(all[n].At) : 0;
+    const to = all[n + 1] ? new Date(all[n + 1].At) : Infinity;
+    let inside = false;
+    return text.split('\n').filter((line) => {
+      const at = Date.parse(line.slice(0, line.indexOf(' ')).replace(/(\.\d{3})\d+/, '$1'));
+      if (!Number.isNaN(at)) inside = at >= from && at < to;
+      return inside;
+    }).join('\n') || '(nothing in this stage)';
   }
   const short = (digest) => digest.replace('sha256:', '').slice(0, 12);
   const verdicts = { trigger: 'trigger', verified: 'verified', forbidden: 'forbidden', unverified: 'not verified' };
@@ -48,12 +67,16 @@
           <span class="name">{c.Name}</span> <span class="faint small mono">{c.File}:{c.Line} · {c.Duration}</span>
         </summary>
         <div class="body">
+          {#if onrun}
+            <button class="btn small copy" onclick={() => onrun(f.Name, c)}>Run only this one</button>
+          {/if}
           {#if !c.OK}
             <button class="btn small copy" onclick={() => copyBug(c)}>{copied === c.ID ? 'Copied' : 'Copy as a bug report'}</button>
           {/if}
           {#if c.Failures?.length}
             <ul class="fail">{#each c.Failures as m}<li>{m}</li>{/each}</ul>
           {/if}
+          {#each c.Notes || [] as n}<p class="muted note">{n}</p>{/each}
           <div class="steps mono">
             {#each c.Steps as st}
               <div class="step {st.Role}">
@@ -65,6 +88,15 @@
               </div>
             {/each}
           </div>
+          {#if messages(c).length}
+            <details class="ev last" open><summary>The last messages that were seen</summary>
+              {#each messages(c) as m}
+                <p class="label">{m.From} → {m.Topic} {#if m.Where}<span class="faint">{m.Where}</span>{/if}
+                  <span class={m.Verdict}>{verdicts[m.Verdict]}</span></p>
+                <pre>{m.Error || m.Request}</pre>
+              {/each}
+            </details>
+          {/if}
           <div class="legend">
             <span class="trigger">━ trigger</span><span class="verified">━ verified</span>
             <span class="forbidden">━ forbidden</span><span class="unverified">━ happened, nobody checked</span>
@@ -79,13 +111,20 @@
                   {#if ev.Status}<span class="muted">→ {ev.Status}{ev.Stubbed ? ' (mock)' : ''}</span>{/if}
                   <span class="faint small">{verdicts[ev.Verdict]}{ev.Lines ? ` · line ${ev.Lines}` : ''}</span>
                 </summary>
+                {#if ev.Where}<p class="faint small">{ev.Where}</p>{/if}
                 {#if ev.Error}<p class="bad">{ev.Error}</p>{/if}
                 {#if ev.Request}<p class="label">Sent</p><pre>{ev.Request}</pre>{/if}
                 {#if ev.Response}<p class="label">Response</p><pre>{ev.Response}</pre>{/if}
               </details>
             {/each}
+            {#if c.Logs?.length && whens(c).length > 1}
+              <p class="stages small muted">Logs of
+                <button class:on={stage[c.ID] === undefined} onclick={() => (stage[c.ID] = undefined)}>everything</button>
+                {#each whens(c) as w, n}<button class:on={stage[c.ID] === n} title={w.Text} onclick={() => (stage[c.ID] = n)}>the When of line {w.Line}</button>{/each}
+              </p>
+            {/if}
             {#each c.Logs || [] as l}
-              <details class="ev"><summary>Log of {l.Service} while it ran</summary><pre>{l.Text}</pre></details>
+              <details class="ev"><summary>Log of {l.Service} while it ran</summary><pre>{part(c, l.Text)}</pre></details>
             {/each}
           </div>
         </div>
@@ -118,6 +157,11 @@
   .step .msg { grid-column: 3; color: var(--bad); white-space: pre-wrap; }
   .seen { grid-column: 3; color: var(--faint); } .seen summary { cursor: pointer; }
   .seen pre { white-space: pre-wrap; margin: 4px 0; max-height: 240px; overflow: auto; color: var(--muted); }
+  .note { margin: 0 0 8px; font-size: 12.5px; }
+  .last { margin-top: 12px; }
+  .stages { display: flex; gap: 6px; align-items: center; margin: 14px 0 6px; flex-wrap: wrap; }
+  .stages button { background: none; border: 1px solid var(--line-strong); border-radius: 6px; padding: 2px 8px; color: var(--muted); }
+  .stages button.on { color: var(--fg); background: var(--tint-accent); }
   .copy { float: right; margin: 0 0 10px 10px; }
   .step.when .txt { color: var(--accent); }
   .legend { display: flex; gap: 18px; font-size: 12px; margin: 18px 0 8px; flex-wrap: wrap; }
