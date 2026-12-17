@@ -32,7 +32,7 @@ func (j *job) loadImages(ctx context.Context, opt DeployOptions) (string, error)
 		j.say("no local builds; real services use published images")
 	}
 	if !opt.SkipBuild {
-		if err := j.build(ctx, opt.Rebuild); err != nil {
+		if err := j.build(ctx); err != nil {
 			return "", err
 		}
 	}

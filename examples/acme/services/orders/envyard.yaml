@@ -5,7 +5,7 @@ name: orders
 image:
   repository: ghcr.io/acme/orders
   build:
-    type: jib
+    type: dockerfile
 
 port: 8080
 health: /actuator/health

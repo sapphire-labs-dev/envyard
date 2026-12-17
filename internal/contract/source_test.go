@@ -28,22 +28,6 @@ func writeAll(t *testing.T, dir string, files map[string]string) {
 	}
 }
 
-// outside is a service whose contracts are all in files, by id; asked are the ids that were fetched.
-func outside(t *testing.T, files map[string]string) (s *model.LoadedService, asked *[]string) {
-	dir := t.TempDir()
-	writeAll(t, dir, files)
-	asked = &[]string{}
-	return &model.LoadedService{Name: "svc", Dir: t.TempDir(), Fetch: func(id string) (string, error) {
-		if !slices.Contains(*asked, id) {
-			*asked = append(*asked, id)
-		}
-		if _, ok := files[id]; !ok {
-			return "", fmt.Errorf("no %s", id)
-		}
-		return filepath.Join(dir, filepath.FromSlash(id)), nil
-	}}, asked
-}
-
 var contracts = map[string]string{
 	"proto/acme/orders/order.proto": `syntax = "proto3"; package acme.orders;
 		// import "commented.proto";
@@ -85,31 +69,12 @@ channels:
 	"avro/bad.avsc":   `broken`,
 }
 
-// ids moves the contracts to where a company with a central registry would have them.
-func ids() map[string]string {
-	out := map[string]string{}
-	for name, text := range contracts {
-		switch {
-		case name == "avro/kind.avsc":
-			name = "acme.orders.Kind"
-		case name == "avro/common/types.avsc":
-			name = "acme.common.Money"
-		case name == "avro/common/cur.avsc":
-			name = "acme.common.Currency"
-		}
-		out[strings.TrimPrefix(name, "proto/")] = text
-	}
-	return out
-}
-
 func TestContractsWithImports(t *testing.T) {
 	inside := &model.LoadedService{Name: "svc", Dir: t.TempDir()}
 	writeAll(t, inside.Dir, contracts)
-	central, asked := outside(t, ids())
 
 	for where, of := range map[string]func(string) Source{
 		"in the service": func(f string) Source { return Of(inside, f) },
-		"fetched":        func(f string) Source { return Of(central, "contract:"+strings.TrimPrefix(f, "proto/")) },
 	} {
 		invalid := map[string]any{"total": map[string]any{"cents": "x"}}
 		check := func(kind string, s *openapi3.Schema, err error) {
@@ -162,21 +127,6 @@ func TestContractsWithImports(t *testing.T) {
 			t.Fatalf("%s: %v", where, err)
 		}
 		check("asyncapi", events.Payloads["order-created"][0], nil)
-	}
-	slices.Sort(*asked)
-	want := []string{"acme.common.Currency", "acme.common.Money", "acme.orders.Kind", "acme/common/ids.proto", "acme/common/money.proto",
-		"acme/orders/order.proto", "api/common/money.yaml", "api/common/order.yaml", "api/events.yaml", "api/orders/openapi.yaml", "avro/order.avsc"}
-	if !slices.Equal(*asked, want) {
-		t.Errorf("fetched %q", *asked)
-	}
-}
-
-// What a service does not have may still come from outside: shared types are often only there.
-func TestServiceWithSharedTypesOutside(t *testing.T) {
-	s, asked := outside(t, map[string]string{"shared/ids.proto": `syntax = "proto3"; package shared; message Id { string v = 1; }`})
-	writeAll(t, s.Dir, map[string]string{"a.proto": `syntax = "proto3"; import "shared/ids.proto"; message A { shared.Id id = 1; }`})
-	if _, err := LoadProto(Of(s, "a.proto"), ""); err != nil || len(*asked) != 1 {
-		t.Errorf("%v, fetched %v", err, *asked)
 	}
 }
 

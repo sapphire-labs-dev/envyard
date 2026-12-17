@@ -4,7 +4,7 @@ name: pricing
 
 image:
   # repository: ghcr.io/acme/pricing  # its published image, for who does not build it
-  build: { type: jib }  # pom.xml. Envyard brings jib: the project does not need to have it
+  build: { type: dockerfile }
 
 port: 8080  # the default of Spring Boot
 health: /actuator/health  # actuator

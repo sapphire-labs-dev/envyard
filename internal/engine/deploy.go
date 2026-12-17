@@ -30,7 +30,6 @@ const DefaultTimeout = 5 * time.Minute
 type DeployOptions struct {
 	Timeout   time.Duration // for one more deployment to be ready
 	SkipBuild bool          // reuse the local images that are in Docker
-	Rebuild   bool          // build the local images also when their code did not change
 }
 
 // deploy creates/reuses the cluster, builds and loads images, applies the flow (with recording proxies and
@@ -129,8 +128,21 @@ func (j *job) useCluster(ctx context.Context) error {
 			return err
 		}
 	}
+	var here, others []string
+	for _, h := range execx.ImageHosts(CatalogImages(j.lw)) {
+		if execx.OnThisMachine(h) {
+			here = append(here, h)
+		} else {
+			others = append(others, h)
+		}
+	}
+	if len(here) > 0 {
+		if err := j.cl.UseThisMachine(ctx, here); err != nil {
+			return err
+		}
+	}
 	if reg {
-		return j.cl.UseRegistry(ctx, execx.ImageHosts(CatalogImages(j.lw)))
+		return j.cl.UseRegistry(ctx, others)
 	}
 	return nil
 }
@@ -313,11 +325,12 @@ func (j *job) putSecrets(ctx context.Context, namespace k8s.Object, work string,
 }
 
 // logins gives the cluster, which runs on this machine, the docker logins it needs to pull the published images of
-// the plan: only those of their registries.
+// the plan: only those of their registries. Those of the images built here go too: a node that pulled the same image with
+// a login asks for it again before it lets another pod use it.
 func (j *job) logins(ctx context.Context, namespace k8s.Object, work string) error {
 	var images []string
 	for _, s := range j.p.Services {
-		if s.Mode == plan.Image {
+		if s.Mode == plan.Image || s.Mode == plan.Local {
 			images = append(images, s.Image)
 		}
 	}

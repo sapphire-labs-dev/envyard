@@ -1,5 +1,5 @@
-// Package scaffold writes the first version of a workspace and of its manifests, from what is already there: the files
-// of a service, an image or a docker-compose.yml. What it cannot find out it says, instead of guessing.
+// Package scaffold writes a workspace, and the first version of the manifests of a docker-compose.yml. It reads only the
+// compose file: what it does not say is a TODO.
 package scaffold
 
 import (
@@ -21,7 +21,7 @@ type Manifest struct {
 	Kind       string // default: Service
 	Name       string
 	Repository Found
-	Build      Found // jib, dockerfile or a command
+	Build      Found // "dockerfile", or nothing
 	Dockerfile string
 	Context    string
 	Worker     Found
@@ -74,22 +74,6 @@ func (m *Manifest) calls(service string, env map[string]string) {
 		m.Services[service] = map[string]string{}
 	}
 	maps.Copy(m.Services[service], env)
-}
-
-// ContractFiles are the files that it names.
-func (m *Manifest) ContractFiles() []string {
-	var out []string
-	add := func(f string) {
-		if f != "" && !slices.Contains(out, f) {
-			out = append(out, f)
-		}
-	}
-	add(m.OpenAPI.Value)
-	for _, t := range m.Publishes {
-		_, f, _ := strings.Cut(t.Contract, ": ")
-		add(f)
-	}
-	return out
 }
 
 // writer makes YAML with comments, which a library would not keep where they help.
@@ -192,19 +176,11 @@ func (m *Manifest) image(w *writer) {
 	} else {
 		w.line(1, "# repository: ghcr.io/acme/"+m.Name, Todo+": its published image")
 	}
-	switch m.Build.Value {
-	case "":
-	case "jib":
-		w.line(1, "build: { type: jib }", m.Build.Where)
-	case "dockerfile":
+	if m.Build.Value != "" {
 		w.line(1, "build:", "")
 		w.line(2, "type: dockerfile", m.Build.Where)
 		w.value(2, "dockerfile", Found{Value: m.Dockerfile})
 		w.value(2, "context", Found{Value: m.Context})
-	default:
-		w.line(1, "build:", "")
-		w.line(2, "type: command", "")
-		w.value(2, "command", m.Build)
 	}
 }
 
@@ -216,13 +192,17 @@ func (t Topic) key() string {
 }
 
 func (m *Manifest) provides(w *writer) {
-	if m.OpenAPI.Value != "" || len(m.Publishes) > 0 {
+	noContract := m.OpenAPI.Value == "" && m.Worker.Value == "" && m.Kind != "External"
+	if m.OpenAPI.Value != "" || len(m.Publishes) > 0 || noContract {
 		w.line(0, "", "")
 		w.line(0, "provides:", "")
 	}
 	if m.OpenAPI.Value != "" {
 		w.line(1, "http:", "")
 		w.value(2, "openapi", m.OpenAPI)
+	} else if noContract {
+		w.line(1, "http:", "")
+		w.line(2, "openapi: api/openapi.yaml", Todo+": its OpenAPI, in the project (worker: true, in place of it, if it has no HTTP port)")
 	}
 	if len(m.Publishes) > 0 {
 		w.line(1, "events:", "")
@@ -278,7 +258,7 @@ func (m *Manifest) requires(w *writer) {
 	if len(m.Open) > 0 {
 		w.line(0, "", "")
 		w.line(0, "# "+Todo+": these variables have the address of somebody. Put each one in requires.services, under who answers there.", "")
-		w.line(0, "# It has to be in the workspace: 'envyard add service' with its folder, or with --external and its OpenAPI.", "")
+		w.line(0, "# It has to be in the workspace, with its envyard.yaml (kind: External, if it is of somebody else).", "")
 		for _, k := range slices.Sorted(maps.Keys(m.Open)) {
 			w.line(0, fmt.Sprintf("#   <service>: { env: { %s: %s } }", k, scalar(m.Open[k])), "")
 		}

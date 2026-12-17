@@ -325,8 +325,6 @@ func upCmd() *cobra.Command {
 func deployFlags(c *cobra.Command, opt *engine.DeployOptions) {
 	c.Flags().DurationVar(&opt.Timeout, "timeout", engine.DefaultTimeout, "rollout timeout per deployment")
 	c.Flags().BoolVar(&opt.SkipBuild, "skip-build", false, "do not rebuild --local images (reuse what is in Docker)")
-	c.Flags().BoolVar(&opt.Rebuild, "rebuild", false, "build --local images even if their code did not change")
-	c.MarkFlagsMutuallyExclusive("skip-build", "rebuild")
 	c.Flags().BoolVar(&noWait, "no-wait", false, "fail if another envyard is using the cluster, instead of waiting for it to finish")
 }
 

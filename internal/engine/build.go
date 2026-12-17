@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"context"
 	"io"
-	"path/filepath"
 	"sync"
 
-	"github.com/sapphire-labs-dev/envyard/internal/buildcache"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 	"github.com/sapphire-labs-dev/envyard/internal/plan"
 )
@@ -15,36 +13,20 @@ import (
 // atOnce is how many images are built at the same time: a build uses more than one processor, and memory.
 const atOnce = 4
 
-// build builds the local images of the plan, but those that this run built already or whose code did not change.
-func (j *job) build(ctx context.Context, all bool) error {
-	dir, err := model.WorkDir(j.lw.Root())
-	if err != nil {
-		return err
-	}
-	cache := buildcache.Open(filepath.Join(dir, "builds.json"))
-	sources := map[string]string{}
+// build builds the local images of the plan, but those that this run built already. What did not change Docker takes
+// from its cache.
+func (j *job) build(ctx context.Context) error {
 	var todo []plan.Service
 	for _, s := range j.p.Local() {
-		if j.built[s.Image] {
-			continue
+		if !j.built[s.Image] {
+			todo = append(todo, s)
 		}
-		source := buildcache.Source(j.lw.MustService(s.Name)) // before the build: the code may change meanwhile
-		if !all && cache.Same(s.Image, source, j.images().ImageID(ctx, s.Image)) {
-			j.say("%s did not change since its last build (--rebuild builds it anyway)", s.Name)
-			j.builtNow(s.Image)
-			continue
-		}
-		sources[s.Image] = source
-		todo = append(todo, s)
 	}
 	if err := j.buildAll(ctx, todo); err != nil {
 		return err
 	}
 	for _, s := range todo {
 		j.builtNow(s.Image)
-		if err := cache.Built(s.Image, sources[s.Image], j.images().ImageID(ctx, s.Image)); err != nil {
-			j.say("warning: %s will be built again the next time: %v", s.Name, err)
-		}
 	}
 	return nil
 }

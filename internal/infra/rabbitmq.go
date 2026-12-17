@@ -46,7 +46,8 @@ func (rabbitmq) Resources([]string) []k8s.Object {
 	c := container(rabbitHost, "rabbitmq:4.1-alpine", rabbitPort,
 		map[string]string{"RABBITMQ_DEFAULT_USER": rabbitUser, "RABBITMQ_DEFAULT_PASS": rabbitPassword}, nil, "512Mi")
 	c["startupProbe"] = k8s.Object{
-		"exec":          k8s.Object{"command": []string{"rabbitmqctl", "-q", "trace_on"}},
+		// as root, rabbitmqctl would make the cookie before RabbitMQ does, and RabbitMQ could not read it
+		"exec":          k8s.Object{"command": []string{"sh", "-c", "[ -e /var/lib/rabbitmq/.erlang.cookie ] && rabbitmqctl -q trace_on"}},
 		"periodSeconds": 2, "timeoutSeconds": 30, "failureThreshold": 60,
 	}
 	return []k8s.Object{

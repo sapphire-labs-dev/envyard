@@ -66,6 +66,24 @@ const Envyard = "envyard"
 // trace collects every recorded call and message after the trigger and relates them to the scenario's lines.
 // It is best effort: a report must not fail a scenario.
 func (r *Runner) trace(s *flowyard.Stage, seen watched, vars jsonmatch.Vars) []Event {
+	evs := slices.Concat(r.httpEvents(), r.kafkaEvents(s, seen, vars), r.brokerEvents(), r.objectEvents(s, seen))
+	if s.When != nil && s.When.Kind == flowyard.MessageInput && s.When.Broker == model.Kafka {
+		// the trigger itself is a message published by Envyard: it is the first one on its topic
+		for i := range evs {
+			if evs[i].Kind == "kafka" && evs[i].Topic == s.When.Topic && !evs[i].Stubbed {
+				evs[i].From = Envyard
+				break
+			}
+		}
+	}
+	for i := range evs {
+		judge(&evs[i], s, vars)
+	}
+	sort.SliceStable(evs, func(i, j int) bool { return evs[i].Time.Before(evs[j].Time) })
+	return evs
+}
+
+func (r *Runner) httpEvents() []Event {
 	var evs []Event
 	for _, svc := range r.Recorded {
 		recs, err := r.records(svc)
@@ -85,6 +103,11 @@ func (r *Runner) trace(s *flowyard.Stage, seen watched, vars jsonmatch.Vars) []E
 				Stubbed: rec.Stubbed, Error: rec.Error})
 		}
 	}
+	return evs
+}
+
+func (r *Runner) kafkaEvents(s *flowyard.Stage, seen watched, vars jsonmatch.Vars) []Event {
+	var evs []Event
 	for _, t := range slices.Concat(seen.topics, seen.others) {
 		msgs, err := r.Agent.Messages(t)
 		if err != nil {
@@ -100,6 +123,12 @@ func (r *Runner) trace(s *flowyard.Stage, seen watched, vars jsonmatch.Vars) []E
 				Headers: m.Headers, Request: m.Value, Error: m.Error, Stubbed: m.Mocked})
 		}
 	}
+	return evs
+}
+
+// brokerEvents are the messages of RabbitMQ and SQS.
+func (r *Runner) brokerEvents() []Event {
+	var evs []Event
 	for _, b := range r.Brokers {
 		msgs, err := r.Agent.Sent(b)
 		if err != nil {
@@ -117,6 +146,11 @@ func (r *Runner) trace(s *flowyard.Stage, seen watched, vars jsonmatch.Vars) []E
 				Topic: m.Topic, Headers: m.Headers, Request: m.Value, Error: m.Error})
 		}
 	}
+	return evs
+}
+
+func (r *Runner) objectEvents(s *flowyard.Stage, seen watched) []Event {
+	var evs []Event
 	for _, b := range seen.buckets {
 		objects, err := r.Agent.Objects(b, "*")
 		if err != nil {
@@ -131,36 +165,26 @@ func (r *Runner) trace(s *flowyard.Stage, seen watched, vars jsonmatch.Vars) []E
 				Headers: o.Headers, Request: o.Body, Error: o.Error})
 		}
 	}
-	if s.When != nil && s.When.Kind == flowyard.MessageInput && s.When.Broker == model.Kafka {
-		// the trigger itself is a message published by Envyard: it is the first one on its topic
-		for i := range evs {
-			if evs[i].Kind == "kafka" && evs[i].Topic == s.When.Topic && !evs[i].Stubbed {
-				evs[i].From = Envyard
-				break
-			}
-		}
-	}
-
-	for i := range evs {
-		e := &evs[i]
-		e.Verdict = Unverified
-		if s.When != nil && isTrigger(s.When.Fill(vars), *e) {
-			e.Verdict, e.Lines = Trigger, []int{s.When.Line}
-			continue
-		}
-		for _, st := range s.Thens {
-			if describes(st.Fill(vars), *e, vars) {
-				e.Lines = append(e.Lines, st.Line)
-				if st.Negated {
-					e.Verdict = Forbidden
-				} else if e.Verdict != Forbidden {
-					e.Verdict = Verified
-				}
-			}
-		}
-	}
-	sort.SliceStable(evs, func(i, j int) bool { return evs[i].Time.Before(evs[j].Time) })
 	return evs
+}
+
+// judge says what the lines of the stage make of an event: the trigger, verified, forbidden or none of them.
+func judge(e *Event, s *flowyard.Stage, vars jsonmatch.Vars) {
+	e.Verdict = Unverified
+	if s.When != nil && isTrigger(s.When.Fill(vars), *e) {
+		e.Verdict, e.Lines = Trigger, []int{s.When.Line}
+		return
+	}
+	for _, st := range s.Thens {
+		if describes(st.Fill(vars), *e, vars) {
+			e.Lines = append(e.Lines, st.Line)
+			if st.Negated {
+				e.Verdict = Forbidden
+			} else if e.Verdict != Forbidden {
+				e.Verdict = Verified
+			}
+		}
+	}
 }
 
 // publisher returns who sent a Kafka message, which Kafka does not tell: the service of the Then that describes it, else

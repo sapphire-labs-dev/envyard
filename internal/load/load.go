@@ -16,7 +16,6 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/sapphire-labs-dev/envyard/internal/fetch"
 	"github.com/sapphire-labs-dev/envyard/internal/gitcache"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 )
@@ -39,16 +38,14 @@ type Options struct {
 	Warnings io.Writer
 }
 
-// Sources are the git repositories and contracts that were fetched already: each one is fetched once, until Refresh.
+// Sources are the git repositories that were fetched already: each one is fetched once, until Refresh.
 type Sources struct {
-	repos     gitcache.Cache
-	contracts fetch.Cache
+	repos gitcache.Cache
 }
 
 // Refresh makes the next Workspace see what changed there.
 func (s *Sources) Refresh() {
 	s.repos.Refresh()
-	s.contracts.Refresh()
 }
 
 // Workspace reads a workspace file and every service manifest it references.
@@ -96,13 +93,6 @@ func WorkspaceWith(ctx context.Context, file string, opt Options) (*model.Loaded
 			return nil, model.Errorf("'%s' is not in the workspace catalog (known: %s)", k, strings.Join(model.SortedKeys(ws.Services), ", "))
 		}
 	}
-	var get func(id string) (string, error)
-	if ws.Contracts.Fetch != "" {
-		get = func(id string) (string, error) {
-			return opt.Sources.contracts.Get(ctx, opt.Warnings, lw.Root(), ws.Contracts, id)
-		}
-	}
-	lw.Fetch = get
 	for _, name := range model.SortedKeys(ws.Services) {
 		ref := ws.Services[name]
 		dir, repo, source, fromPath, err := serviceDir(ctx, lw, name, ref, opt)
@@ -121,7 +111,7 @@ func WorkspaceWith(ctx context.Context, file string, opt Options) (*model.Loaded
 		if m.Name != "" && m.Name != name {
 			return nil, model.Errorf("%s: name '%s' does not match catalog key '%s'", f, m.Name, name)
 		}
-		lw.Services[name] = &model.LoadedService{Name: name, Dir: dir, Manifest: &m, Source: source, FromPath: fromPath, Repo: repo, Fetch: get}
+		lw.Services[name] = &model.LoadedService{Name: name, Dir: dir, Manifest: &m, Source: source, FromPath: fromPath, Repo: repo}
 	}
 	return lw, nil
 }

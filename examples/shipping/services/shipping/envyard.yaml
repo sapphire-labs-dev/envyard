@@ -5,7 +5,7 @@ name: shipping
 image:
   repository: ghcr.io/acme/shipping
   build:
-    type: jib
+    type: dockerfile
 
 worker: true
 resources: { memory: 384Mi }

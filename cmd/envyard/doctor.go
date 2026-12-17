@@ -23,7 +23,7 @@ func doctorCmd() *cobra.Command {
 		Short:   "Check your setup: tools, Docker, the workspace, the registry and the cluster",
 		Long: "Check everything Envyard needs and explain how to fix what is missing:\n" +
 			"  - required tools (docker, kind, kubectl) and a running Docker daemon\n" +
-			"  - optional tools (mvn, git), needed only by some features\n" +
+			"  - optional tools (git), needed only by some features\n" +
 			"  - the workspace file and its scenarios\n" +
 			"  - the local registry and the kind cluster",
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -70,7 +70,6 @@ func (d *checklist) tools(ctx context.Context) {
 
 	d.section("Optional tools")
 	for _, t := range [][2]string{
-		{"mvn", "builds services with image.build.type: jib"},
 		{"git", "reads services from git repositories (repo: in the workspace)"},
 	} {
 		if p, ok := execx.Which(t[0]); ok {

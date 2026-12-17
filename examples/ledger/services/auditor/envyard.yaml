@@ -5,7 +5,7 @@ name: auditor
 image:
   repository: ghcr.io/acme/auditor
   build:
-    type: jib
+    type: dockerfile
 
 worker: true
 resources: { memory: 384Mi }

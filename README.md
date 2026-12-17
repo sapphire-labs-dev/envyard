@@ -34,7 +34,6 @@ each person, in minutes, an environment of their own with only what their scenar
 ## Quick start
 
 Requires **Docker**, **kind** and **kubectl** to run environments.
-Java services with `build.type: jib` also need Maven, unless they have its wrapper (`mvnw`).
 
 **1. Install.** Download the archive for your system (`darwin-arm64` is a Mac with Apple silicon, `darwin-amd64` one with
 Intel), take `envyard` out of it and put it in a folder of your PATH. There is nothing else to install: the program that
@@ -64,11 +63,10 @@ envyard ui                          # the same from the browser
 **3. Use it with your services:**
 
 ```bash
-envyard init                        # creates envyard-workspace.yaml; --from docker-compose.yml converts one
-envyard add service ../orders       # writes its envyard.yaml from its files (Spring Boot: port, databases, topics, calls...)
+envyard init                        # a workspace with the services of services/, each with its envyard.yaml
 ```
 
-What it could not find is a `TODO` in the file. See [Starting a workspace](docs/reference.md#starting-a-workspace).
+Envyard does not write the `envyard.yaml` of a service. See [Starting a workspace](docs/reference.md#starting-a-workspace).
 
 `envyard --help` lists every command; `envyard <command> --help` shows its options and examples.
 
@@ -121,7 +119,6 @@ The entrypoint (the target of the first `When`) is exposed on `localhost:30080`,
 | `--mock x` | force `x` to be mocked (warns if the scenarios verify what `x` does) |
 | `--tag pr-42` / `--tag payments=pr-42` | tag of published images, for all services or one |
 | `--skip-build` | reuse the local image already built |
-| `--rebuild` | build the local images even if their code did not change |
 
 ## 3. Run the scenarios (`test`)
 
@@ -271,7 +268,7 @@ The app is embedded in the binary. To work on it: `cd ui && npm install && npm r
 
 ## 7. Adopting it in your project
 
-1. **In each service repository**, there is an `envyard.yaml`. `envyard add service <folder>` writes the first version; this is
+1. **In each service repository**, there is an `envyard.yaml`, written by its team, and its contracts; this is
    what is in it:
 
    ```yaml
@@ -280,7 +277,7 @@ The app is embedded in the binary. To work on it: `cd ui && npm install && npm r
    name: payments
    image:
      repository: ghcr.io/yourcompany/payments
-     build: { type: jib }               # or dockerfile / command
+     build: { type: dockerfile }        # with --local, its Dockerfile builds it
    port: 8080
    health: /actuator/health
    provides:
@@ -307,9 +304,8 @@ Field and output reference (`{{jdbcUrl}}`, `{{bootstrapServers}}`...):
 
 ## 8. Before using it at work
 
-- **A workspace is code.** `contracts.fetch` of the workspace and, when you build a service, its `image.build` run on your
-  machine with your permissions: use only workspaces and repositories that you trust. Even `envyard check` runs
-  `contracts.fetch`.
+- **A workspace is code.** When you build a service, its Dockerfile runs on your machine with your permissions: use only
+  workspaces and repositories that you trust.
 - **Use test data.** Reports, the history of the UI and `.envyard/` have the requests, messages and logs of the services
   as they were. Envyard keeps `.envyard/` out of git; take care of the reports that you share.
 - **Secrets**: write `{{secret.NAME}}` in manifests and scenarios, and Envyard reads the value from your machine and hides
@@ -329,7 +325,7 @@ cmd/envyard-runtime  in-cluster binary: recording proxy and agent
 internal/agentapi    what the CLI and the agent say to each other
 internal/engine      orchestration (deploy, test) shared by the CLI and the UI
 internal/ui          server of `envyard ui` (embedded app)
-internal/scaffold    `envyard init` and `envyard add service`: what the files of a service say of it
+internal/scaffold    `envyard init`: the workspace, and the conversion of a docker-compose.yml
 internal/server      `envyard server`: teams, login, memory, and the client of `envyard submit`
 internal/history     the runs, and what they say: flaky scenarios, causes, bug reports
 internal/coverage    contracts against scenarios and runs

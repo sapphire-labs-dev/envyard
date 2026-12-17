@@ -17,6 +17,7 @@ type Cluster interface {
 	Delete(ctx context.Context) error
 	HostPort(ctx context.Context, nodePort int) int
 	UseRegistry(ctx context.Context, hosts []string) error
+	UseThisMachine(ctx context.Context, hosts []string) error
 	LoadImages(ctx context.Context, images ...string) error
 
 	Active(ctx context.Context) (flow, shape string)

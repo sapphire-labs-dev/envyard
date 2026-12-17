@@ -279,7 +279,7 @@ func (s *Server) pods(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, pods)
 }
 
-// tags are the versions of the image of a service. A team does not see them: this machine would ask with its own logins.
+// tags are the versions of the image of a service that this machine has. A team does not see them: they are of the server.
 func (s *Server) tags(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"tags": []string{}, "problem": ""}
 	if s.cfg.Team != nil {
@@ -297,8 +297,7 @@ func (s *Server) tags(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if img := svc.Manifest.Image; img != nil && img.Repository != "" {
-		tags, problem := (execx.Docker{}).Tags(r.Context(), img.Repository)
-		out["tags"], out["problem"] = nonNil(tags), problem
+		out["tags"] = nonNil((execx.Docker{}).Tags(r.Context(), img.Repository))
 	}
 	writeJSON(w, out)
 }

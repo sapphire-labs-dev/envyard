@@ -293,7 +293,7 @@ func serviceDeployment(lw *model.LoadedWorkspace, s *model.LoadedService, ps pla
 	}
 	d := k8s.Deployment(s.Name, "service", s.Name, c, volumes, notes)
 	k8s.Recreate(d)
-	if ps.Mode == plan.Image {
+	if ps.Mode == plan.Image || ps.Mode == plan.Local {
 		pod := k8s.Pod(d)
 		pod["imagePullSecrets"] = []any{k8s.Object{"name": k8s.PullSecret}}
 	}

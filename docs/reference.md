@@ -1,6 +1,6 @@
 # Envyard reference
 
-- [Starting a workspace](#starting-a-workspace) (`envyard init`, `envyard add service`)
+- [Starting a workspace](#starting-a-workspace) (`envyard init`)
 - [Workspace manifest](#workspace-manifest) (`envyard-workspace.yaml`)
 - [Service manifest](#service-manifest) (`envyard.yaml`)
 - [The `.flowyard` format](#the-flowyard-format)
@@ -15,30 +15,25 @@
 ## Starting a workspace
 
 ```bash
-envyard init                                  # an empty envyard-workspace.yaml
-envyard init --from docker-compose.yml        # or one made from a compose file
-envyard add service ../orders                 # writes its envyard.yaml and its line in the workspace
-envyard add service https://github.com/acme/payments.git --git-ref main
-envyard add service --image ghcr.io/acme/inventory:1.4.2 --port 8080
-envyard add service --external supplier-api.yaml --name supplier    # of somebody else: always a mock
+envyard init                                  # a workspace with the services of services/
+envyard init --from docker-compose.yml        # or converted from a compose file
 ```
 
-What is written is a first version to read and correct. Each value has a comment with where it was found, and what was not
-found is a `TODO`. No file that exists is changed, except the list of services of the workspace.
+Each service has its own `envyard.yaml`, written by its team, and its contracts are files of its project. Envyard does not
+write the manifest of a service, does not look for contracts anywhere else, and never reads code: so it knows as much of
+one language as of another. See [Service manifest](#service-manifest).
 
-| In the folder of a service | `add service` finds |
-|---|---|
-| Spring Boot (`pom.xml` or `build.gradle`, and the `application` files of every profile) | name, build, port, health check, databases, brokers and Redis with their variables, the services that it calls (by the properties with an address) |
-| `@KafkaListener`, `@RabbitListener`, `@SqsListener`, `KafkaTemplate.send` and Kafka Streams | the topics and queues; those whose name is not a text, a constant or a property are listed with file and line |
-| OpenAPI, AsyncAPI and `.avsc` files | the contracts, and which topic each one is of |
-| a `Dockerfile`, in any other language | build and port. What it requires is written by hand |
-
-- `--name`, `--port`, `--health`, `--worker` and `--repository` say what you know better.
-- A git repository without an `envyard.yaml` cannot be changed from here: its manifest and copies of its contracts go to
-  `services/<name>` of the workspace, and it runs its published image.
+- `init` makes `envyard-workspace.yaml` with each folder of `services/` that has its `envyard.yaml`, and lists those
+  that have none. A workspace needs one service at least.
+- A service in a git repository is one more line of the workspace: `orders: { repo: https://github.com/acme/orders.git }`.
+  Its repository has its `envyard.yaml` and all of its contracts.
+- **The contracts are needed:** an OpenAPI if the service answers HTTP, and an AsyncAPI, Avro or Protobuf for each topic
+  that it sends to. A service that only reads topics needs none.
+- **A service that is built is built with its Dockerfile.** One that is not runs its published image, from any registry:
+  Docker Hub, GHCR, Nexus, Artifactory...
 - From a compose file: databases, brokers and caches become infrastructure, the variables with their address or their
   password become outputs, zookeeper and the tools with a UI are left out, and what was not converted (`volumes`,
-  `command`, scripts of the database...) is listed.
+  `command`...) is listed. Only the compose file is read: the contracts of each service are a `TODO`.
 
 ## Workspace manifest
 
@@ -113,49 +108,16 @@ envyard kubectl logs -f deployment/orders
 **Podman** is meant to work in place of Docker when it answers to the `docker` command (`podman-docker`). kind chooses it by
 itself, or with `KIND_EXPERIMENTAL_PROVIDER=podman`. The logins of `podman login` are read too.
 
-### Contracts outside the services
-
-A contract is a file in the service's repository or, if the company keeps contracts somewhere else, `contract:<id>`, in
-any of `openapi`, `asyncapi`, `avro` and `proto`. The workspace says once how to get one:
-
-```yaml
-# envyard-workspace.yaml
-contracts:
-  fetch: curl -sS -f -o {{file}} "https://schemas.acme.com/subjects/{{id}}/versions/latest/schema"
-```
-```yaml
-# envyard.yaml of payments
-provides:
-  http: { openapi: contract:payments-api }
-  events:
-    - topic: payment-approved
-      avro: contract:payment-approved-value
-```
-
-Envyard knows contract formats, not the products that store them: `fetch` is any command that writes the contract `{{id}}`
-to `{{file}}` (curl, `gh`, a script...). It runs with the shell of your system, in the folder of the workspace.
-
-- It runs once per contract, only for those that the scenarios, the mocks or the topics of the flow need. Envyard never
-  asks for a list or a folder of contracts.
-- One run fetches at most 200 contracts of up to 5 MB each; `contracts.limit` changes the 200.
-- Without network, the last copy is used, with a warning. Make the command fail when there is no contract (`curl -f`).
-- Passwords go in environment variables or in a script, not in the workspace.
-- The id may have letters, digits and `. _ / : @ = + -`; a version can be part of it.
-- What a contract imports is fetched too, one `fetch` for each file it cites. See below for the ids.
-
 ### Contracts that import others
 
-| Format | Example | Inside the service | With `contract:`, the id is |
-|---|---|---|---|
-| OpenAPI, AsyncAPI | `$ref: "../common/money.yaml"` | the path, relative to the file | the same path, relative to the id of the contract |
-| Protobuf | `import "acme/common/money.proto"` | looked for from the folder of the file upwards | the import path |
-| Avro | `"type": "acme.common.Money"` | any `.avsc` of the service that defines the type | the full name of the type |
+| Format | Example | Where the file is |
+|---|---|---|
+| OpenAPI, AsyncAPI | `$ref: "../common/money.yaml"` | the path, relative to the file |
+| Protobuf | `import "acme/common/money.proto"` | looked for from the folder of the file upwards |
+| Avro | `"type": "acme.common.Money"` | any `.avsc` of the service that defines the type |
 
-Protobuf and Avro imports that are not in the service are also fetched, if the workspace has `contracts.fetch`. A `$ref`
-to a URL is refused. Imported `.proto` files are registered in the Schema Registry under their import path; Avro types
-become part of the schema that uses them.
-
-Workspaces without `contracts:` and contracts inside the services work as always, and both can be mixed.
+All of them are in the service: a `$ref` to a URL, or to a file outside of it, is refused. Imported `.proto` files are
+registered in the Schema Registry under their import path; Avro types become part of the schema that uses them.
 
 ### Published images and the local registry
 
@@ -186,6 +148,11 @@ puts it in the kind cluster, as the pull secret `envyard-registries`.
 - They are never written to the generated manifests, the logs or the reports. They stay in the cluster until
   `envyard down`; after a `docker logout`, the next deploy that pulls images removes them.
 - Many registries answer "denied" both for a missing login and for an image that does not exist: check the tag too.
+- Nexus, Artifactory, Harbor, GHCR, ECR...: any registry that `docker pull` reads. With Artifactory the repository is part
+  of the name: `acme.jfrog.io/docker-local/orders`.
+- A registry of this machine (`localhost:8082`) is reached by the nodes through the machine, over HTTP, as Docker does.
+  Another one has to answer HTTPS with a certificate of a public authority: one of a company authority, or plain HTTP,
+  is not supported yet.
 - Base images of your builds use docker's own login. The images of mocks are public, and so are those of the
   infrastructure unless you [choose others](#another-version-of-the-infrastructure).
 
@@ -271,11 +238,10 @@ name: payments
 
 image:
   repository: ghcr.io/acme/payments    # published image
-  build:
-    type: jib                           # jib | dockerfile | command
-    # dockerfile: Dockerfile            # (dockerfile)
-    # context: .                        # (dockerfile)
-    # command: "make image IMAGE={{image}}"   # (command)
+  build:                                # with --local, its Dockerfile builds it
+    type: dockerfile                    # the only one; it may be left out
+    # dockerfile: Dockerfile            # default: Dockerfile of the service
+    # context: .                        # default: the folder of the service
 
 port: 8080
 health: /actuator/health                # HTTP readiness probe (optional; default: the port takes connections)
@@ -924,13 +890,11 @@ deleted. One that was there stays, and the next run goes on from it. A second Ct
 
 ### Local builds
 
-- Up to 4 services of `--local` are built at the same time; each line of their output says whose it is. With
-  `build.type: command`, the commands of different services must not write to the same files.
-- A `jib` service is not built again while its folder, the `pom.xml` of its parents, `JAVA_HOME` and Maven's options are
-  the same, and Docker still has its image. `target` is not looked at. When Envyard cannot tell, it builds: dependencies
-  that are a `SNAPSHOT`, a range or `LATEST`, or other modules of the same project.
-- `dockerfile` and `command` always run: Docker has its own cache.
-- `--rebuild` builds everything, e.g. after changing Maven's `settings.xml`.
+- A service is built with `docker build`, with its Dockerfile: the machine needs nothing of its language. Up to 4 are
+  built at the same time; each line of their output says whose it is.
+- A build runs once per run, and Docker takes from its cache what did not change. With Maven or Gradle, a cache mount
+  keeps their downloads between builds: `RUN --mount=type=cache,target=/root/.m2 mvn -B -q -DskipTests package`.
+- `jib` and `command` builds were removed in 0.4.0.
 
 ### Reuse and reset
 
@@ -1147,8 +1111,7 @@ over HTTP, with the header `Authorization: Bearer <token>`:
 
 - **The teams do not get in each other's way, but they are not protected from each other.** Their pods are in one cluster,
   without network policies. Do not use it for teams that must not trust each other.
-- Whoever can change the workspace of a team runs commands on the server (`contracts.fetch`); with `builds: true`, so does
-  whoever can push to the repositories of its services. Run it with a user that has nothing else on that machine.
+- With `builds: true`, whoever can push to the repositories of the services of a team runs its Dockerfiles on the server. Run it with a user that has nothing else on that machine.
 - A service of a git repository reads only files of that repository, and the secrets of a team come only from its `secrets`
   file, never from the environment of the server. Any branch of its services can use them.
 - The server pulls images with the `docker login` of its user: give that user access only to what the teams may run.

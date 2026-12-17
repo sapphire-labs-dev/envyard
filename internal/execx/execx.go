@@ -1,4 +1,4 @@
-// Package execx runs the external tools Envyard drives: kind, kubectl, docker, mvn.
+// Package execx runs the external tools Envyard drives: kind, kubectl, docker, git.
 //
 // Every program ends, with those that it started, when the context of the call does. What the user may want to see (the
 // commands and what they print) goes to the Out of Docker or Cluster.
@@ -60,20 +60,6 @@ func show(out io.Writer, cmd *exec.Cmd, name string, args ...string) error {
 	if _, ok := Which(name); !ok {
 		return model.Errorf("'%s' not found on PATH. Run 'envyard doctor'.", name)
 	}
-	cmd.Stdout, cmd.Stderr = out, out
-	if err := cmd.Run(); err != nil {
-		return model.Errorf("command failed (%v): %s", err, line)
-	}
-	return nil
-}
-
-// runLine is run for a free-form shell command line (image.build.type=command).
-func runLine(ctx context.Context, out io.Writer, dir, line string) error {
-	say(out, "  $ %s", line)
-	cmd := Shell(ctx, dir, line)
-	KillTree(cmd)
-	cmd.WaitDelay = 5 * time.Second
-	cmd.Env = environment()
 	cmd.Stdout, cmd.Stderr = out, out
 	if err := cmd.Run(); err != nil {
 		return model.Errorf("command failed (%v): %s", err, line)

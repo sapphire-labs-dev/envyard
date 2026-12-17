@@ -4,7 +4,7 @@ name: alerts
 
 image:
   # repository: ghcr.io/acme/alerts  # its published image, for who does not build it
-  build: { type: jib }  # pom.xml. Envyard brings jib: the project does not need to have it
+  build: { type: dockerfile }
 
 worker: true  # no web starter: it has no HTTP port
 resources: { memory: 768Mi }

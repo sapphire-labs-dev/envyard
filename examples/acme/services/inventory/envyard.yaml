@@ -5,7 +5,7 @@ name: inventory
 image:
   repository: ghcr.io/acme/inventory
   build:
-    type: jib
+    type: dockerfile
 
 port: 8080
 health: /actuator/health

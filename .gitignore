@@ -8,11 +8,3 @@ out/
 *.iml
 .vscode/
 node_modules/
-
-# local notes, not part of the project
-docs/SPEC.md
-docs/TODO.md
-docs/FEEDBACK.md
-apresentacao.html
-apresentacao.pptx
-imagens/

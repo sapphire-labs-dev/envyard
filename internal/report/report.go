@@ -214,26 +214,7 @@ func diagram(caseID string, evs []runner.Event, modes map[string]string) templat
 	if len(evs) == 0 {
 		return template.HTML(`<p class="muted">Nothing was recorded after the trigger.</p>`)
 	}
-	var lanes []string
-	add := func(n string) {
-		if !slices.Contains(lanes, n) {
-			lanes = append(lanes, n)
-		}
-	}
-	add(runner.Envyard)
-	for _, e := range evs {
-		if e.Kind == "http" {
-			add(e.From)
-			add(e.To)
-		} else {
-			add(e.From)
-		}
-	}
-	for _, e := range evs {
-		if e.Kind != "http" {
-			add(e.To)
-		}
-	}
+	lanes := lanesOf(evs)
 	x := map[string]int{}
 	for i, l := range lanes {
 		x[l] = left + boxW/2 + i*laneW
@@ -249,75 +230,102 @@ func diagram(caseID string, evs []runner.Event, modes map[string]string) templat
 		fmt.Fprintf(&b, `<marker id="%s-%s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" class="head %s"/></marker>`, caseID, v, v)
 	}
 	b.WriteString(`</defs>`)
-
 	for _, l := range lanes {
-		cx := x[l]
-		topic := strings.HasPrefix(l, "(")
-		cls := "lane"
-		if topic {
-			cls = "lane topic"
-		} else if l == runner.Envyard {
-			cls = "lane by"
-		}
-		fmt.Fprintf(&b, `<line x1="%d" y1="%d" x2="%d" y2="%d" class="life"/>`, cx, headH-8, cx, height-6)
-		fmt.Fprintf(&b, `<g class="%s"><rect x="%d" y="6" width="%d" height="%d" rx="%d"/>`, cls, cx-boxW/2, boxW, boxH, map[bool]int{true: 18, false: 6}[topic])
-		label, sub := l, ""
-		if m := modes[l]; m != "" {
-			sub = m
-		}
-		if sub != "" {
-			fmt.Fprintf(&b, `<text x="%d" y="22" class="name">%s</text><text x="%d" y="35" class="mode">%s</text></g>`,
-				cx, esc(clip(label, 20)), cx, esc(clip(sub, 24)))
-		} else {
-			fmt.Fprintf(&b, `<text x="%d" y="29" class="name">%s</text></g>`, cx, esc(clip(label, 20)))
-		}
+		drawLane(&b, l, x[l], height, modes[l])
 	}
-
 	for i, e := range evs {
-		y := headH + i*rowH + rowH/2 + 6
-		x1, x2 := x[e.From], x[e.To]
-		v := string(e.Verdict)
-		label := fmt.Sprintf("%d. %s %s", i+1, e.Method, e.Path)
-		if e.Topic != "" {
-			label = fmt.Sprintf("%d. message", i+1)
-			if e.Stubbed {
-				label += " (mock)"
-			}
-		}
-		if e.Kind == "s3" {
-			label = fmt.Sprintf("%d. object %s", i+1, e.Path)
-		}
-		// the status goes after the label, colored when it is an error
-		status := ""
-		if e.Kind == "http" {
-			cls := "status"
-			if e.Status >= 400 || e.Status == 0 {
-				cls += " err"
-			}
-			st := fmt.Sprint(e.Status)
-			if e.Stubbed {
-				st += " mock"
-			}
-			status = fmt.Sprintf(` <tspan class="%s">→ %s</tspan>`, cls, esc(st))
-		}
-		fmt.Fprintf(&b, `<a href="#%s-e%d"><g class="ev %s">`, caseID, i+1, v)
-		fmt.Fprintf(&b, `<title>%s</title>`, esc(fmt.Sprintf("%s → %s %s", e.From, e.To, strings.TrimPrefix(label, fmt.Sprintf("%d. ", i+1)))))
-		if x1 == x2 { // a service calling itself
-			fmt.Fprintf(&b, `<path d="M%d,%d h%d v12 h-%d" class="arrow %s" marker-end="url(#%s-%s)"/>`, x1, y-6, selfW, selfW, v, caseID, v)
-			fmt.Fprintf(&b, `<text x="%d" y="%d" class="label" text-anchor="start">%s%s</text>`, x1+selfW+6, y, esc(clip(label, maxText)), status)
-		} else {
-			dash := ""
-			if e.Kind != "http" {
-				dash = ` stroke-dasharray="6 4"`
-			}
-			fmt.Fprintf(&b, `<line x1="%d" y1="%d" x2="%d" y2="%d" class="arrow %s"%s marker-end="url(#%s-%s)"/>`, x1, y, x2, y, v, dash, caseID, v)
-			mid := (x1 + x2) / 2
-			fmt.Fprintf(&b, `<text x="%d" y="%d" class="label">%s%s</text>`, mid, y-6, esc(clip(label, maxText)), status)
-		}
-		b.WriteString(`</g></a>`)
+		drawEvent(&b, caseID, i, e, x[e.From], x[e.To])
 	}
 	b.WriteString(`</svg>`)
 	return template.HTML(b.String())
+}
+
+// lanesOf are Envyard, then who sends or receives HTTP and who publishes, then the topics.
+func lanesOf(evs []runner.Event) []string {
+	lanes := []string{runner.Envyard}
+	add := func(n string) {
+		if !slices.Contains(lanes, n) {
+			lanes = append(lanes, n)
+		}
+	}
+	for _, e := range evs {
+		add(e.From)
+		if e.Kind == "http" {
+			add(e.To)
+		}
+	}
+	for _, e := range evs {
+		add(e.To)
+	}
+	return lanes
+}
+
+func drawLane(b *strings.Builder, l string, cx, height int, mode string) {
+	topic := strings.HasPrefix(l, "(")
+	cls := "lane"
+	if topic {
+		cls = "lane topic"
+	} else if l == runner.Envyard {
+		cls = "lane by"
+	}
+	fmt.Fprintf(b, `<line x1="%d" y1="%d" x2="%d" y2="%d" class="life"/>`, cx, headH-8, cx, height-6)
+	fmt.Fprintf(b, `<g class="%s"><rect x="%d" y="6" width="%d" height="%d" rx="%d"/>`, cls, cx-boxW/2, boxW, boxH, map[bool]int{true: 18, false: 6}[topic])
+	if mode != "" {
+		fmt.Fprintf(b, `<text x="%d" y="22" class="name">%s</text><text x="%d" y="35" class="mode">%s</text></g>`,
+			cx, esc(clip(l, 20)), cx, esc(clip(mode, 24)))
+	} else {
+		fmt.Fprintf(b, `<text x="%d" y="29" class="name">%s</text></g>`, cx, esc(clip(l, 20)))
+	}
+}
+
+func drawEvent(b *strings.Builder, caseID string, i int, e runner.Event, x1, x2 int) {
+	y := headH + i*rowH + rowH/2 + 6
+	v := string(e.Verdict)
+	label := eventLabel(e)
+	status := statusOf(e)
+	n := fmt.Sprintf("%d. ", i+1)
+	fmt.Fprintf(b, `<a href="#%s-e%d"><g class="ev %s">`, caseID, i+1, v)
+	fmt.Fprintf(b, `<title>%s</title>`, esc(fmt.Sprintf("%s → %s %s", e.From, e.To, label)))
+	if x1 == x2 { // a service calling itself
+		fmt.Fprintf(b, `<path d="M%d,%d h%d v12 h-%d" class="arrow %s" marker-end="url(#%s-%s)"/>`, x1, y-6, selfW, selfW, v, caseID, v)
+		fmt.Fprintf(b, `<text x="%d" y="%d" class="label" text-anchor="start">%s%s</text>`, x1+selfW+6, y, esc(clip(n+label, maxText)), status)
+	} else {
+		dash := ""
+		if e.Kind != "http" {
+			dash = ` stroke-dasharray="6 4"`
+		}
+		fmt.Fprintf(b, `<line x1="%d" y1="%d" x2="%d" y2="%d" class="arrow %s"%s marker-end="url(#%s-%s)"/>`, x1, y, x2, y, v, dash, caseID, v)
+		fmt.Fprintf(b, `<text x="%d" y="%d" class="label">%s%s</text>`, (x1+x2)/2, y-6, esc(clip(n+label, maxText)), status)
+	}
+	b.WriteString(`</g></a>`)
+}
+
+func eventLabel(e runner.Event) string {
+	switch {
+	case e.Kind == "s3":
+		return "object " + e.Path
+	case e.Topic != "" && e.Stubbed:
+		return "message (mock)"
+	case e.Topic != "":
+		return "message"
+	}
+	return e.Method + " " + e.Path
+}
+
+// statusOf goes after the label of an HTTP call, colored when it is an error.
+func statusOf(e runner.Event) string {
+	if e.Kind != "http" {
+		return ""
+	}
+	cls := "status"
+	if e.Status >= 400 || e.Status == 0 {
+		cls += " err"
+	}
+	st := fmt.Sprint(e.Status)
+	if e.Stubbed {
+		st += " mock"
+	}
+	return fmt.Sprintf(` <tspan class="%s">→ %s</tspan>`, cls, esc(st))
 }
 
 func clip(s string, n int) string {

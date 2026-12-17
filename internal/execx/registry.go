@@ -1,6 +1,7 @@
 package execx
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/http"
@@ -128,6 +129,50 @@ func (c Cluster) UseRegistry(ctx context.Context, hosts []string) error {
 			}
 		}
 		say(c.Out, "  %s pulls %s through %s", node, strings.Join(hosts, ", "), RegistryName)
+	}
+	return nil
+}
+
+// OnThisMachine tells a registry that runs on this machine, as in localhost:8082. Docker trusts it over HTTP.
+func OnThisMachine(host string) bool {
+	name, _, _ := strings.Cut(host, ":")
+	return name == "localhost" || name == "127.0.0.1"
+}
+
+// UseThisMachine makes the nodes pull from registries of this machine: for them, localhost is the node itself. They reach
+// the machine as host.docker.internal or, where there is none (Docker on Linux), as the gateway of their network; over HTTP,
+// as Docker does.
+func (c Cluster) UseThisMachine(ctx context.Context, hosts []string) error {
+	nodes, ok := Capture(ctx, "kind", "get", "nodes", "--name", c.Name)
+	if !ok {
+		return model.Errorf("cannot list the nodes of %s: %s", c.Name, nodes)
+	}
+	for _, node := range strings.Fields(nodes) {
+		machine := "host.docker.internal"
+		if _, ok := Capture(ctx, "docker", "exec", node, "getent", "hosts", machine); !ok {
+			gateway, ok := Capture(ctx, "docker", "network", "inspect", "kind", "-f", "{{range .IPAM.Config}}{{.Gateway}} {{end}}")
+			if machine = ""; ok {
+				for _, ip := range strings.Fields(gateway) {
+					if !strings.Contains(ip, ":") {
+						machine = ip
+					}
+				}
+			}
+			if machine == "" {
+				return model.Errorf("the nodes of %s cannot reach this machine, to pull %s", c.Name, strings.Join(hosts, ", "))
+			}
+		}
+		for _, h := range hosts {
+			_, port, _ := strings.Cut(h, ":")
+			toml := fmt.Sprintf("server = %q\n\n[host.%q]\n  capabilities = [\"pull\", \"resolve\"]\n", "http://"+h, "http://"+machine+":"+cmp.Or(port, "80"))
+			dir := certsDir + "/" + h
+			cmd := command(ctx, "docker", "exec", "-i", node, "sh", "-c", fmt.Sprintf("mkdir -p '%s' && cat > '%s/hosts.toml'", dir, dir))
+			cmd.Stdin = strings.NewReader(toml)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				return model.Errorf("cannot tell %s where %s is: %v: %s", node, h, err, out)
+			}
+		}
+		say(c.Out, "  %s pulls %s from this machine (%s)", node, strings.Join(hosts, ", "), machine)
 	}
 	return nil
 }

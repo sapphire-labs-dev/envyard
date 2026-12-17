@@ -1,6 +1,7 @@
 package load
 
 import (
+	"cmp"
 	"fmt"
 	"os"
 	"path"
@@ -10,7 +11,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/sapphire-labs-dev/envyard/internal/agentapi"
-	"github.com/sapphire-labs-dev/envyard/internal/fetch"
 	"github.com/sapphire-labs-dev/envyard/internal/infra"
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 	"github.com/sapphire-labs-dev/envyard/internal/render"
@@ -127,11 +127,8 @@ func (v *validation) workspace() {
 	if t := ws.Defaults.ImageTag; !imageTag.MatchString(t) {
 		v.errf("defaults.imageTag: '%s' is not a valid image tag", t)
 	}
-	if f := ws.Contracts.Fetch; f != "" && (!strings.Contains(f, fetch.ID) || !strings.Contains(f, fetch.File)) {
-		v.errf("contracts.fetch must use %s (which contract) and %s (where to write it)", fetch.ID, fetch.File)
-	}
-	if ws.Contracts.Limit < 0 {
-		v.errf("contracts.limit must be at least 1 (got %d)", ws.Contracts.Limit)
+	if ws.Contracts != nil {
+		v.errf("contracts: Envyard does not fetch contracts any more (since 0.4.0): each one is a file of its service")
 	}
 }
 
@@ -252,12 +249,11 @@ func (c *serviceCheck) image() {
 		c.errf("image.repository or image.build is required")
 	}
 	if m.Image != nil && m.Image.Build != nil {
-		t := m.Image.Build.Type
-		if !slices.Contains([]string{"jib", "dockerfile", "command"}, t) {
-			c.errf("image.build.type must be jib | dockerfile | command (got '%s')", t)
-		}
-		if t == "command" && m.Image.Build.Command == "" {
-			c.errf("image.build.command is required when type is 'command'")
+		b := m.Image.Build
+		if b.Type != "" && b.Type != "dockerfile" {
+			c.errf("image.build.type: a service is built with its Dockerfile, the only way since 0.4.0 (got '%s')", b.Type)
+		} else if df := cmp.Or(b.Dockerfile, "Dockerfile"); !isFile(c.s.Resolve(df)) {
+			c.errf("image.build: %s not found; a service is built with its Dockerfile", df)
 		}
 	}
 	if m.Worker && (m.Port != 0 || m.HealthPort != 0 || len(m.MorePorts) > 0 || m.Health != "" || m.Provides.HTTP != nil || m.Mock.WireMock != "") {
@@ -361,18 +357,13 @@ func (c *serviceCheck) contracts() {
 	}
 }
 
-// contract does not fetch anything: that happens when a scenario or a mock needs the contract.
+// contract is a file of the service.
 func (c *serviceCheck) contract(field, ref string) {
-	id, fetched := strings.CutPrefix(ref, model.ContractPrefix)
 	switch {
-	case !fetched && !isFile(c.s.Resolve(ref)):
+	case strings.HasPrefix(ref, "contract:"):
+		c.errf("%s is %s: Envyard does not fetch contracts any more (since 0.4.0); put the file in the service", field, ref)
+	case !isFile(c.s.Resolve(ref)):
 		c.errf("%s file not found: %s", field, ref)
-	case fetched && c.s.Fetch == nil:
-		c.errf("%s is %s, but the workspace has no contracts.fetch", field, ref)
-	case fetched:
-		if err := fetch.CheckID(id); err != nil {
-			c.errf("%s: %v", field, err)
-		}
 	}
 }
 

@@ -199,116 +199,15 @@ func bytesOut(logical string, scale int, b []byte) any {
 
 // toAvro checks a value and returns what the library takes for it.
 func toAvro(s *Schema, v any, path string) (any, error) {
-	bad := func(want string) (any, error) {
-		return nil, fmt.Errorf("%s: expected %s, got %s", path, want, jsonmatch.Text(v))
-	}
 	switch s.Type {
 	case "record":
-		m, ok := v.(map[string]any)
-		if !ok {
-			return bad("an object")
-		}
-		out := map[string]any{}
-		for _, f := range s.Fields {
-			fv, ok := m[f.Name]
-			if !ok {
-				if !f.HasDefault {
-					return nil, fmt.Errorf("%s: missing field '%s'", path, f.Name)
-				}
-				continue // the library writes the default
-			}
-			var err error
-			if out[f.Name], err = toAvro(f.Type, fv, path+"."+f.Name); err != nil {
-				return nil, err
-			}
-		}
-		for k := range m {
-			if !slices.ContainsFunc(s.Fields, func(f Field) bool { return f.Name == k }) {
-				return nil, fmt.Errorf("%s: unknown field '%s'", path, k)
-			}
-		}
-		return out, nil
-	case "enum":
-		if sym, ok := v.(string); ok && slices.Contains(s.Symbols, sym) {
-			return sym, nil
-		}
-		return bad("one of " + strings.Join(s.Symbols, ", "))
+		return recordToAvro(s, v, path)
 	case "array":
-		list, ok := v.([]any)
-		if !ok {
-			return bad("an array")
-		}
-		out := make([]any, len(list))
-		for i, e := range list {
-			var err error
-			if out[i], err = toAvro(s.Of, e, fmt.Sprintf("%s[%d]", path, i)); err != nil {
-				return nil, err
-			}
-		}
-		return out, nil
+		return arrayToAvro(s, v, path)
 	case "map":
-		m, ok := v.(map[string]any)
-		if !ok {
-			return bad("an object")
-		}
-		out := make(map[string]any, len(m))
-		for k, e := range m {
-			var err error
-			if out[k], err = toAvro(s.Of, e, path+"."+k); err != nil {
-				return nil, err
-			}
-		}
-		return out, nil
+		return mapToAvro(s, v, path)
 	case "union":
-		var last error
-		for _, b := range s.Branches { // the first branch that takes the value
-			out, err := toAvro(b, v, path)
-			switch {
-			case err == nil && b.Type == "null":
-				return nil, nil
-			case err == nil && b.Name != "":
-				return map[string]any{b.Name: out}, nil
-			case err == nil:
-				return map[string]any{b.Type: out}, nil
-			case b.Type != "null":
-				last = err
-			}
-		}
-		return nil, fmt.Errorf("%s: no type of the union takes %s (%v)", path, jsonmatch.Text(v), last)
-	case "fixed":
-		b, err := bytesIn(s, v)
-		if err != nil || len(b) != s.Size {
-			return bad(fmt.Sprintf("%d bytes", s.Size))
-		}
-		return b, nil
-	case "null":
-		if v != nil {
-			return bad("null")
-		}
-		return nil, nil
-	case "boolean":
-		if _, ok := v.(bool); !ok {
-			return bad("true or false")
-		}
-		return v, nil
-	case "int", "long":
-		n, ok := intIn(s, v)
-		if !ok || (s.Type == "int" && int64(int32(n)) != n) {
-			return bad(describe(s))
-		}
-		return n, nil
-	case "float", "double":
-		n, ok := v.(json.Number)
-		f, err := n.Float64()
-		if !ok || err != nil {
-			return bad("a number")
-		}
-		return f, nil
-	case "string":
-		if _, ok := v.(string); !ok {
-			return bad("a string")
-		}
-		return v, nil
+		return unionToAvro(s, v, path)
 	case "bytes":
 		b, err := bytesIn(s, v)
 		if err != nil {
@@ -316,7 +215,135 @@ func toAvro(s *Schema, v any, path string) (any, error) {
 		}
 		return b, nil
 	}
-	return bad("a supported type, not " + s.Type)
+	out, want := scalarToAvro(s, v)
+	if want != "" {
+		return nil, mismatch(path, want, v)
+	}
+	return out, nil
+}
+
+func mismatch(path, want string, v any) error {
+	return fmt.Errorf("%s: expected %s, got %s", path, want, jsonmatch.Text(v))
+}
+
+func recordToAvro(s *Schema, v any, path string) (any, error) {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil, mismatch(path, "an object", v)
+	}
+	out := map[string]any{}
+	for _, f := range s.Fields {
+		fv, ok := m[f.Name]
+		if !ok {
+			if !f.HasDefault {
+				return nil, fmt.Errorf("%s: missing field '%s'", path, f.Name)
+			}
+			continue // the library writes the default
+		}
+		var err error
+		if out[f.Name], err = toAvro(f.Type, fv, path+"."+f.Name); err != nil {
+			return nil, err
+		}
+	}
+	for k := range m {
+		if !slices.ContainsFunc(s.Fields, func(f Field) bool { return f.Name == k }) {
+			return nil, fmt.Errorf("%s: unknown field '%s'", path, k)
+		}
+	}
+	return out, nil
+}
+
+func arrayToAvro(s *Schema, v any, path string) (any, error) {
+	list, ok := v.([]any)
+	if !ok {
+		return nil, mismatch(path, "an array", v)
+	}
+	out := make([]any, len(list))
+	for i, e := range list {
+		var err error
+		if out[i], err = toAvro(s.Of, e, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func mapToAvro(s *Schema, v any, path string) (any, error) {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil, mismatch(path, "an object", v)
+	}
+	out := make(map[string]any, len(m))
+	for k, e := range m {
+		var err error
+		if out[k], err = toAvro(s.Of, e, path+"."+k); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// unionToAvro uses the first branch that takes the value.
+func unionToAvro(s *Schema, v any, path string) (any, error) {
+	var last error
+	for _, b := range s.Branches {
+		out, err := toAvro(b, v, path)
+		switch {
+		case err == nil && b.Type == "null":
+			return nil, nil
+		case err == nil && b.Name != "":
+			return map[string]any{b.Name: out}, nil
+		case err == nil:
+			return map[string]any{b.Type: out}, nil
+		case b.Type != "null":
+			last = err
+		}
+	}
+	return nil, fmt.Errorf("%s: no type of the union takes %s (%v)", path, jsonmatch.Text(v), last)
+}
+
+// scalarToAvro converts a value of a type without parts. want says what was expected when it does not match.
+func scalarToAvro(s *Schema, v any) (out any, want string) {
+	switch s.Type {
+	case "enum":
+		if sym, ok := v.(string); ok && slices.Contains(s.Symbols, sym) {
+			return sym, ""
+		}
+		return nil, "one of " + strings.Join(s.Symbols, ", ")
+	case "fixed":
+		if b, err := bytesIn(s, v); err == nil && len(b) == s.Size {
+			return b, ""
+		}
+		return nil, fmt.Sprintf("%d bytes", s.Size)
+	case "null":
+		if v == nil {
+			return nil, ""
+		}
+		return nil, "null"
+	case "boolean":
+		if _, ok := v.(bool); ok {
+			return v, ""
+		}
+		return nil, "true or false"
+	case "int", "long":
+		if n, ok := intIn(s, v); ok && (s.Type == "long" || int64(int32(n)) == n) {
+			return n, ""
+		}
+		return nil, describe(s)
+	case "float", "double":
+		if n, ok := v.(json.Number); ok {
+			if f, err := n.Float64(); err == nil {
+				return f, ""
+			}
+		}
+		return nil, "a number"
+	case "string":
+		if _, ok := v.(string); ok {
+			return v, ""
+		}
+		return nil, "a string"
+	}
+	return nil, "a supported type, not " + s.Type
 }
 
 func describe(s *Schema) string {

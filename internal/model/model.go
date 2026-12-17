@@ -31,7 +31,7 @@ type Workspace struct {
 	Cluster    Cluster               `yaml:"cluster"`
 	Defaults   Defaults              `yaml:"defaults"`
 	Registry   Registry              `yaml:"registry"`
-	Contracts  Contracts             `yaml:"contracts"`
+	Contracts  any                   `yaml:"contracts"` // removed in 0.4.0: only read to say so
 	Services   map[string]ServiceRef `yaml:"services"`
 	Infra      map[string]InfraSpec  `yaml:"infra"`
 	// Topics are the Kafka topics that nobody in the catalog publishes, with the contract of their messages.
@@ -95,18 +95,6 @@ type Registry struct {
 	// Port is where it listens on this machine; 0: the first free one from DefaultRegistryPort.
 	Port int `yaml:"port"`
 }
-
-// Contracts says where the contracts that are not in the service repositories come from.
-type Contracts struct {
-	// Fetch is a command line that writes the contract {{id}} to {{file}}. It runs in the folder of the workspace, once
-	// for each "contract:<id>" that is needed.
-	Fetch string `yaml:"fetch"`
-	// Limit is how many contracts a run may fetch; default 200.
-	Limit int `yaml:"limit"`
-}
-
-// ContractPrefix marks, in the fields of a contract, an id for Contracts.Fetch instead of a file of the service.
-const ContractPrefix = "contract:"
 
 // Defaults apply to every service unless a command overrides them.
 type Defaults struct {
@@ -204,12 +192,11 @@ type Image struct {
 	Build      *Build `yaml:"build"`
 }
 
-// Build says how to build an image from the service folder. Type is "jib", "dockerfile" or "command".
+// Build says how to build an image from the service folder: with its Dockerfile, the only way since 0.4.0.
 type Build struct {
-	Type       string `yaml:"type"`
+	Type       string `yaml:"type"` // "dockerfile", or nothing
 	Dockerfile string `yaml:"dockerfile"`
 	Context    string `yaml:"context"`
-	Command    string `yaml:"command"`
 }
 
 // Resources are the container limits of a service.
@@ -444,7 +431,7 @@ func (lw *LoadedWorkspace) Outside() *LoadedService {
 		m.Provides.Events = append(m.Provides.Events, Event{Topic: name, AsyncAPI: t.AsyncAPI, Channel: t.Channel,
 			Avro: t.Avro, Proto: t.Proto, Message: t.Message, Registry: t.Registry})
 	}
-	return &LoadedService{Name: OutsideName, Dir: lw.Root(), Manifest: m, Fetch: lw.Fetch}
+	return &LoadedService{Name: OutsideName, Dir: lw.Root(), Manifest: m}
 }
 
 // Matches compares a name with a pattern, where * is any text (also with slashes).
@@ -486,8 +473,6 @@ type LoadedService struct {
 	Source   string // where it came from: "services/orders", "git <url>@<ref> (<sha>)", "local ../orders"
 	FromPath bool   // Source is a plain workspace path (nothing to report)
 	Repo     string // folder of its clone, which its files cannot leave; "": it has none
-	// Fetch gets a contract that is not in the service, by its id, and returns the file.
-	Fetch func(id string) (string, error)
 }
 
 // Resolve returns an absolute path for a file referenced by the manifest.
@@ -503,25 +488,11 @@ func (s *LoadedService) Resolve(rel string) string {
 	return file
 }
 
-// Contract returns the file of a contract named by the manifest: one of the service, or a fetched one.
-func (s *LoadedService) Contract(ref string) (string, error) {
-	id, fetched := strings.CutPrefix(ref, ContractPrefix)
-	if !fetched {
-		return s.Resolve(ref), nil
-	}
-	if s.Fetch == nil {
-		return "", Errorf("%s uses %s, but the workspace has no contracts.fetch", s.Name, ref)
-	}
-	return s.Fetch(id)
-}
-
 // LoadedWorkspace is a workspace plus every service manifest it references.
 type LoadedWorkspace struct {
 	File      string
 	Workspace *Workspace
 	Services  map[string]*LoadedService
-	// Fetch gets a contract by its id, as in the services.
-	Fetch func(id string) (string, error)
 }
 
 // Root is the directory of the workspace file.

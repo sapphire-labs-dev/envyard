@@ -5,7 +5,7 @@ name: vehicles
 image:
   repository: ghcr.io/acme/vehicles
   build:
-    type: jib
+    type: dockerfile
 
 port: 8080
 health: /health

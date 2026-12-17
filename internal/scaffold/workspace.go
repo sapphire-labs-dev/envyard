@@ -31,7 +31,7 @@ func Workspace(name string) string {
 kind: Workspace
 name: ` + text(name) + `
 
-# One line for each service: 'envyard add service <folder>' writes it, and the envyard.yaml of the service.
+# One line for each service: the folder with its envyard.yaml, or a repo: and ref: of git.
 services: {}
 `
 }

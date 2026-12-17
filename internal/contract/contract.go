@@ -217,7 +217,7 @@ func asyncAPI(r *reader) (*AsyncAPI, error) {
 	case strings.HasPrefix(version, "2."):
 		for name, ch := range channels {
 			c, _ := ch.(map[string]any)
-			a.Payloads[name] = a.Payloads[name] // declare even without payload
+			declare(a, name)
 			for _, opName := range []string{"publish", "subscribe"} {
 				if op, ok := c[opName].(map[string]any); ok {
 					if err := addPayload(name, op["message"]); err != nil {
@@ -233,7 +233,7 @@ func asyncAPI(r *reader) (*AsyncAPI, error) {
 			if addr, ok := c["address"].(string); ok && addr != "" {
 				topic = addr
 			}
-			a.Payloads[topic] = a.Payloads[topic]
+			declare(a, topic)
 			msgs, _ := c["messages"].(map[string]any)
 			for _, m := range msgs {
 				if err := addPayload(topic, m); err != nil {
@@ -386,4 +386,11 @@ func lookup(root map[string]any, pointer string) (any, error) {
 		}
 	}
 	return cur, nil
+}
+
+// declare names a topic of the contract, also one without a payload.
+func declare(a *AsyncAPI, topic string) {
+	if _, ok := a.Payloads[topic]; !ok {
+		a.Payloads[topic] = nil
+	}
 }

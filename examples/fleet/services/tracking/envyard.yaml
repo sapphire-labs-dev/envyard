@@ -5,7 +5,7 @@ name: tracking
 image:
   repository: ghcr.io/acme/tracking
   build:
-    type: jib
+    type: dockerfile
 
 port: 8080
 health: /health

@@ -245,7 +245,7 @@ func (c *compose) service(name string, names []string) error {
 		if tag := strings.TrimPrefix(s.Image, withoutTag(s.Image)+":"); tag != s.Image && tag != "latest" {
 			out.Entry.Version = tag
 		}
-		out.note("it runs its published image; if it is yours, 'envyard add service <folder>' finds more. If no scenario looks at its calls (an identity server, for example), it can be in infra of the workspace")
+		out.note("it runs its published image. If no scenario looks at its calls (an identity server, for example), it can be in infra of the workspace")
 	} else if err := c.built(name, names, out); err != nil {
 		return err
 	}
@@ -255,23 +255,15 @@ func (c *compose) service(name string, names []string) error {
 		out.note("in the compose file it is '" + name + "'")
 	}
 	c.ports(name, m)
-	found := m.Infra
 	m.Infra = map[string]*Need{}
 	c.settings(name, names, m, &out.Report)
 	for _, d := range list(s.DependsOn) {
 		switch kind := c.infra[d]; {
 		case kind == "aws":
-		case kind != "" && found[kind] == nil:
+		case kind != "" && m.Infra[kind] == nil:
 			m.need(kind, "depends_on")
 		case slices.Contains(names, d):
 			m.calls(Name(d), nil)
-		}
-	}
-	for kind, n := range found { // what the code says, when the compose file does not
-		if m.Infra[kind] == nil {
-			m.Infra[kind] = n
-		} else if len(m.Infra[kind].Env) == 0 {
-			m.Infra[kind].Env = n.Env
 		}
 	}
 	for _, f := range []struct {
@@ -288,7 +280,7 @@ func (c *compose) service(name string, names []string) error {
 	return nil
 }
 
-// built is a service with its sources.
+// built is a service with its sources. Only the compose file is read: its contracts and the rest are for a person to write.
 func (c *compose) built(name string, names []string, out *ConvertedService) error {
 	folder := func(n string) (context, dockerfile string) {
 		switch b := c.file.Services[n].Build.(type) {
@@ -309,45 +301,23 @@ func (c *compose) built(name string, names []string, out *ConvertedService) erro
 	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
 		return model.Errorf("%s: the folder of its build is not there: %s", name, context)
 	}
-	var others []string
-	for _, n := range names {
-		if n != name {
-			others = append(others, Name(n))
-		}
-	}
+	m := &Manifest{Env: map[string]string{}, Build: Found{"dockerfile", "the compose file"}}
+	out.Manifest = m
 	shared := slices.ContainsFunc(names, func(n string) bool { f, _ := folder(n); return n != name && f == context })
-	if sub := path.Dir(dockerfile); shared && sub != "." && !strings.HasPrefix(sub, "..") { // a monorepo: each one has its folder
-		out.Report = *Detect(filepath.Join(dir, filepath.FromSlash(sub)), others)
+	switch sub := path.Dir(dockerfile); {
+	case shared && sub != "." && !strings.HasPrefix(sub, ".."): // a monorepo: each one has its folder
 		out.Dir = path.Join(context, sub)
-		if out.Manifest.Build.Value != "jib" {
-			up := strings.TrimSuffix(strings.Repeat("../", strings.Count(sub, "/")+1), "/")
-			out.Manifest.Build, out.Manifest.Dockerfile, out.Manifest.Context = Found{"dockerfile", ""}, path.Base(dockerfile), up
-		}
-		return nil
-	}
-	if context == "." || shared {
+		m.Dockerfile, m.Context = path.Base(dockerfile), strings.TrimSuffix(strings.Repeat("../", strings.Count(sub, "/")+1), "/")
+	case context == "." || shared:
 		out.note("its files are in the folder of the workspace, or shared with another service: the manifest is in " + out.Dir + ", and builds from there")
-		out.Report = Report{Manifest: Detect(dir, others).Manifest, Notes: out.Notes}
 		up, err := filepath.Rel(filepath.Join(c.dir, filepath.FromSlash(out.Dir)), dir)
 		if err != nil {
 			return err
 		}
 		up = filepath.ToSlash(up)
-		out.Manifest.Build = Found{"dockerfile", ""}
-		out.Manifest.Dockerfile, out.Manifest.Context = path.Join(up, cmp.Or(dockerfile, "Dockerfile")), up
-		if f := out.Manifest.OpenAPI.Value; f != "" {
-			out.Manifest.OpenAPI.Value = path.Join(up, f)
-		}
-		for i, t := range out.Manifest.Publishes {
-			if k, f, ok := strings.Cut(t.Contract, ": "); ok {
-				out.Manifest.Publishes[i].Contract = k + ": " + path.Join(up, f)
-			}
-		}
-		return nil
-	}
-	out.Report, out.Dir = *Detect(dir, others), context
-	if dockerfile != "" && out.Manifest.Build.Value != "jib" {
-		out.Manifest.Build, out.Manifest.Dockerfile = Found{"dockerfile", "the compose file"}, dockerfile
+		m.Dockerfile, m.Context = path.Join(up, cmp.Or(dockerfile, "Dockerfile")), up
+	default:
+		out.Dir, m.Dockerfile = context, dockerfile
 	}
 	return nil
 }

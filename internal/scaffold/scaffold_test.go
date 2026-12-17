@@ -30,70 +30,6 @@ func wants(t *testing.T, text string, parts ...string) {
 	}
 }
 
-const pom = `<project>
-  <parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><relativePath/></parent>
-  <dependencies>
-    <dependency><artifactId>spring-boot-starter-web</artifactId></dependency>
-    <dependency><artifactId>spring-boot-starter-actuator</artifactId></dependency>
-    <dependency><groupId>org.postgresql</groupId></dependency>
-    <dependency><artifactId>kafka-streams</artifactId></dependency>
-    <dependency><artifactId>spring-kafka</artifactId></dependency>
-    <!-- <artifactId>spring-boot-starter-data-redis</artifactId> -->
-  </dependencies>
-</project>`
-
-func TestDetectSpring(t *testing.T) {
-	dir := write(t, map[string]string{
-		"pom.xml": pom,
-		"src/main/resources/application.yml": `
-spring:
-  application: { name: Shop Orders }
-  datasource: { url: "${DB_URL:jdbc:postgresql://localhost:5432/shop?currentSchema=a}", username: x, password: y }
-  kafka: { bootstrap-servers: "${KAFKA_BROKERS:localhost:9092}" }
-server: { port: 8085, servlet: { context-path: /shop } }
-topics: { created: order-created }
-clients:
-  payments: { base-url: "http://localhost:9/api/" }
-  other: { url: "${OTHER_URL:http://localhost:8}" }
----
-spring: { config: { activate: { on-profile: prod } } }
-server: { port: 1 }
-`,
-		"src/main/java/A.java": `class A {
-  static final String PAID = "payment-approved";
-  @Value("${topics.created}") private String created;
-  @KafkaListener(groupId = "x", topics = {Topics.PAID, "${topics.refund:refund-asked}"})
-  void read(String m) { kafkaTemplate.send(created, m); kafkaTemplate.send(compute(), m); }
-  @KafkaListener(topics = Missing.NAME) void other(String m) {}
-}`,
-		"src/main/java/S.java":   "import org.apache.kafka.streams.StreamsBuilder;\nclass S { void b() { builder.<String, List<String>>stream(\"prices\").to(\"prices-by-day\"); } }",
-		"api/openapi.yaml":       "openapi: 3.0.0\n",
-		"api/client/stock.yaml":  "openapi: 3.0.0\n",
-		"avro/OrderCreated.avsc": "{}",
-	})
-	r := Detect(dir, []string{"payments", "shop-orders"})
-	wants(t, r.Manifest.Text(), "name: shop-orders\n", "type: jib", "port: 8085  # server.port", "health: /shop/actuator/health",
-		"database: shop\n", `DB_URL: "{{jdbcUrl}}?currentSchema=a"`, `SPRING_DATASOURCE_USERNAME: "{{username}}"`,
-		`KAFKA_BROKERS: "{{bootstrapServers}}"`, `COMMIT_INTERVAL_MS: "200"`,
-		"- topic: payment-approved  # A.java:4", "- topic: refund-asked", "- topic: prices  #",
-		"- topic: order-created  # A.java:5\n      avro: avro/OrderCreated.avsc", "- topic: prices-by-day",
-		"openapi: api/openapi.yaml", "payments:\n      env:\n        CLIENTS_PAYMENTS_BASEURL: \"{{url}}/api\"", `<service>: { env: { OTHER_URL: "{{url}}" } }`)
-	if strings.Contains(r.Manifest.Text(), "redis") {
-		t.Error("a dependency in a comment is not one")
-	}
-	wants(t, strings.Join(r.Notes, "\n"), "could not be read: A.java:6", "Kafka Streams", "stock.yaml")
-}
-
-func TestDetectWorkerAndOthers(t *testing.T) {
-	worker := write(t, map[string]string{"build.gradle": "plugins { id 'org.springframework.boot' }\nimplementation 'org.springframework.boot:spring-boot-starter-amqp'",
-		"src/main/kotlin/A.kt": `@RabbitListener(queues = ["orders"]) fun read() {}`})
-	wants(t, Detect(worker, nil).Manifest.Text(), "worker: true", "bootBuildImage --imageName={{image}}", "- rabbitmq: orders", "SPRING_RABBITMQ_HOST")
-	node := write(t, map[string]string{"Dockerfile": "FROM node\nEXPOSE 3000\n"})
-	r := Detect(node, nil)
-	wants(t, r.Manifest.Text(), "type: dockerfile", "port: 3000")
-	wants(t, strings.Join(r.Notes, "\n"), "not a Spring Boot service")
-}
-
 func TestAddToCatalog(t *testing.T) {
 	for was, want := range map[string]string{
 		Workspace("a"): "services:\n  orders: { path: ../orders }\n",
@@ -188,9 +124,12 @@ services:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r := load.Validate(lw); !r.OK() {
+	// only the contracts are missing: they are in no compose file
+	r := load.Validate(lw)
+	if len(r.Errors) != 2 || !strings.Contains(strings.Join(r.Errors, "\n"), "orders: provides.http.openapi file not found: api/openapi.yaml") {
 		t.Error(r.Errors)
 	}
+	wants(t, orders.Manifest.Text(), "openapi: api/openapi.yaml  # TODO", "type: dockerfile")
 }
 
 func TestScalar(t *testing.T) {

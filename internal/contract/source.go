@@ -14,22 +14,17 @@ import (
 	"github.com/sapphire-labs-dev/envyard/internal/model"
 )
 
-// Source is a contract of a service. The files it imports come from where it is: the folder of the service or, one by
-// one, contracts.fetch. Nothing that is not imported is read.
+// Source is a contract of a service: a file of it. The files it imports are in the service too. Nothing that is not
+// imported is read.
 type Source struct {
-	svc     *model.LoadedService
-	ref     string // as in the manifest
-	name    string // path in the service, or id
-	fetched bool
+	svc  *model.LoadedService
+	ref  string // as in the manifest
+	name string // path in the service
 }
 
-// Of is the contract that a manifest names: a file of the service or contract:<id>.
+// Of is the contract that a manifest names.
 func Of(s *model.LoadedService, ref string) Source {
-	name, fetched := strings.CutPrefix(ref, model.ContractPrefix)
-	if !fetched {
-		name = path.Clean(filepath.ToSlash(ref))
-	}
-	return Source{svc: s, ref: ref, name: name, fetched: fetched}
+	return Source{svc: s, ref: ref, name: path.Clean(filepath.ToSlash(ref))}
 }
 
 func (src Source) String() string { return src.ref }
@@ -44,7 +39,7 @@ type reader struct {
 }
 
 type readFile struct {
-	open  func() (string, error) // finds the file again, fetching it if this is another run
+	open  func() (string, error) // finds the file again
 	stamp string
 }
 
@@ -63,7 +58,7 @@ func (r *reader) read(open func() (string, error)) ([]byte, error) {
 
 // main reads the contract itself.
 func (r *reader) main() ([]byte, error) {
-	return r.read(func() (string, error) { return r.svc.Contract(r.ref) })
+	return r.read(func() (string, error) { return r.svc.Resolve(r.ref), nil })
 }
 
 // relative reads a file of the service, or a contract, by its path.
@@ -74,14 +69,7 @@ func (r *reader) relative(name string) ([]byte, error) {
 	if !filepath.IsLocal(filepath.FromSlash(name)) {
 		return nil, fmt.Errorf("%s is outside of the service", name)
 	}
-	if r.fetched {
-		return r.fetch(name)
-	}
 	return r.read(func() (string, error) { return r.svc.Resolve(name), nil })
-}
-
-func (r *reader) fetch(id string) ([]byte, error) {
-	return r.read(func() (string, error) { return r.svc.Contract(model.ContractPrefix + id) })
 }
 
 // above lists the folders where the imports of a file of the service may be, from its own to the service's.
@@ -100,44 +88,32 @@ func (r *reader) proto(name string) ([]byte, error) {
 	if !filepath.IsLocal(filepath.FromSlash(name)) {
 		return nil, fmt.Errorf("invalid import %q", name)
 	}
-	if !r.fetched {
-		for _, dir := range r.above() {
-			if file := path.Join(dir, name); isFile(r.svc.Resolve(file)) {
-				return r.relative(file)
-			}
+	for _, dir := range r.above() {
+		if file := path.Join(dir, name); isFile(r.svc.Resolve(file)) {
+			return r.relative(file)
 		}
 	}
-	if r.svc.Fetch == nil {
-		return nil, fmt.Errorf("import %q is not in the service", name)
-	}
-	return r.fetch(name)
+	return nil, fmt.Errorf("import %q is not in the service", name)
 }
 
 // avro reads the definition of a type that a schema uses by its full name.
 func (r *reader) avro(name string) (map[string]any, error) {
-	var b []byte
-	var err error
-	if file := r.avroFile(name); file != "" {
-		b, err = r.relative(file)
-	} else if r.svc.Fetch == nil {
+	file := r.avroFile(name)
+	if file == "" {
 		return nil, fmt.Errorf("type %s is not in the schema, and no .avsc file of the service defines it", name)
-	} else {
-		b, err = r.fetch(name)
 	}
+	b, err := r.relative(file)
 	if err != nil {
 		return nil, err
 	}
 	def := avroTypes(b)[name]
 	if def == nil {
-		return nil, fmt.Errorf("contract:%s does not define the type %s", name, name)
+		return nil, fmt.Errorf("%s does not define the type %s", file, name)
 	}
 	return def, nil
 }
 
 func (r *reader) avroFile(name string) string {
-	if r.fetched {
-		return ""
-	}
 	for _, dir := range r.above() {
 		found := ""
 		_ = filepath.WalkDir(r.svc.Resolve(dir), func(file string, d fs.DirEntry, err error) error {

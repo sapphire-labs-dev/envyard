@@ -341,7 +341,7 @@ func TestAMockInTheMiddleWarns(t *testing.T) {
 
 func TestWhatIsDeployedNeedsNoPublishedImage(t *testing.T) {
 	lw := &model.LoadedWorkspace{Workspace: &model.Workspace{}, Services: map[string]*model.LoadedService{
-		"a": {Name: "a", Manifest: &model.Service{Name: "a", Port: 8080, Image: &model.Image{Build: &model.Build{Type: "jib"}}}}}}
+		"a": {Name: "a", Manifest: &model.Service{Name: "a", Port: 8080, Image: &model.Image{Build: &model.Build{Type: "dockerfile"}}}}}}
 	src := plan.Source{Flow: "x", Participants: []string{"a"}}
 	if _, err := plan.Make(lw, src, plan.Options{}); err == nil {
 		t.Error("to deploy it, it has to be built")

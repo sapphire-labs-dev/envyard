@@ -5,7 +5,7 @@ name: notifications
 image:
   repository: ghcr.io/acme/notifications
   build:
-    type: jib
+    type: dockerfile
 
 port: 8080
 health: /actuator/health

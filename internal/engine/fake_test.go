@@ -64,6 +64,9 @@ func (m *machine) HostPort(context.Context, int) int                          { 
 func (m *machine) UseRegistry(_ context.Context, hosts []string) error {
 	return m.do("mirror %v", hosts)
 }
+func (m *machine) UseThisMachine(_ context.Context, hosts []string) error {
+	return m.do("this machine %v", hosts)
+}
 func (m *machine) LoadImages(_ context.Context, images ...string) error {
 	return m.do("load %s", strings.Join(images, " "))
 }
@@ -161,6 +164,8 @@ func setUp(t *testing.T) (*Engine, *machine, *model.LoadedWorkspace, *flowyard.C
 		"a/envyard.yaml": "image: { repository: ghcr.io/x/a, build: { type: dockerfile } }\nport: 8080\nenv: { TOKEN: '{{secret.TOKEN}}' }\n" +
 			"requires: { infra: { s3: { buckets: [files] }, postgres: {} } }\nprovides: { http: { openapi: api.yaml } }\n",
 		"b/envyard.yaml": "image: { repository: ghcr.io/x/b, build: { type: dockerfile } }\nport: 8080\nprovides: { http: { openapi: api.yaml } }\n",
+		"a/Dockerfile":   "FROM scratch\n",
+		"b/Dockerfile":   "FROM scratch\n",
 		"a.flowyard":     "@flow('fa')\n\n@reset\nScenario: one\n  When [HTTP] GET /x inputs [a]\n  Then [a] [HTTP] responds 200\n\nScenario: two\n  When [HTTP] GET /x inputs [a]\n  Then [a] [HTTP] responds 200\n",
 		"b.flowyard":     "@flow('fb')\n\nScenario: one\n  When [HTTP] GET /x inputs [b]\n  Then [b] [HTTP] responds 200\n",
 	} {

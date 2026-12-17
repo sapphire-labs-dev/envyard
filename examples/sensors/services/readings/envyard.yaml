@@ -5,7 +5,7 @@ name: readings
 image:
   repository: ghcr.io/acme/readings
   build:
-    type: jib
+    type: dockerfile
 
 port: 8080
 health: /actuator/health
